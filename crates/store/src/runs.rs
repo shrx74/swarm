@@ -83,6 +83,16 @@ impl Store {
         row.map(RawRun::into_run).transpose()
     }
 
+    /// Forget the worktree of a task that goes back to the queue (its worktree was removed).
+    /// Returns whether a row was removed.
+    pub fn clear_task_run(&self, task: TaskId) -> Result<bool, StoreError> {
+        let n = self.conn.execute(
+            "DELETE FROM task_runs WHERE task_id = ?1",
+            [id_to_sql(task)?],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Remember the provider conversation id for a later resume.
     pub fn set_task_session(&self, task: TaskId, session: &SessionId) -> Result<(), StoreError> {
         let n = self.conn.execute(

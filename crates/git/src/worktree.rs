@@ -294,6 +294,9 @@ pub enum GitError {
         /// Branch checked out (empty when HEAD is detached).
         found: String,
     },
+    /// Swarm only force-deletes its own `swarm/...` task branches.
+    #[error("refusing to delete {0:?}: not a swarm task branch")]
+    NotTaskBranch(String),
     /// The main checkout has uncommitted changes to tracked files, so Swarm will not move it.
     #[error("main checkout {repo:?} has uncommitted changes: {}", paths.join(", "))]
     DirtyCheckout {

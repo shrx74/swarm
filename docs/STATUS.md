@@ -43,6 +43,10 @@ _Last updated: 2026-12-04_
   blocked task does not block later ones; preferred agent; deterministic agent choice.
 - **M3.3** A `Busy` agent under its concurrency cap can take more work (cap per agent = per
   login).
+- **M3.5** A run that hits a usage limit marks the agent limited (provider reset time, else
+  backoff 1 min doubling to 1 h; migration 6), throws the attempt away (worktree + `swarm/`
+  branch) and puts the task back in the queue; a success clears the streak. If cleanup fails
+  the task is held. `task run` refuses a limited agent.
 - **M3.4** Usage per run in `run_usage` (migration 5), recorded by dispatch from the final
   event; per-agent totals; `swarm-cli agent usage [--json]` (cost labelled as an estimate).
 - **M4.3** `swarm_core::Plan` + `plan_json_schema()` + `parse_plan()`: rejects unknown

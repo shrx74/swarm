@@ -54,7 +54,8 @@ Legend: [x] done · [ ] open
   still under its cap. One agent = one profile = one login, so the agent's cap is the account's.
 - [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
 - [ ] M3.4b Prefer the agent with the most headroom in `pick` (uses M3.4 totals / `agy usage`)
-- [ ] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent
+- [x] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent (attempt is
+  discarded; resuming it on the same agent after reset is M6.5 / M4.6)
 - [ ] M3.6 `swarm-cli watch`: live board of all tasks and agents
 - [ ] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
 
