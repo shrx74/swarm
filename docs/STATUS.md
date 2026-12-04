@@ -29,12 +29,17 @@ _Last updated: 2026-12-04_
   non-zero / timeout / cancel fail the gate. Not wired into dispatch yet (merge does that in M2.7).
 - **M2.8** `task cancel`, store cancel flag + `last_output`, dispatch watches cancel and keeps a
   failure tail; timeouts kill the process tree.
+- **M2.7** Merge queue (`engine::MergeQueue`): one merge at a time; rebase the task branch onto
+  the latest target in its own worktree, run the profile checks there, fast-forward the main
+  checkout (must be on the target, no tracked changes). Target moved during checks → rebase and
+  re-check (capped, then held). Conflict / dirty main → held; failed checks → failed with output
+  kept. After merge the worktree and branch are removed; a failed removal is logged.
 - **M3.1** Lock manager: path-glob + named-resource acquire/release with conflict detail.
 
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
-- M2 in progress. Next: **M2.7** merge queue, then **M2.9** e2e.
+- M2 in progress. Next: **M2.9** e2e (merge is not wired into `swarm-cli` yet).
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
 
 ## Known gaps

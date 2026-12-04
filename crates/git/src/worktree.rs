@@ -286,6 +286,22 @@ pub enum GitError {
     /// Commit message was blank.
     #[error("commit message must not be empty")]
     EmptyCommitMessage,
+    /// The main checkout is not on the branch Swarm merges into.
+    #[error("main checkout is on {found:?}, expected {expected:?}")]
+    WrongBranch {
+        /// Branch Swarm merges into.
+        expected: String,
+        /// Branch checked out (empty when HEAD is detached).
+        found: String,
+    },
+    /// The main checkout has uncommitted changes to tracked files, so Swarm will not move it.
+    #[error("main checkout {repo:?} has uncommitted changes: {}", paths.join(", "))]
+    DirtyCheckout {
+        /// The main checkout.
+        repo: PathBuf,
+        /// `git status --porcelain` lines.
+        paths: Vec<String>,
+    },
 }
 
 fn absolute_dir(path: &Path) -> Result<PathBuf, GitError> {

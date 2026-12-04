@@ -6,11 +6,15 @@
 
 mod commit;
 mod diff;
+mod merge;
 mod run;
 mod worktree;
 
 pub use commit::{CommitOutcome, commit_all};
 pub use diff::{changed_path_bufs, changed_paths};
+pub use merge::{
+    FastForwardOutcome, RebaseOutcome, delete_merged_branch, fast_forward, rebase_onto, rev_parse,
+};
 pub use worktree::{GitError, Worktree, Worktrees, default_root};
 
 /// Architectural layer of this crate (used by layering tests).

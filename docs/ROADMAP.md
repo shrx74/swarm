@@ -41,7 +41,7 @@ Legend: [x] done · [ ] open
 - [x] M2.4 Dispatch one task to one idle agent; prompt on stdin; stream events to the event log
 - [x] M2.5 Ownership check on the real diff (stray files → hold the task); Swarm makes the commit
 - [x] M2.6 Project checks from the profile (exit code gate)
-- [ ] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved
+- [x] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved
 - [x] M2.8 Deadlines and cancel (kill the whole tree), failure output kept on the task
 - [ ] M2.9 End-to-end test with `fake-agent`: submit → run → check → merge
 
