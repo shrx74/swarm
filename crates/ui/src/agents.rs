@@ -300,7 +300,17 @@ fn show_agent_row(
 
 fn show_add_form(ui: &mut egui::Ui, state: &mut AgentsPanelState, commands: &mut Vec<Command>) {
     ui.heading("Add agent");
-    egui::ComboBox::from_id_salt("add-provider")
+    show_add_form_with_salt(ui, state, "add-provider", commands);
+}
+
+/// Reusable add-agent form shared by the agents panel and the first-run wizard.
+pub(crate) fn show_add_form_with_salt(
+    ui: &mut egui::Ui,
+    state: &mut AgentsPanelState,
+    combo_salt: &str,
+    commands: &mut Vec<Command>,
+) {
+    egui::ComboBox::from_id_salt(combo_salt)
         .selected_text(state.add_provider.display_name())
         .show_ui(ui, |ui| {
             for kind in ProviderKind::ALL {

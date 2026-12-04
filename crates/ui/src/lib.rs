@@ -14,6 +14,7 @@ mod output;
 mod run_bar;
 mod timeline;
 mod usage;
+mod wizard;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -48,6 +49,10 @@ pub use timeline::{
 pub use usage::{
     BUCKET_CHART_HEIGHT, COST_TITLE_CHARS, CentralTab, USAGE_REFRESH, UsagePanelState, format_tier,
     format_window_tokens, remaining_line, show_usage_panel,
+};
+pub use wizard::{
+    RepoInspectionView, WizardState, WizardStep, doctor_status_color, doctor_status_label,
+    logged_in_agents,
 };
 
 /// Architectural layer of this crate (used by layering tests).
@@ -125,6 +130,7 @@ struct SwarmApp {
     central_tab: CentralTab,
     usage_panel: UsagePanelState,
     timeline_panel: TimelinePanelState,
+    wizard: WizardState,
 }
 
 impl SwarmApp {
@@ -151,7 +157,16 @@ impl SwarmApp {
             central_tab: CentralTab::Board,
             usage_panel: UsagePanelState::default(),
             timeline_panel: TimelinePanelState::default(),
+            wizard: WizardState::default(),
         }
+    }
+
+    fn sync_wizard_to_run_bar(&mut self) {
+        let repo = self.wizard.repo.trim();
+        if !repo.is_empty() {
+            self.run_bar.repo = repo.to_owned();
+        }
+        self.run_bar.profile = self.wizard.selected_profile.clone().unwrap_or_default();
     }
 
     fn drain_events(&mut self) {
@@ -211,6 +226,44 @@ impl SwarmApp {
                 }
                 Event::Timeline(view) => {
                     self.timeline_panel.apply(view);
+                }
+                Event::Doctor(report) => {
+                    self.wizard.apply_doctor(report);
+                }
+                Event::RepoInspected {
+                    path,
+                    is_git_repo,
+                    has_rojo_project,
+                    message,
+                } => {
+                    self.wizard
+                        .apply_repo_inspected(path, is_git_repo, has_rojo_project, message);
+                }
+                Event::Setup {
+                    repo,
+                    profile,
+                    first_run_done,
+                } => {
+                    if self.run_bar.repo.trim().is_empty()
+                        && let Some(ref path) = repo
+                    {
+                        self.run_bar.repo = path.to_string_lossy().into_owned();
+                    }
+                    if self.run_bar.profile.trim().is_empty()
+                        && let Some(ref name) = profile
+                    {
+                        self.run_bar.profile = name.clone();
+                    }
+                    let cmds = self.wizard.apply_setup(
+                        repo,
+                        profile,
+                        first_run_done,
+                        self.agents.is_empty(),
+                    );
+                    self.send_commands(cmds);
+                }
+                Event::Profiles(profiles) => {
+                    self.wizard.apply_profiles(profiles);
                 }
                 Event::Error(message) => {
                     self.last_error = Some(message);
@@ -387,8 +440,25 @@ impl eframe::App for SwarmApp {
         self.refresh_open_dashboard_tab();
 
         self.show_error_banner(ui);
-        if let Some(command) = run_bar::show_run_bar(ui, &mut self.run_bar) {
-            self.send_command(command);
+
+        if self.wizard.open {
+            let commands =
+                wizard::show_wizard(ui, &mut self.wizard, &self.agents, &mut self.agents_panel);
+            if !self.wizard.open {
+                self.sync_wizard_to_run_bar();
+            }
+            self.send_commands(commands);
+            return;
+        }
+
+        if let Some(action) = run_bar::show_run_bar(ui, &mut self.run_bar) {
+            match action {
+                run_bar::RunBarAction::Command(command) => self.send_command(command),
+                run_bar::RunBarAction::OpenWizard => {
+                    let commands = self.wizard.reopen();
+                    self.send_commands(commands);
+                }
+            }
         }
         let agent_commands = agents::show_agents(ui, &self.agents, &mut self.agents_panel);
         self.send_commands(agent_commands);

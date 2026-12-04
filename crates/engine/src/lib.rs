@@ -18,6 +18,7 @@ pub mod review;
 pub mod runner;
 pub mod schedule;
 pub mod service;
+pub mod setup;
 pub mod timeline;
 pub mod usage;
 
@@ -31,6 +32,7 @@ pub use conflicts::{ConflictScanError, ConflictWarning, ConflictWatch, scan};
 pub use dispatch::{
     Dispatched, EngineError, IdleAgent, Job, RetryJob, dispatch_one, dispatch_task, retry_task,
 };
+pub use doctor::{DoctorItem, DoctorReport, DoctorStatus};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use orchestrator::{
     Answer, CliOrchestrator, HEAVY_PREFIX, LIGHT_PREFIX, Orchestrator, OrchestratorError,
@@ -71,6 +73,7 @@ pub use usage::{
     persist_provider_quota, usage_dashboard, usage_views,
 };
 // Re-export store usage shapes the dashboard views carry so UI/tests need not depend on store.
+pub use setup::{WIZARD_FILE, WIZARD_SETTINGS_VERSION, WizardSettings};
 pub use swarm_store::{UsageBucket, WindowUsage};
 
 /// Architectural layer of this crate (used by layering tests).
