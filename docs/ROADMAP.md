@@ -74,7 +74,8 @@ Legend: [x] done · [ ] open
 - [x] M4.5 Review step for planned tasks: diff vs acceptance list
 - [x] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
 - [ ] M5.2b Login check off the engine thread (today it blocks other app commands up to 60 s)
-- [ ] M6.3b Start/stop `rojo serve` for a task's preview port from the CLI and the app
+- [ ] M6.3b Start/stop `rojo serve` for a task's preview port from the CLI and the app (engine
+  `PreviewServer` done; CLI/app commands left)
 - [x] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
 - [ ] M4.6b Retry a worker run that itself failed (non-zero exit, timeout) and checks that fail
   only after the merge-queue rebase (today both end `failed`); skip the second check run when
