@@ -85,3 +85,52 @@ async fn submit_returns_immediately_and_can_be_repeated() {
     let out = swarm(&data, &["task", "submit"]).await;
     assert_ne!(out.code, Some(0));
 }
+
+#[tokio::test]
+async fn cancel_stops_a_queued_task_and_refuses_finished_ones() {
+    let data = DataDir::new("cancel");
+    let out = swarm(&data, &["task", "submit", "never", "mind"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+
+    let out = swarm(&data, &["task", "cancel", "t1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("Cancelled t1"), "{}", out.stdout);
+
+    let out = swarm(&data, &["task", "list", "--json"]).await;
+    let rows: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(rows[0]["state"], "failed");
+    assert_eq!(rows[0]["reason"], "cancelled before it started");
+
+    // Already finished: nothing to cancel.
+    let out = swarm(&data, &["task", "cancel", "1"]).await;
+    assert_ne!(out.code, Some(0));
+    assert!(out.stderr.contains("nothing to cancel"), "{}", out.stderr);
+
+    let out = swarm(&data, &["task", "cancel", "t99"]).await;
+    assert_ne!(out.code, Some(0));
+    let out = swarm(&data, &["task", "cancel", "banana"]).await;
+    assert_ne!(out.code, Some(0));
+}
+
+#[tokio::test]
+async fn cancel_asks_the_owner_of_a_running_task() {
+    let data = DataDir::new("cancel running");
+    let out = swarm(&data, &["task", "submit", "long", "job"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    // Pretend another `task run` has started it.
+    {
+        let mut store = swarm_store::Store::open(&data.0.join(swarm_store::DB_FILE)).unwrap();
+        store
+            .transition_task(swarm_core::TaskId(1), swarm_core::TaskState::Running)
+            .unwrap();
+    }
+    let out = swarm(&data, &["task", "cancel", "t1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("Asked t1 to stop"), "{}", out.stdout);
+    let out = swarm(&data, &["task", "cancel", "t1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("already been asked"), "{}", out.stdout);
+
+    let store = swarm_store::Store::open(&data.0.join(swarm_store::DB_FILE)).unwrap();
+    assert!(store.cancel_requested(swarm_core::TaskId(1)).unwrap());
+}

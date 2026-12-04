@@ -10,6 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+dunce.workspace = true
+globset.workspace = true
+serde.workspace = true
 swarm-core.workspace = true
 swarm-git.workspace = true
 swarm-platform.workspace = true
@@ -18,6 +21,7 @@ swarm-store.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 swarm-locks.workspace = true

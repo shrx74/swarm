@@ -39,14 +39,14 @@ Legend: [x] done · [ ] open
 - [x] M2.3 Worktree manager: create on a short path outside the repo, `core.longpaths`, lock while
   running, unlock + remove after, retry deletes on Windows file locks, never junctions
 - [x] M2.4 Dispatch one task to one idle agent; prompt on stdin; stream events to the event log
-- [ ] M2.5 Ownership check on the real diff (stray files → hold the task); Swarm makes the commit
-- [ ] M2.6 Project checks from the profile (exit code gate)
+- [x] M2.5 Ownership check on the real diff (stray files → hold the task); Swarm makes the commit
+- [x] M2.6 Project checks from the profile (exit code gate)
 - [ ] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved
-- [ ] M2.8 Deadlines and cancel (kill the whole tree), failure output kept on the task
+- [x] M2.8 Deadlines and cancel (kill the whole tree), failure output kept on the task
 - [ ] M2.9 End-to-end test with `fake-agent`: submit → run → check → merge
 
 ## M3 — Parallel
-- [ ] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
+- [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
 - [ ] M3.2 Scheduler: idle agent + ready task + no lock overlap
 - [ ] M3.3 Per-account concurrency cap (default 1)
 - [ ] M3.4 Record usage/cost per run; prefer the agent with the most headroom

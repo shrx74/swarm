@@ -37,6 +37,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "events",
         sql: include_str!("../migrations/0003_events.sql"),
     },
+    Migration {
+        version: 4,
+        name: "task_output",
+        sql: include_str!("../migrations/0004_task_output.sql"),
+    },
 ];
 
 /// Schema version this build writes.
@@ -205,7 +210,7 @@ mod tests {
     #[test]
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
-        assert_eq!(latest_version(), 3);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("events"));
+        assert_eq!(latest_version(), 4);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("task_output"));
     }
 }

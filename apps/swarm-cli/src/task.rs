@@ -1,15 +1,16 @@
-//! `swarm-cli task submit | list | run`.
+//! `swarm-cli task submit | list | run | cancel`.
 //!
 //! Submit only writes a queued row and returns. It does not start an agent, so the inbox can
 //! be filled as fast as the user can type. `run` dispatches the oldest queued task to one
-//! logged-in agent.
+//! logged-in agent. `cancel` stops a queued task, or asks the process running a task to kill
+//! its agent (it polls the store and kills the whole process tree).
 
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use swarm_core::AgentId;
+use swarm_core::{AgentId, TaskId, TaskState};
 use swarm_engine::{IdleAgent, dispatch_one};
 use swarm_git::Worktrees;
 use swarm_providers::LoginStatus;
@@ -37,6 +38,8 @@ pub fn list(cli: &Cli, as_json: bool, out: &mut dyn Write) -> anyhow::Result<()>
                     "id": task.id.0,
                     "state": task.state().name(),
                     "prompt": task.prompt,
+                    "reason": task.state().reason(),
+                    "last_output": cli.store.task_output(task.id).ok().flatten(),
                 })
             })
             .collect();
@@ -60,6 +63,64 @@ pub fn list(cli: &Cli, as_json: bool, out: &mut dyn Write) -> anyhow::Result<()>
         )?;
     }
     Ok(())
+}
+
+/// Parse a task id as printed (`t7`) or bare (`7`).
+pub fn parse_task_id(text: &str) -> Result<TaskId, String> {
+    let digits = text.strip_prefix('t').unwrap_or(text);
+    digits
+        .parse::<u64>()
+        .map(TaskId)
+        .map_err(|_| format!("{text:?} is not a task id (e.g. t7)"))
+}
+
+/// What `task cancel` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The task was queued; it is now failed and will never start.
+    Dequeued,
+    /// The task is running; its owner was asked to kill the agent.
+    Requested,
+    /// The task is running and a request was already pending.
+    AlreadyRequested,
+}
+
+/// `task cancel`.
+pub fn cancel(cli: &mut Cli, id: TaskId, out: &mut dyn Write) -> anyhow::Result<CancelOutcome> {
+    let record = cli
+        .store
+        .task(id)?
+        .with_context(|| format!("no task {id}"))?;
+    let outcome = match record.state() {
+        TaskState::Queued => {
+            cli.store.transition_task(
+                id,
+                TaskState::Failed {
+                    reason: "cancelled before it started".into(),
+                },
+            )?;
+            cli.store
+                .add_event("cancel", Some(id), None, "cancelled before it started")?;
+            writeln!(out, "Cancelled {id}; it had not started.")?;
+            CancelOutcome::Dequeued
+        }
+        TaskState::Running => {
+            if cli.store.request_cancel(id)? {
+                cli.store
+                    .add_event("cancel", Some(id), None, "cancel requested")?;
+                writeln!(
+                    out,
+                    "Asked {id} to stop. The process running it kills the agent within a second."
+                )?;
+                CancelOutcome::Requested
+            } else {
+                writeln!(out, "{id} has already been asked to stop.")?;
+                CancelOutcome::AlreadyRequested
+            }
+        }
+        other => anyhow::bail!("{id} is {}; there is nothing to cancel", other.name()),
+    };
+    Ok(outcome)
 }
 
 /// `task run`: if `agent` is logged in, dispatch the oldest queued task in `repo`.
@@ -93,6 +154,8 @@ pub async fn run_one(
         }
     }
     let worktrees = Worktrees::new(worktree_root)?;
+    // Simple tasks have no plan yet: empty owns = any path except .git / lock files.
+    let owns: &[String] = &[];
     let Some(done) = dispatch_one(
         &mut cli.store,
         &IdleAgent {
@@ -102,6 +165,7 @@ pub async fn run_one(
         },
         &worktrees,
         repo,
+        owns,
         timeout,
         CancellationToken::new(),
     )

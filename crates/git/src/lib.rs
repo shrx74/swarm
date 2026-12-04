@@ -4,8 +4,13 @@
 //! It sits above `platform` because every git command goes through `platform::process`.
 #![forbid(unsafe_code)]
 
+mod commit;
+mod diff;
+mod run;
 mod worktree;
 
+pub use commit::{CommitOutcome, commit_all};
+pub use diff::{changed_path_bufs, changed_paths};
 pub use worktree::{GitError, Worktree, Worktrees, default_root};
 
 /// Architectural layer of this crate (used by layering tests).

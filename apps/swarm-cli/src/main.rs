@@ -72,6 +72,12 @@ enum TaskCommand {
         #[arg(long, default_value_t = 30)]
         timeout_mins: u64,
     },
+    /// Cancel a task: a queued one never starts; a running one has its agent killed.
+    Cancel {
+        /// Task id, e.g. t7.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -229,6 +235,9 @@ async fn task_command(
             task::submit(cli, &text, out)?;
         }
         TaskCommand::List { json } => task::list(cli, json, out)?,
+        TaskCommand::Cancel { id } => {
+            task::cancel(cli, id, out)?;
+        }
         TaskCommand::Run {
             agent,
             repo,

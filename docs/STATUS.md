@@ -22,11 +22,19 @@ _Last updated: 2026-12-04_
   runs, unlock, remove with retries, refuse symlinks and junctions.
 - **M2.4** `dispatch_one` gives the oldest queued task to one idle agent (prompt on stdin) and
   writes the event log. `swarm-cli task run` is the command. The worktree stays until merge.
+- **M2.5** After a successful run, Swarm diffs the worktree: paths outside `owns` (or `.git` /
+  lock files) hold the task; otherwise Swarm commits on the task branch. Empty `owns` = simple
+  task (anything except never-valid paths).
+- **M2.6** Project profile checks library (`ProjectProfile` / `run_checks`); empty checks pass;
+  non-zero / timeout / cancel fail the gate. Not wired into dispatch yet (merge does that in M2.7).
+- **M2.8** `task cancel`, store cancel flag + `last_output`, dispatch watches cancel and keeps a
+  failure tail; timeouts kill the process tree.
+- **M3.1** Lock manager: path-glob + named-resource acquire/release with conflict detail.
 
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
-- M2 in progress. Next: **M2.5** ownership check on the real diff (stray files hold the task); Swarm makes the commit.
+- M2 in progress. Next: **M2.7** merge queue, then **M2.9** e2e.
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
 
 ## Known gaps

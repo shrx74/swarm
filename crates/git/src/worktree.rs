@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use swarm_core::TaskId;
-use swarm_platform::process::{self, OutputLine, ProcessError, ProcessSpec, Stream};
-use tokio_util::sync::CancellationToken;
+use swarm_platform::process::ProcessError;
 
 /// Where worktrees are created when the caller does not choose a folder.
 ///
@@ -230,35 +229,7 @@ impl Worktrees {
     }
 
     async fn git(&self, repo: &Path, args: &[OsString]) -> Result<String, GitError> {
-        let mut spec = ProcessSpec::new("git", Duration::from_secs(120))
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .arg("-C")
-            .arg(repo);
-        for arg in args {
-            spec = spec.arg(arg);
-        }
-        let shown = args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let (outcome, lines) = process::run_collect(spec, CancellationToken::new())
-            .await
-            .map_err(|source| GitError::Process {
-                command: shown.clone(),
-                source,
-            })?;
-        let stdout = collect(&lines, Stream::Stdout);
-        let stderr = collect(&lines, Stream::Stderr);
-        if !outcome.success() {
-            return Err(GitError::Command {
-                command: shown,
-                code: outcome.exit_code,
-                stdout,
-                stderr,
-            });
-        }
-        Ok(stdout)
+        crate::run::git(repo, args).await
     }
 }
 
@@ -312,6 +283,9 @@ pub enum GitError {
         #[source]
         source: std::io::Error,
     },
+    /// Commit message was blank.
+    #[error("commit message must not be empty")]
+    EmptyCommitMessage,
 }
 
 fn absolute_dir(path: &Path) -> Result<PathBuf, GitError> {
@@ -375,15 +349,6 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
         }
     }
     false
-}
-
-fn collect(lines: &[OutputLine], stream: Stream) -> String {
-    lines
-        .iter()
-        .filter(|line| line.stream == stream)
-        .map(|line| line.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn porcelain_locked(text: &str, path: &Path) -> bool {

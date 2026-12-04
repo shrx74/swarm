@@ -11,6 +11,7 @@
 pub mod agents;
 pub mod events;
 pub mod migrate;
+pub mod output;
 pub mod runs;
 pub mod tasks;
 
@@ -21,6 +22,7 @@ use swarm_core::{TaskId, Timestamp};
 
 pub use agents::{AgentRecord, NewAgent};
 pub use events::{EventRecord, MAX_EVENT_MESSAGE_CHARS};
+pub use output::MAX_TASK_OUTPUT_CHARS;
 pub use runs::TaskRun;
 pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};
 

@@ -2,18 +2,25 @@
 //!
 //! The caller has already decided the agent is idle (logged in and not busy). This starts a
 //! worktree, locks it, runs the agent with the prompt on stdin, writes the events, then
-//! unlocks. The worktree stays until a later merge removes it. A failed start marks the task
-//! failed so it does not sit in `running`.
+//! unlocks. On success, Swarm checks ownership on the real diff and makes the commit. The
+//! worktree stays until a later merge removes it.
+//!
+//! The run stops at `timeout`, when `cancel` fires, or when another process asks through the
+//! store ([`Store::request_cancel`]); each kills the agent's whole process tree. A run that does
+//! not succeed keeps the tail of the agent's output on the task.
 
 use std::time::Duration;
 
 use swarm_core::{AgentId, TaskId, TaskState};
-use swarm_git::{Worktree, Worktrees};
+use swarm_git::{CommitOutcome, Worktree, Worktrees, changed_paths, commit_all};
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{AgentEvent, Provider, RunRequest, RunStatus};
 use swarm_store::{Store, StoreError, TaskRun};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::cancel;
+use crate::ownership::{self, OwnershipError};
 
 /// An agent that is logged in and free. Dispatch does not check the login again.
 pub struct IdleAgent<'a> {
@@ -47,14 +54,21 @@ pub enum EngineError {
     /// Git failed before the task could be marked failed.
     #[error(transparent)]
     Git(#[from] swarm_git::GitError),
+    /// An owns glob was invalid.
+    #[error(transparent)]
+    Ownership(#[from] OwnershipError),
 }
 
 /// Dispatch the oldest queued task to `agent`. `Ok(None)` when the inbox is empty.
+///
+/// `owns` are path globs the task may change. Empty means any path except `.git` and lock files
+/// (simple tasks before a plan exists).
 pub async fn dispatch_one(
     store: &mut Store,
     agent: &IdleAgent<'_>,
     worktrees: &Worktrees,
     repo: &std::path::Path,
+    owns: &[String],
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Option<Dispatched>, EngineError> {
@@ -99,6 +113,7 @@ pub async fn dispatch_one(
     store.add_event("lock", Some(id), Some(agent.id), "worktree locked")?;
 
     let (tx, collector) = collect_events();
+    let run_token = cancel.child_token();
     let run = driver::run(
         agent.provider,
         agent.context,
@@ -110,11 +125,22 @@ pub async fn dispatch_one(
             timeout,
         },
         tx,
-        cancel,
-    )
+        run_token.clone(),
+    );
+    let run = cancel::watch(run, &run_token, cancel::CANCEL_POLL, || {
+        store.cancel_requested(id).unwrap_or(false)
+    })
     .await;
     let events = collector.await.unwrap_or_default();
     record_agent_events(store, id, agent.id, &events)?;
+    if run_token.is_cancelled() && !cancel.is_cancelled() {
+        store.add_event(
+            "cancel",
+            Some(id),
+            Some(agent.id),
+            "cancel requested; process tree killed",
+        )?;
+    }
 
     match worktrees.unlock(&worktree).await {
         Ok(()) => store.add_event("unlock", Some(id), Some(agent.id), "worktree unlocked")?,
@@ -123,23 +149,93 @@ pub async fn dispatch_one(
 
     let summary = match run {
         Ok(summary) => summary,
-        Err(err) => return fail(store, id, agent.id, Some(&worktree), &err.to_string()),
+        Err(err) => {
+            store.set_task_output(id, &cancel::failure_output(&events, None))?;
+            return fail(store, id, agent.id, Some(&worktree), &err.to_string());
+        }
     };
     if let Some(session) = &summary.session_id {
         store.set_task_session(id, session)?;
     }
-    let state = task_state(&summary.status);
     store.add_event(
         "finished",
         Some(id),
         Some(agent.id),
         &finish_message(&summary.status, summary.final_text.as_deref()),
     )?;
+
+    if !matches!(summary.status, RunStatus::Success) {
+        let output = cancel::failure_output(&events, summary.final_text.as_deref());
+        store.set_task_output(id, &output)?;
+        let state = task_state(&summary.status);
+        store.transition_task(id, state.clone())?;
+        return Ok(Some(Dispatched {
+            task: id,
+            agent: AgentId::clone(agent.id),
+            worktree: Some(worktree),
+            state,
+        }));
+    }
+
+    finish_success(store, agent.id, &worktree, owns).await
+}
+
+async fn finish_success(
+    store: &mut Store,
+    agent: &AgentId,
+    worktree: &Worktree,
+    owns: &[String],
+) -> Result<Option<Dispatched>, EngineError> {
+    let id = worktree.task;
+    let changed = match changed_paths(&worktree.path).await {
+        Ok(paths) => paths,
+        Err(err) => return fail(store, id, agent, Some(worktree), &err.to_string()),
+    };
+    store.add_event(
+        "diff",
+        Some(id),
+        Some(agent),
+        &format!("{} path(s) changed", changed.len()),
+    )?;
+
+    let stray = ownership::stray_paths(&changed, owns)?;
+    if !stray.is_empty() {
+        let reason = ownership::hold_reason(&stray);
+        store.add_event("ownership", Some(id), Some(agent), &reason)?;
+        let state = TaskState::Held {
+            reason: reason.clone(),
+        };
+        store.transition_task(id, state.clone())?;
+        return Ok(Some(Dispatched {
+            task: id,
+            agent: agent.clone(),
+            worktree: Some(worktree.clone()),
+            state,
+        }));
+    }
+
+    let message = format!("swarm: {id}");
+    match commit_all(&worktree.path, &message).await {
+        Ok(CommitOutcome::Empty) => {
+            store.add_event("commit", Some(id), Some(agent), "nothing to commit")?;
+        }
+        Ok(CommitOutcome::Committed { sha }) => {
+            store.add_event(
+                "commit",
+                Some(id),
+                Some(agent),
+                &format!("swarm commit {sha}"),
+            )?;
+        }
+        Err(err) => return fail(store, id, agent, Some(worktree), &err.to_string()),
+    }
+
+    let state = TaskState::Reviewing;
     store.transition_task(id, state.clone())?;
     Ok(Some(Dispatched {
         task: id,
-        agent: AgentId::clone(agent.id),
-        worktree: Some(worktree),
+        agent: agent.clone(),
+        worktree: Some(worktree.clone()),
         state,
     }))
 }
