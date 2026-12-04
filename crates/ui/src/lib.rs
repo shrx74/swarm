@@ -89,7 +89,15 @@ pub fn run(
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let waker = Box::new(move || ctx.request_repaint());
-            match EngineService::start(data_dir, waker, providers) {
+            match EngineService::start_with(
+                data_dir,
+                waker,
+                providers,
+                swarm_engine::EngineOptions {
+                    check_updates: true,
+                    ..Default::default()
+                },
+            ) {
                 Ok(engine) => Ok(Box::new(SwarmApp::new(engine, startup_notices.clone()))
                     as Box<dyn eframe::App>),
                 Err(e) => Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),

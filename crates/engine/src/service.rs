@@ -460,6 +460,9 @@ pub struct EngineOptions {
     /// When `None`, the engine looks beside [`std::env::current_exe`] (Windows only). Tests may
     /// inject a stand-in binary; this is not a process-wide global.
     pub login_cli: Option<PathBuf>,
+    /// Ask GitHub Releases for a newer version on start (M7.5). Off by default so tests and
+    /// headless callers never touch the network; the desktop app turns it on.
+    pub check_updates: bool,
 }
 
 /// Entry point that spawns the background engine.
@@ -669,7 +672,7 @@ fn engine_thread(
             first_run_done: setup.first_run_done,
         },
     );
-    if !cfg!(test) {
+    if options.check_updates {
         start_update_check(&runtime, &event_tx, &waker);
     }
 
@@ -3494,6 +3497,7 @@ mod tests {
             fake_providers(),
             EngineOptions {
                 login_cli: Some(fake),
+                check_updates: false,
             },
         )
         .unwrap();
