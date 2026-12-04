@@ -115,7 +115,7 @@ Legend: [x] done · [ ] open
 - [x] M6.3c App button to start/stop a task's preview (engine reports whether the profile runs
   Rojo; previews stop when the task leaves running/reviewing/held, the runner stops or the app
   exits)
-- [ ] T.1 Flaky test: `preview::tests::release_frees_port_for_reuse` probes an OS-picked port
+- [x] T.1 Flaky test: `preview::tests::release_frees_port_for_reuse` probes an OS-picked port
   that another socket can take between release and reuse (failed once in many full runs)
 - [x] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
 - [x] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board

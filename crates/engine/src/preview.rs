@@ -517,7 +517,12 @@ fn push_recent_line(buf: &Mutex<VecDeque<String>>, line: String) {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )]
 
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::{Path, PathBuf};
@@ -636,23 +641,36 @@ mod tests {
 
     #[test]
     fn release_frees_port_for_reuse() {
-        let (probe, port) = bind_ephemeral();
-        drop(probe);
-        let mut pool = PortPool::new(port..=port);
+        const MAX_ATTEMPTS: usize = 10;
+        for _ in 0..MAX_ATTEMPTS {
+            let (probe, port) = bind_ephemeral();
+            drop(probe);
+            let mut pool = PortPool::new(port..=port);
 
-        let first = pool.allocate(TaskId(1)).unwrap();
-        assert_eq!(first, port);
-        assert!(matches!(
-            pool.allocate(TaskId(2)),
-            Err(PreviewError::NoFreePort { .. })
-        ));
+            let first = match pool.allocate(TaskId(1)) {
+                Ok(allocated) => allocated,
+                Err(PreviewError::NoFreePort { .. }) => continue,
+                Err(err) => panic!("unexpected error allocating port {port}: {err}"),
+            };
+            assert_eq!(first, port);
+            assert!(matches!(
+                pool.allocate(TaskId(2)),
+                Err(PreviewError::NoFreePort { .. })
+            ));
 
-        pool.release(TaskId(1));
-        assert_eq!(pool.port_of(TaskId(1)), None);
+            pool.release(TaskId(1));
+            assert_eq!(pool.port_of(TaskId(1)), None);
 
-        let reused = pool.allocate(TaskId(2)).unwrap();
-        assert_eq!(reused, port);
-        assert_eq!(pool.port_of(TaskId(2)), Some(port));
+            let reused = match pool.allocate(TaskId(2)) {
+                Ok(allocated) => allocated,
+                Err(PreviewError::NoFreePort { .. }) => continue,
+                Err(err) => panic!("unexpected error re-allocating port {port}: {err}"),
+            };
+            assert_eq!(reused, port);
+            assert_eq!(pool.port_of(TaskId(2)), Some(port));
+            return;
+        }
+        panic!("ephemeral port was reclaimed by another socket on all {MAX_ATTEMPTS} attempts");
     }
 
     #[test]
