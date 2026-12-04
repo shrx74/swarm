@@ -85,7 +85,8 @@ Legend: [x] done · [ ] open
   (today `CliOrchestrator` runs in the folder it is given, with the worker permissions). Verify the
   Codex strict schema (`$ref` with siblings) in one live run
 - [x] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
-- [ ] M4.7 Safety net for "simple" tasks that touch too many files or locked files
+- [x] M4.7 Safety net for "simple" tasks that touch too many files or locked files (files another
+  running task owns → held; more than `simple_file_limit` (20) → orchestrator review, else held)
 - [x] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
 
 ## M5 — Desktop app (egui)

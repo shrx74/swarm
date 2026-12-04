@@ -112,6 +112,7 @@ fn config(s: &Setup) -> RunnerConfig {
         run_timeout: Duration::from_secs(60),
         orchestrator_timeout: Duration::from_secs(30),
         max_retries: 2,
+        simple_file_limit: 20,
     }
 }
 
@@ -490,24 +491,140 @@ async fn agent_output_is_in_the_log_while_the_run_is_still_going() {
     let first = runner.step(&mut store).await.unwrap();
     assert_eq!(first.started, [t]);
 
-    let deadline = std::time::Instant::now() + Duration::from_millis(7000);
+    // Poll until the run ends (60 s deadline in the config): the agent's line must show up
+    // before the run's `finished` entry is written.
     let mut seen = false;
-    while std::time::Instant::now() < deadline {
-        if kinds(&store, t)
-            .iter()
-            .any(|(k, m)| k == "text" && m == "working on it")
-        {
-            seen = true;
+    while matches!(
+        store.task(t).unwrap().unwrap().state(),
+        TaskState::Queued | TaskState::Running
+    ) {
+        let log = kinds(&store, t);
+        if log.iter().any(|(k, m)| k == "text" && m == "working on it") {
+            seen = !log.iter().any(|(k, _)| k == "finished");
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(seen, "{:?}", kinds(&store, t));
-    assert_eq!(
-        store.task(t).unwrap().unwrap().state(),
-        &TaskState::Running,
-        "the run has not finished yet"
-    );
     runner.run_until_idle(&mut store).await.unwrap();
     assert_eq!(store.task(t).unwrap().unwrap().state(), &TaskState::Merged);
+}
+
+#[tokio::test]
+async fn a_simple_task_that_changes_too_many_files_is_held_without_an_orchestrator() {
+    let s = setup("toomany").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick tidy").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--write", "a.txt=1", "--write", "b.txt=2", "--write", "c.txt=3",
+        ],
+    )];
+    let mut cfg = config(&s);
+    cfg.simple_file_limit = 2;
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason }
+            if reason.contains("changed 3 files (limit 2)") && reason.contains("a.txt")),
+        "{state:?} {:?}",
+        kinds(&store, t)
+    );
+    assert!(kinds(&store, t).iter().any(|(k, _)| k == "safety"));
+    assert!(!s.repo.join("a.txt").exists());
+}
+
+#[tokio::test]
+async fn an_oversized_simple_task_merges_when_the_orchestrator_reviews_it() {
+    let s = setup("toomanyok").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick tidy").unwrap().id;
+    let agents = vec![
+        // Named to sort last, so the worker (not the orchestrator) takes the task.
+        agent(&s.app, "zorch", &["--structured-if", PASS]),
+        agent(
+            &s.app,
+            "w1",
+            &[
+                "--write", "a.txt=1", "--write", "b.txt=2", "--write", "c.txt=3",
+            ],
+        ),
+    ];
+    let mut cfg = config(&s);
+    cfg.simple_file_limit = 2;
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "review" && m.contains("the review passed it")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_simple_task_that_edits_a_file_another_running_task_owns_is_held() {
+    let s = setup("lockedfile").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan shared work").unwrap().id;
+    let simple = store.add_task("!quick quick fix").unwrap().id;
+    let plan = serde_json::json!({
+        "kind": "multi",
+        "subtasks": [
+            {"id": "one", "title": "One", "prompt": "Write shared.txt", "owns": ["shared.txt"],
+             "preferred_agent": "w1", "acceptance": ["ok"]}
+        ]
+    })
+    .to_string();
+    let agents = vec![
+        agent(
+            &s.app,
+            "zorch",
+            &["--structured", &plan, "--structured-if", PASS],
+        ),
+        agent(
+            &s.app,
+            "w1",
+            &["--write", "shared.txt=planned", "--sleep-ms", "6000"],
+        ),
+        agent(&s.app, "w2", &["--write", "shared.txt=quick"]),
+    ];
+    let mut runner = Runner::new(
+        config(&s),
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let state = store.task(simple).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason }
+            if reason.contains("shared.txt (owned by t")),
+        "{state:?} {:?}",
+        kinds(&store, simple)
+    );
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("shared.txt")).unwrap(),
+        "planned"
+    );
 }

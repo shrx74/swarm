@@ -37,7 +37,10 @@ pub use prompts::{
     render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
 };
 pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
-pub use runner::{DEFAULT_MAX_RETRIES, Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport};
+pub use runner::{
+    DEFAULT_MAX_RETRIES, DEFAULT_SIMPLE_FILE_LIMIT, Runner, RunnerAgent, RunnerConfig, RunnerError,
+    StepReport,
+};
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 pub use service::{
     AGENT_OUTPUT_KINDS, AGENT_OUTPUT_LIMIT, AgentRow, Command, DEFAULT_ORCHESTRATOR_TIMEOUT,

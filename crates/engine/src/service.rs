@@ -714,6 +714,7 @@ fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Opt
         run_timeout: DEFAULT_RUN_TIMEOUT,
         orchestrator_timeout: DEFAULT_ORCHESTRATOR_TIMEOUT,
         max_retries: crate::runner::DEFAULT_MAX_RETRIES,
+        simple_file_limit: crate::runner::DEFAULT_SIMPLE_FILE_LIMIT,
     };
     let cancel = CancellationToken::new();
     let child = cancel.child_token();

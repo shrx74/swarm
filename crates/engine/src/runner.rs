@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_core::{AgentId, AgentState, Subtask, TaskId, TaskState, Timestamp};
-use swarm_git::{Worktrees, branch_diff};
+use swarm_git::{Worktrees, branch_changed_paths, branch_diff};
 use swarm_locks::{LockGuard, LockManager};
 use swarm_providers::Provider;
 use swarm_providers::driver::AgentContext;
@@ -76,7 +76,13 @@ pub struct RunnerConfig {
     /// How many times a run that fails its checks or review goes back to its agent before
     /// the task is held for the person.
     pub max_retries: u32,
+    /// Most files a simple task may change before it needs the orchestrator's review (or the
+    /// person's, when there is no orchestrator).
+    pub simple_file_limit: usize,
 }
+
+/// Default for [`RunnerConfig::simple_file_limit`].
+pub const DEFAULT_SIMPLE_FILE_LIMIT: usize = 20;
 
 /// Default for [`RunnerConfig::max_retries`].
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
@@ -153,6 +159,8 @@ enum Verified {
         agent: AgentId,
         reset_at: Option<Timestamp>,
     },
+    /// The run must wait for the person (the safety net caught it).
+    Hold(String),
     /// Verification itself could not run.
     Error(String),
 }
@@ -357,6 +365,10 @@ impl Runner {
                     ),
                 };
                 store.add_event("review", Some(task), Some(&agent), &message)?;
+            }
+            Verified::Hold(reason) => {
+                store.add_event("safety", Some(task), None, &reason)?;
+                store.transition_task(task, held(&reason))?;
             }
             Verified::Error(err) => {
                 let reason = format!("could not verify the run: {err}");
@@ -764,48 +776,58 @@ impl Runner {
                 continue; // a planned task closing, never merged itself
             };
             let spec = store.subtask_spec(task.id)?;
-            let reviewer = match &spec {
-                Some(_) => match self.orchestrator_agent().cloned() {
-                    Some(agent) => {
-                        if store.rate_limit(&agent.id, now)?.is_some() {
-                            tracing_skip(store, task.id, "review waits for the orchestrator")?;
-                            continue;
-                        }
-                        Some(agent)
+            let orchestrator = match self.orchestrator_agent().cloned() {
+                Some(agent) if store.rate_limit(&agent.id, now)?.is_some() => {
+                    if spec.is_some() {
+                        tracing_skip(store, task.id, "review waits for the orchestrator")?;
+                        continue;
                     }
-                    None => None,
-                },
-                None => None,
+                    None
+                }
+                other => other,
             };
-            if reviewer.is_none() && self.cfg.profile.checks().is_empty() {
-                let note = if spec.is_some() {
-                    "no checks, and no orchestrator to review"
-                } else {
-                    "simple task, no checks to run"
-                };
-                store.add_event("review", Some(task.id), None, &format!("approved: {note}"))?;
+            let (reviewer, acceptance, safety) = match spec {
+                Some(spec) => (orchestrator, spec.acceptance, None),
+                // Simple tasks get no review, only the safety net: a run that strays into
+                // another task's locked files, or changes more files than a simple task should,
+                // does not merge on its own.
+                None => (
+                    None,
+                    Vec::new(),
+                    Some(Safety {
+                        limit: self.cfg.simple_file_limit,
+                        locks: self.locks.clone(),
+                        owner: task.id.to_string(),
+                        reviewer: orchestrator,
+                        task: override_of(&task.prompt)
+                            .map(|(_, rest)| rest.to_owned())
+                            .unwrap_or_else(|| task.prompt.clone()),
+                    }),
+                ),
+            };
+            if reviewer.is_none() && safety.is_none() && self.cfg.profile.checks().is_empty() {
+                store.add_event(
+                    "review",
+                    Some(task.id),
+                    None,
+                    "approved: no checks, and no orchestrator to review",
+                )?;
                 self.approved.insert(task.id);
                 report.approved.push(task.id);
                 continue;
             }
             self.active.insert(task.id);
             let id = task.id;
-            let profile = self.cfg.profile.clone();
-            let target = self.cfg.target.clone();
-            let cfg = self.cfg.clone();
-            let cancel = self.cancel.clone();
-            let acceptance = spec.map(|s| s.acceptance).unwrap_or_default();
+            let job = VerifyJob {
+                cfg: self.cfg.clone(),
+                worktree: run.worktree,
+                reviewer,
+                acceptance,
+                safety,
+                cancel: self.cancel.clone(),
+            };
             self.work.spawn(async move {
-                let result = verify(
-                    &cfg,
-                    &profile,
-                    &target,
-                    &run.worktree,
-                    reviewer.as_ref(),
-                    &acceptance,
-                    cancel,
-                )
-                .await;
+                let result = verify(job).await;
                 Done::Verify { task: id, result }
             });
         }
@@ -965,17 +987,91 @@ async fn run_job(
         .map_err(|e: EngineError| e.to_string())
 }
 
-/// Checks in the worktree, then (with a reviewer) the orchestrator's review of the diff.
-async fn verify(
-    cfg: &RunnerConfig,
-    profile: &ProjectProfile,
-    target: &str,
-    worktree: &std::path::Path,
-    reviewer: Option<&RunnerAgent>,
-    acceptance: &[String],
+/// The safety net for a simple task (M4.7).
+struct Safety {
+    /// Most files a simple task may change before it needs a review.
+    limit: usize,
+    /// The runner's locks, to find files another running task owns.
+    locks: swarm_locks::LockManager,
+    /// This task's lock owner name (its own locks never count).
+    owner: String,
+    /// Reviews an oversized change, when there is a free orchestrator.
+    reviewer: Option<RunnerAgent>,
+    /// What the person asked for (the review's yardstick).
+    task: String,
+}
+
+/// Everything one verification needs, owned so it can run on its own tokio task.
+struct VerifyJob {
+    cfg: RunnerConfig,
+    worktree: PathBuf,
+    reviewer: Option<RunnerAgent>,
+    acceptance: Vec<String>,
+    safety: Option<Safety>,
     cancel: CancellationToken,
-) -> Verified {
-    let report = match run_checks(profile, worktree, cancel.clone()).await {
+}
+
+/// The safety net, then checks in the worktree, then (with a reviewer) the orchestrator's
+/// review of the diff.
+async fn verify(job: VerifyJob) -> Verified {
+    let VerifyJob {
+        cfg,
+        worktree,
+        mut reviewer,
+        mut acceptance,
+        safety,
+        cancel,
+    } = job;
+    let mut oversized = None;
+    if let Some(safety) = safety {
+        let paths = match branch_changed_paths(&worktree, &cfg.target).await {
+            Ok(paths) => paths,
+            Err(err) => return Verified::Error(format!("changed files: {err}")),
+        };
+        let locked: Vec<String> = paths
+            .iter()
+            .filter_map(|path| {
+                safety
+                    .locks
+                    .owner_of_path(path)
+                    .filter(|owner| owner != &safety.owner)
+                    .map(|owner| format!("{path} (owned by {owner})"))
+            })
+            .collect();
+        if !locked.is_empty() {
+            return Verified::Hold(format!(
+                "safety net: a simple task changed files another running task owns: {}",
+                short_list(&locked)
+            ));
+        }
+        if paths.len() > safety.limit {
+            let why = format!(
+                "safety net: a simple task changed {} files (limit {})",
+                paths.len(),
+                safety.limit
+            );
+            match safety.reviewer {
+                Some(agent) => {
+                    reviewer = Some(agent);
+                    acceptance =
+                        vec![
+                        format!("The change does what was asked, and only that: {}", safety.task),
+                        "Every changed file is needed for it; nothing unrelated is reformatted, \
+                         renamed or rewritten"
+                            .to_owned(),
+                    ];
+                    oversized = Some(why);
+                }
+                None => {
+                    return Verified::Hold(format!(
+                        "{why}; no free orchestrator to review it: {}",
+                        short_list(&paths)
+                    ));
+                }
+            }
+        }
+    }
+    let report = match run_checks(&cfg.profile, &worktree, cancel.clone()).await {
         Ok(report) => report,
         Err(err) => return Verified::Error(err.to_string()),
     };
@@ -997,24 +1093,31 @@ async fn verify(
             note: checks_summary,
         };
     };
-    let diff = match branch_diff(worktree, target).await {
+    let diff = match branch_diff(&worktree, &cfg.target).await {
         Ok(diff) => diff,
         Err(err) => return Verified::Error(format!("diff for review: {err}")),
     };
-    let o = cli(agent, cfg, cancel);
+    let o = cli(&agent, &cfg, cancel);
     let input = ReviewInput {
-        acceptance,
+        acceptance: &acceptance,
         diff: &diff,
         checks_summary: &checks_summary,
     };
     match review::review(&o, &input, None).await {
         Ok(outcome) => match outcome.review.verdict {
             Verdict::Pass => Verified::Approved {
-                note: format!("{checks_summary}; review passed"),
+                note: match &oversized {
+                    Some(why) => format!("{checks_summary}; {why}, and the review passed it"),
+                    None => format!("{checks_summary}; review passed"),
+                },
             },
             Verdict::Fail => {
                 let reasons = outcome.review.reasons;
                 let why = format!("review failed: {}", reasons.join("; "));
+                // An oversized simple change the orchestrator rejects goes to the person.
+                if let Some(oversized) = oversized {
+                    return Verified::Hold(format!("{oversized}; {why}"));
+                }
                 let feedback = reasons
                     .iter()
                     .map(|r| format!("- {r}"))
@@ -1030,6 +1133,22 @@ async fn verify(
             }
         }
         Err(err) => Verified::Error(format!("review: {err}")),
+    }
+}
+
+/// The first few entries of `items`, and how many more.
+fn short_list(items: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let head = items
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > SHOWN {
+        format!("{head} and {} more", items.len() - SHOWN)
+    } else {
+        head
     }
 }
 

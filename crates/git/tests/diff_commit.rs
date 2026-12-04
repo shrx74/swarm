@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use swarm_git::{
-    CommitOutcome, GitError, MergePreview, branch_diff, changed_paths, commit_all, preview_merge,
+    CommitOutcome, GitError, MergePreview, branch_changed_paths, branch_diff, changed_paths,
+    commit_all, preview_merge,
 };
 use swarm_platform::process::{self, ProcessSpec};
 use tokio_util::sync::CancellationToken;
