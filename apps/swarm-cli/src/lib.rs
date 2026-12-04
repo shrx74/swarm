@@ -8,6 +8,7 @@ pub mod agent;
 pub mod keys;
 pub mod login;
 pub mod task;
+pub mod watch;
 
 use std::sync::Arc;
 
