@@ -18,6 +18,7 @@ pub mod review;
 pub mod runner;
 pub mod schedule;
 pub mod service;
+pub mod setup;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
@@ -27,6 +28,7 @@ pub use conflicts::{ConflictScanError, ConflictWarning, ConflictWatch, scan};
 pub use dispatch::{
     Dispatched, EngineError, IdleAgent, Job, RetryJob, dispatch_one, dispatch_task, retry_task,
 };
+pub use doctor::{DoctorItem, DoctorReport, DoctorStatus};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use orchestrator::{
     Answer, CliOrchestrator, HEAVY_PREFIX, LIGHT_PREFIX, Orchestrator, OrchestratorError,
@@ -53,6 +55,7 @@ pub use service::{
     ProviderFactory, RUNNER_IDLE_POLL, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH,
     ServiceError, Snapshot, TaskRow, login_cli_missing_message, resolve_login_cli,
 };
+pub use setup::{WIZARD_FILE, WIZARD_SETTINGS_VERSION, WizardSettings};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;

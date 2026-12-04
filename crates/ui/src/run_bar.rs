@@ -72,9 +72,17 @@ pub fn optional_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
-/// Draw the run bar. Returns a command when Start or Stop is clicked.
-pub fn show_run_bar(ui: &mut egui::Ui, state: &mut RunBarState) -> Option<Command> {
-    let mut command = None;
+/// User action from the top run bar.
+pub(crate) enum RunBarAction {
+    /// Send a runner command to the engine.
+    Command(Command),
+    /// Reopen the first-run setup wizard.
+    OpenWizard,
+}
+
+/// Draw the run bar. Returns an action when Start, Stop, or Setup wizard is clicked.
+pub(crate) fn show_run_bar(ui: &mut egui::Ui, state: &mut RunBarState) -> Option<RunBarAction> {
+    let mut action = None;
     egui::Panel::top("run_bar").show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.heading("Run");
@@ -106,11 +114,11 @@ pub fn show_run_bar(ui: &mut egui::Ui, state: &mut RunBarState) -> Option<Comman
 
             if state.running {
                 if ui.button("Stop").clicked() {
-                    command = Some(Command::StopRunner);
+                    action = Some(RunBarAction::Command(Command::StopRunner));
                 }
             } else if ui.button("Start").clicked() {
                 match validate_start(state) {
-                    Ok(cmd) => command = Some(cmd),
+                    Ok(cmd) => action = Some(RunBarAction::Command(cmd)),
                     Err(err) => state.status = err,
                 }
             }
@@ -122,9 +130,15 @@ pub fn show_run_bar(ui: &mut egui::Ui, state: &mut RunBarState) -> Option<Comman
                 egui::Color32::from_rgb(160, 160, 160)
             };
             ui.colored_label(status_color, &state.status);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Setup wizard").clicked() {
+                    action = Some(RunBarAction::OpenWizard);
+                }
+            });
         });
     });
-    command
+    action
 }
 
 #[cfg(test)]

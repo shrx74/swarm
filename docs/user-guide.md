@@ -18,6 +18,26 @@ Use `--repo <path>` to check Roblox tools from your game checkout so Rokit can f
 `rokit.toml`. Use `--json` for a machine-readable report. Missing tools and warnings appear
 in the report. The command exits with code 1 if Git is missing, too old, or fails to run.
 
+## First run
+
+The first time you open the desktop app (`swarm.exe`), or when no agents and no game repository
+are configured yet, Swarm shows a 5-step **Setup wizard**:
+
+1. **Check tools** — runs the same tool checks as `swarm-cli doctor` and shows status, detected
+   versions, and copyable install hints. Click **Run again** after installing a tool.
+2. **Game repo** — enter the path to your game checkout and click **Check** to confirm Git and
+   `default.project.json`, then pick a project profile (such as `roblox`) or none.
+3. **Add agents** — add one or more agents (provider, id, optional display name, concurrency cap,
+   and model override).
+4. **Log in** — open each agent's interactive login window (**Log in**) and watch its live login
+   status update.
+5. **Orchestrator** — pick one logged-in agent as the orchestrator, then click **Finish** to open
+   the task board.
+
+Every step can be skipped, and you can reopen the wizard at any time from the **Setup wizard**
+button in the top run bar. Your repo, profile, and completion state are saved in `wizard.json`
+inside Swarm's data folder.
+
 ## 1. Build and run
 
 Build both binaries from the repository root:

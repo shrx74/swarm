@@ -21,11 +21,16 @@ use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, Ne
 use tokio_util::sync::CancellationToken;
 
 use crate::checks::ProjectProfile;
+use crate::doctor::{DoctorReport, run_doctor};
 use crate::preview::{
     DEFAULT_PROJECT_FILE, PortPool, PreviewServer, STALE_PREVIEW_REMOVED, previewable_state,
     profile_has_rojo, start_managed, stop_managed,
 };
 use crate::runner::{Runner, RunnerAgent, RunnerConfig};
+use crate::setup::{
+    WizardSettings, discover_profiles, inspect_repo, load_wizard_settings, resolve_profile_path,
+    save_wizard_settings,
+};
 
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -160,6 +165,25 @@ pub enum Command {
     StopPreview {
         /// Task whose preview should stop.
         task: TaskId,
+    },
+    /// Run installation checks for Git, Roblox tools, and agent CLIs off the UI thread.
+    RunDoctor {
+        /// Optional game repo path so Rokit can read `rokit.toml`.
+        repo: Option<PathBuf>,
+    },
+    /// Inspect a candidate game repository folder (Git + Rojo `default.project.json`).
+    InspectRepo {
+        /// Folder path to inspect.
+        path: PathBuf,
+    },
+    /// Persist first-run wizard settings (`wizard.json`) and emit [`Event::Setup`].
+    SaveSetup {
+        /// Game repo path, if chosen.
+        repo: Option<PathBuf>,
+        /// Profile name or path, if chosen.
+        profile: Option<String>,
+        /// Whether the user finished or skipped the first-run wizard.
+        first_run_done: bool,
     },
     /// Stop the background thread.
     Shutdown,
@@ -365,6 +389,30 @@ pub enum Event {
         /// `true` when the profile's checks include a `rojo` program.
         rojo: bool,
     },
+    /// Installation check results from [`Command::RunDoctor`].
+    Doctor(DoctorReport),
+    /// Folder check result from [`Command::InspectRepo`].
+    RepoInspected {
+        /// Inspected folder path.
+        path: PathBuf,
+        /// Whether `git` recognises this folder as a repository.
+        is_git_repo: bool,
+        /// Whether `default.project.json` exists directly in this folder.
+        has_rojo_project: bool,
+        /// Human-readable summary.
+        message: String,
+    },
+    /// Persisted first-run wizard settings loaded on startup or after [`Command::SaveSetup`].
+    Setup {
+        /// Game repo path, if saved.
+        repo: Option<PathBuf>,
+        /// Profile name or path, if saved.
+        profile: Option<String>,
+        /// Whether the first-run wizard has been completed or skipped.
+        first_run_done: bool,
+    },
+    /// Available project profile names discovered by the engine.
+    Profiles(Vec<String>),
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -577,6 +625,23 @@ fn engine_thread(
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
     }
+    emit(&event_tx, &waker, Event::Profiles(discover_profiles()));
+    let setup = match load_wizard_settings(&data_dir) {
+        Ok(settings) => settings,
+        Err(message) => {
+            emit(&event_tx, &waker, Event::Error(message));
+            WizardSettings::default()
+        }
+    };
+    emit(
+        &event_tx,
+        &waker,
+        Event::Setup {
+            repo: setup.repo,
+            profile: setup.profile,
+            first_run_done: setup.first_run_done,
+        },
+    );
 
     loop {
         reap_runner_if_finished(&mut active_runner, &event_tx, &waker);
@@ -893,6 +958,56 @@ fn engine_thread(
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
+            Ok(Command::RunDoctor { repo }) => {
+                let cancel = login_cancel.child_token();
+                let event_tx = event_tx.clone();
+                let waker = Arc::clone(&waker);
+                login_tasks.push(runtime.spawn(async move {
+                    let report = run_doctor(repo.as_deref(), cancel).await;
+                    emit(&event_tx, &waker, Event::Doctor(report));
+                }));
+            }
+            Ok(Command::InspectRepo { path }) => {
+                let event_tx = event_tx.clone();
+                let waker = Arc::clone(&waker);
+                login_tasks.push(runtime.spawn(async move {
+                    let inspected = inspect_repo(path).await;
+                    emit(
+                        &event_tx,
+                        &waker,
+                        Event::RepoInspected {
+                            path: inspected.path,
+                            is_git_repo: inspected.is_git_repo,
+                            has_rojo_project: inspected.has_rojo_project,
+                            message: inspected.message,
+                        },
+                    );
+                }));
+            }
+            Ok(Command::SaveSetup {
+                repo,
+                profile,
+                first_run_done,
+            }) => {
+                let settings = WizardSettings {
+                    repo: repo.clone(),
+                    profile: profile.clone(),
+                    first_run_done,
+                    ..WizardSettings::default()
+                };
+                match save_wizard_settings(&data_dir, &settings) {
+                    Ok(()) => emit(
+                        &event_tx,
+                        &waker,
+                        Event::Setup {
+                            repo,
+                            profile,
+                            first_run_done,
+                        },
+                    ),
+                    Err(message) => emit(&event_tx, &waker, Event::Error(message)),
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(store) = store.as_ref() {
                     push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
@@ -1046,25 +1161,28 @@ fn start_runner(
     }
 
     let profile = match args.profile.as_ref() {
-        Some(path) => match ProjectProfile::load(path) {
-            Ok(profile) => profile,
-            Err(err) => {
-                emit(
-                    ctx.event_tx,
-                    ctx.waker,
-                    Event::PreviewAvailable { rojo: false },
-                );
-                emit(
-                    ctx.event_tx,
-                    ctx.waker,
-                    Event::RunnerState {
-                        running: false,
-                        message: format!("could not load profile: {err}"),
-                    },
-                );
-                return false;
+        Some(path) => {
+            let resolved = resolve_profile_path(path);
+            match ProjectProfile::load(&resolved) {
+                Ok(profile) => profile,
+                Err(err) => {
+                    emit(
+                        ctx.event_tx,
+                        ctx.waker,
+                        Event::PreviewAvailable { rojo: false },
+                    );
+                    emit(
+                        ctx.event_tx,
+                        ctx.waker,
+                        Event::RunnerState {
+                            running: false,
+                            message: format!("could not load profile: {err}"),
+                        },
+                    );
+                    return false;
+                }
             }
-        },
+        }
         None => ProjectProfile::without_checks("none"),
     };
     emit(
@@ -4613,6 +4731,144 @@ args = ["src"]
             );
             thread::sleep(Duration::from_millis(20));
         }
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_doctor_emits_doctor_report() {
+        let dir = temp_data_dir("doctor");
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::RunDoctor {
+                repo: Some(dir.clone()),
+            })
+            .unwrap();
+        let Event::Doctor(report) = wait_for_timeout(&handle, Duration::from_secs(30), |e| {
+            matches!(e, Event::Doctor(_))
+        }) else {
+            panic!("expected Doctor event");
+        };
+        assert!(!report.items.is_empty());
+        assert_eq!(report.items[0].name, "git");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_repo_distinguishes_non_repo_and_rojo_git_repo() {
+        let dir = temp_data_dir("inspect-repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("not-a-repo");
+        std::fs::create_dir_all(&plain).unwrap();
+
+        let repo = init_git_repo(&dir);
+        std::fs::write(
+            repo.join(crate::preview::DEFAULT_PROJECT_FILE),
+            r#"{"name":"demo","tree":{"$className":"DataModel"}}"#,
+        )
+        .unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::InspectRepo {
+                path: plain.clone(),
+            })
+            .unwrap();
+        let Event::RepoInspected {
+            path,
+            is_git_repo,
+            has_rojo_project,
+            message,
+        } = wait_for(&handle, |e| matches!(e, Event::RepoInspected { .. }))
+        else {
+            panic!("expected RepoInspected for non-repo");
+        };
+        assert_eq!(path, plain);
+        assert!(!is_git_repo);
+        assert!(!has_rojo_project);
+        assert!(!message.is_empty());
+
+        handle
+            .send(Command::InspectRepo { path: repo.clone() })
+            .unwrap();
+        let Event::RepoInspected {
+            path,
+            is_git_repo,
+            has_rojo_project,
+            message,
+        } = wait_for(&handle, |e| matches!(e, Event::RepoInspected { .. }))
+        else {
+            panic!("expected RepoInspected for git+rojo repo");
+        };
+        assert_eq!(path, repo);
+        assert!(is_git_repo);
+        assert!(has_rojo_project);
+        assert!(message.contains("Git"), "{message}");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_setup_persists_wizard_json_across_restart() {
+        let dir = temp_data_dir("wizard-setup");
+        let handle = start(dir.clone(), unused_providers());
+        let Event::Setup {
+            repo,
+            profile,
+            first_run_done,
+        } = wait_for(&handle, |e| matches!(e, Event::Setup { .. }))
+        else {
+            panic!("expected initial Setup event");
+        };
+        assert!(repo.is_none());
+        assert!(profile.is_none());
+        assert!(!first_run_done);
+
+        let chosen_repo = PathBuf::from(r"C:\my-roblox-game");
+        handle
+            .send(Command::SaveSetup {
+                repo: Some(chosen_repo.clone()),
+                profile: Some("roblox".into()),
+                first_run_done: true,
+            })
+            .unwrap();
+        let Event::Setup {
+            repo,
+            profile,
+            first_run_done,
+        } = wait_for(&handle, |e| matches!(e, Event::Setup { .. }))
+        else {
+            panic!("expected saved Setup event");
+        };
+        assert_eq!(repo.as_ref(), Some(&chosen_repo));
+        assert_eq!(profile.as_deref(), Some("roblox"));
+        assert!(first_run_done);
+        assert!(dir.join(crate::setup::WIZARD_FILE).is_file());
+
+        handle.shutdown();
+
+        // Start a fresh engine on the same data_dir and confirm setup persisted.
+        let handle = start(dir.clone(), unused_providers());
+        let Event::Setup {
+            repo,
+            profile,
+            first_run_done,
+        } = wait_for(&handle, |e| matches!(e, Event::Setup { .. }))
+        else {
+            panic!("expected persisted Setup event on restart");
+        };
+        assert_eq!(repo.as_ref(), Some(&chosen_repo));
+        assert_eq!(profile.as_deref(), Some("roblox"));
+        assert!(first_run_done);
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
