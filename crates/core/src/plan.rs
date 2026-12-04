@@ -7,6 +7,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
+/// Most subtasks a plan may have. Keeps validation cheap and bounded on untrusted output.
+pub const MAX_SUBTASKS: usize = 64;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +66,11 @@ pub struct Plan {
 pub enum PlanProblem {
     /// `subtasks` is empty.
     EmptySubtasks,
+    /// More than [`MAX_SUBTASKS`] subtasks; nothing else was checked.
+    TooManySubtasks {
+        /// Number of subtasks present.
+        count: usize,
+    },
     /// `kind` is `simple` but `subtasks` has more than one entry.
     SimpleWithMultipleSubtasks {
         /// Number of subtasks present.
@@ -141,6 +149,10 @@ impl fmt::Display for PlanProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptySubtasks => f.write_str("subtasks must not be empty"),
+            Self::TooManySubtasks { count } => write!(
+                f,
+                "too many subtasks ({count}); at most {MAX_SUBTASKS} are allowed"
+            ),
             Self::SimpleWithMultipleSubtasks { count } => write!(
                 f,
                 "kind \"simple\" must have exactly 1 subtask (got {count})"
@@ -239,6 +251,12 @@ impl Plan {
 
         if self.subtasks.is_empty() {
             problems.push(PlanProblem::EmptySubtasks);
+            return Err(PlanError::Invalid(problems));
+        }
+        if self.subtasks.len() > MAX_SUBTASKS {
+            problems.push(PlanProblem::TooManySubtasks {
+                count: self.subtasks.len(),
+            });
             return Err(PlanError::Invalid(problems));
         }
 
@@ -384,12 +402,13 @@ fn invalid_path_reason(path: &str) -> Option<&'static str> {
     if is_absolute_path(path) {
         return Some("must be repo-relative, not an absolute path");
     }
-    if path.contains("..") {
+    let segments = || path.split('/').filter(|seg| !seg.is_empty() && *seg != ".");
+    if segments().any(|seg| seg == "..") {
         return Some("must not contain \"..\"");
     }
-    let stripped = path.trim_start_matches("./");
-    if stripped.starts_with(".git") {
-        return Some("must not start with \".git\"");
+    // `.git` as a folder is never a valid edit; `.github/` and `.gitignore` are fine.
+    if segments().any(|seg| seg == ".git") {
+        return Some("must not be inside \".git\"");
     }
     None
 }
@@ -827,6 +846,53 @@ mod tests {
                 ("reads", "../outside.luau"),
                 ("reads", ".git"),
             ]
+        );
+    }
+
+    #[test]
+    fn git_lookalikes_and_double_dots_in_names_are_allowed() {
+        let mut s = valid_subtask(
+            "s1",
+            &[".github/workflows/ci.yml", ".gitignore", "src/v1..v2.luau"],
+        );
+        s.reads = vec!["./src/shared/Types.luau".into()];
+        let plan = Plan {
+            kind: PlanKind::Multi,
+            subtasks: vec![s],
+        };
+        assert!(plan.validate().is_ok(), "{:?}", plan.validate());
+        let nested = valid_subtask("s2", &["pkg/.git/config"]);
+        let plan = Plan {
+            kind: PlanKind::Multi,
+            subtasks: vec![nested],
+        };
+        assert!(plan.validate().is_err());
+    }
+
+    #[test]
+    fn too_many_subtasks_are_rejected_before_graph_checks() {
+        let subtasks: Vec<_> = (0..=MAX_SUBTASKS)
+            .map(|n| {
+                let mut s = valid_subtask(&format!("s{n}"), &["src/**"]);
+                // A long chain would recurse deeply if graph checks ran.
+                if n > 0 {
+                    s.depends_on = vec![format!("s{}", n - 1)];
+                }
+                s
+            })
+            .collect();
+        let plan = Plan {
+            kind: PlanKind::Multi,
+            subtasks,
+        };
+        let Err(PlanError::Invalid(problems)) = plan.validate() else {
+            panic!("expected invalid");
+        };
+        assert_eq!(
+            problems,
+            vec![PlanProblem::TooManySubtasks {
+                count: MAX_SUBTASKS + 1
+            }]
         );
     }
 
