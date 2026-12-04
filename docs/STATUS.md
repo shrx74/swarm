@@ -117,6 +117,7 @@ _Last updated: 2026-12-04_
   itself still `swarm-cli agent login <id>`).
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
   Swarm's scratch files (`SWARM_SCRATCH_FILES`) are never listed as changes nor committed.
+- **Docs** `docs/user-guide.md`: how to use Swarm today.
 
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
