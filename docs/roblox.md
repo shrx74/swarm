@@ -66,3 +66,21 @@ Press Ctrl+C to stop the preview and remove the generated `.swarm-preview.projec
 Swarm chooses a free port from 34873–34899. Use `--port <n>` to request a specific free port,
 `--rojo <program>` to choose a Rojo executable, or `--project <file>` to use a project other than
 `default.project.json`. Pass the project path relative to the task worktree.
+
+## Studio MCP
+
+Swarm includes a stdio MCP client (`swarm-studio`) for talking to Roblox Studio's local MCP proxy
+(`%LOCALAPPDATA%\Roblox\mcp.bat` on Windows). Open Roblox Studio at least once with its MCP plugin
+enabled so the launcher is installed.
+
+Run `swarm-cli studio list` (or `swarm-cli studio list --json`) to see connected Studio instances:
+
+- **ID** — Studio instance identifier passed as `studio_id` to Studio MCP tools
+- **NAME** — open place / window name
+- **MODE** — current mode (for example `Edit` or `Play`)
+- **STATE** — current Studio state
+
+Use `--command <program> [args...]` to connect to a custom MCP server binary instead of the default
+Windows launcher. Exact tool result shapes from `StudioMCP.exe` are currently unverified, so Swarm
+parses `list_roblox_studios` defensively (accepting a JSON array or a wrapper object containing a
+list, and skipping malformed entries).

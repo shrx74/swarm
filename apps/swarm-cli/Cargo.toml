@@ -20,6 +20,7 @@ swarm-git.workspace = true
 swarm-platform.workspace = true
 swarm-providers.workspace = true
 swarm-store.workspace = true
+swarm-studio.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
 

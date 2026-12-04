@@ -3695,6 +3695,7 @@ dependencies = [
  "swarm-platform",
  "swarm-providers",
  "swarm-store",
+ "swarm-studio",
  "swarm-testkit",
  "tokio",
  "tokio-util",
@@ -3791,6 +3792,18 @@ dependencies = [
  "serde_json",
  "swarm-core",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "swarm-studio"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "swarm-platform",
+ "swarm-testkit",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

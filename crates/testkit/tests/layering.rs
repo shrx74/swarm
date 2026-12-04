@@ -20,6 +20,7 @@ const LAYERS: &[(&str, Option<u8>)] = &[
     ("swarm-providers", Some(2)),
     ("swarm-locks", Some(2)),
     ("swarm-store", Some(2)),
+    ("swarm-studio", Some(2)),
     ("swarm-engine", Some(3)),
     ("swarm-ui", Some(4)),
     ("swarm", Some(5)),
