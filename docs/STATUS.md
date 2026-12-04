@@ -15,5 +15,5 @@ _Last updated: 2026-12-04_
 ## Known gaps
 - Inter-crate dependency edges are not declared yet (only the engine's layering test uses them as
   dev-dependencies); each crate adds its real dependencies when it gets code.
-- No git repository / CI config yet (ROADMAP M0.7, M0.8).
+- No CI config yet (ROADMAP M0.8).
 - Gemini profile isolation and login check unverified (see `providers.md`).

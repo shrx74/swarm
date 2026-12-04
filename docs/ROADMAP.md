@@ -10,7 +10,7 @@ One item per branch: `feature/<id>-short-name` (e.g. `feature/M1.3-claude-adapte
 - [x] M0.4 Layer constants and a layering test.
 - [x] M0.5 `docs/providers.md` from real `--help` output.
 - [x] M0.6 ROADMAP, STATUS, pitfalls docs.
-- [ ] M0.7 `git init`, initial commit on `main`, branch protection habit.
+- [x] M0.7 `git init`, initial commit on `main`.
 - [ ] M0.8 CI script (`fmt`, `clippy -D warnings`, `test`) for Windows + Linux.
 - [ ] M0.9 Automated layer check (cargo metadata: a crate depends only on lower layers; only `ui` may use egui).
 
