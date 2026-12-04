@@ -145,6 +145,8 @@ provider, Rojo or Studio run.
 - **M6.5** Rate limits: the provider's reset time when it is in the future, otherwise backoff
   1, 2, 4 … 30 min per agent (`RunnerConfig`), reset after a successful run. Each limit and
   each lift is an event. A subtask whose preferred agent is limited may run on another agent.
+- **M6.6 (packaging)** `scripts/package.ps1` (Windows zip) and `scripts/package.sh` (tar.gz)
+  build release binaries and bundle them with `profiles/`, the user guide and the README.
 - **M6.3c** Preview button in the app: starts/stops `rojo serve` for the selected task on its
   own port; disabled unless the engine says the profile runs Rojo and the task has a worktree.
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
