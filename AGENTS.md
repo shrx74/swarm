@@ -184,10 +184,42 @@ A subtask starts only when: all `depends_on` are merged, an `Idle` agent exists,
 `resources` do not intersect any running subtask's `owns` + `resources`. Shared contract files
 (e.g. `src/shared/Types.luau`) are written first by their own subtask that the others depend on.
 
+### Ownership is checked on the real diff
+Agents act as if they own the whole folder. After every run (simple or planned), Swarm diffs the
+worktree: any changed path outside the subtask's `owns` → hold the task, show the stray files, and
+either send it back ("revert files X, Y") or ask the user. Lock files and `.git` are never valid
+edits. Swarm, not the agent, makes the commit on the task branch.
+
 ### Verification
 Per subtask: project checks from the profile (Roblox: `selene`, `stylua --check`, `rojo build`)
-→ orchestrator reviews the diff vs. acceptance list → merge queue (one merge at a time, rebase
-onto latest main, re-run checks if main moved) → remove worktree.
+→ orchestrator reviews the diff vs. acceptance list (planned tasks only) → merge queue (one merge
+at a time, rebase onto latest main, re-run checks if main moved) → remove worktree.
+- **Early conflict warning:** while tasks run, periodically simulate merging each branch with
+  `git merge-tree --write-tree` against main and the other running branches; flag conflicts on
+  the board before work is wasted.
+- **Semantic conflicts** (files merge cleanly but behaviour breaks) are why checks re-run after
+  every rebase. Never skip them because "git said it merged".
+- **Retries resume the same session** (provider `resume`) with the failure output, instead of
+  starting cold. Cap retries; then escalate to the user.
+- Every run has a deadline; on timeout kill the whole process tree and mark the task failed with
+  the last output attached.
+
+### Worktree rules (Windows)
+- Create worktrees outside the game repo on a short path (e.g. `C:\swarm-wt\<task-id>`), with
+  `core.longpaths=true`.
+- `git worktree lock` while an agent runs; `unlock` + `remove` after merge.
+- **Never junction or symlink shared folders between worktrees.** On Windows, removing a worktree
+  can follow a junction and delete the main repo's files. Each worktree installs its own deps.
+- Always call `git.exe` with Windows paths; agents must never touch `.git` files. If a worktree's
+  `.git` pointer breaks, run `git worktree repair`.
+- Antivirus and indexers can hold file locks: retry deletes with backoff and report failures —
+  never swallow them.
+
+### Roblox profile notes
+- Only the main checkout runs `rojo serve` into Studio; Studio sees work after it merges.
+- Optional per-task preview: a worktree may get its own Rojo `servePort` so the user can connect a
+  separate Studio place to it; free the port when the task ends.
+- `studio` is a lockable resource (one agent driving Studio via MCP at a time).
 
 ## Golden rules
 
@@ -200,6 +232,10 @@ onto latest main, re-run checks if main moved) → remove worktree.
 4. **Slow work never runs on the UI thread.**
 5. **No secrets anywhere** in code, logs, tests or the database. Swarm never reads provider token
    files; it only checks login status through the provider CLI.
+   **Provider terms:** Swarm only launches the official, unmodified CLIs, and every login happens
+   through the CLI's own sign-in flow. Never extract, copy or reuse tokens, never call provider
+   backends directly, and never let one person's login serve someone else. Swarm is a personal,
+   local tool; turning it into a hosted service for other users needs a different design.
 6. **Everything persisted carries a version** and has a migration path.
 7. **Every side effect is visible** in the event log: dispatches, locks, merges, retries.
 8. **Windows paths are first-class.** Use `dunce`, handle spaces (the repo folder itself is
@@ -230,8 +266,17 @@ onto latest main, re-run checks if main moved) → remove worktree.
 
 - **M0** Workspace skeleton, layers, CI commands, fake agent binary.
 - **M1** Providers: add agent, profile dir, interactive login, login check (CLI only).
-- **M2** Single task: submit → one agent → worktree → checks → merge. Task queue you can spam.
-- **M3** Parallel: lock manager + scheduler; several simple tasks run on several agents at once.
+- **M2** Single task: submit → one agent → worktree → ownership diff check → checks → merge.
+  Task queue you can spam. Deadlines and process-tree kill from day one.
+- **M3** Parallel: lock manager + scheduler + per-account concurrency cap; several simple tasks run
+  on several agents at once; usage recorded per agent.
 - **M4** Orchestrator: triage, plan JSON, dependencies, review step, retry loop.
 - **M5** egui app: agents panel, task board, live output, diff viewer, event log.
-- **M6** Roblox profile, rate-limit failover, Studio resource lock, polish.
+- **M6** Roblox profile, rate-limit failover, early conflict warnings (`git merge-tree`),
+  session-resume retries, Studio resource lock, polish.
+
+Detailed, numbered items live in `docs/ROADMAP.md`.
+
+**Keep the guide on `main`:** `CLAUDE.md`, `AGENTS.md` and `docs/` must be committed to `main`
+(and merged forward), never left local-only — switching branches has already overwritten them
+once.
