@@ -34,12 +34,16 @@ _Last updated: 2026-12-04_
   checkout (must be on the target, no tracked changes). Target moved during checks → rebase and
   re-check (capped, then held). Conflict / dirty main → held; failed checks → failed with output
   kept. After merge the worktree and branch are removed; a failed removal is logged.
+- **M2.9** `swarm-cli task merge <id> --repo <path> [--profile <toml>] [--target main]` runs
+  the merge queue. End-to-end test with `fake-agent`: two tasks submitted, both run, both pass
+  checks and merge in order (the second rebases onto the first), linear history, worktrees and
+  branches gone; failing checks leave `main` untouched and keep the output on the task.
 - **M3.1** Lock manager: path-glob + named-resource acquire/release with conflict detail.
 
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
-- M2 in progress. Next: **M2.9** e2e (merge is not wired into `swarm-cli` yet).
+- **M2 done** (one task end to end, run and merge as separate CLI steps). Next: M3.
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
 
 ## Known gaps

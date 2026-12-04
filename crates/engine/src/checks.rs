@@ -119,6 +119,16 @@ impl ProjectProfile {
         Ok(profile)
     }
 
+    /// A profile with no checks and no resources, for a project that has none yet.
+    pub fn without_checks(name: impl Into<String>) -> Self {
+        Self {
+            version: PROFILE_VERSION,
+            name: name.into(),
+            checks: Vec::new(),
+            resources: Vec::new(),
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

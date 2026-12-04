@@ -65,12 +65,30 @@ enum TaskCommand {
         /// Game repo to branch the worktree from.
         #[arg(long, value_name = "PATH")]
         repo: PathBuf,
-        /// Folder for worktrees (default: C:\\swarm-wt, or /tmp/swarm-wt).
+        /// Folder for worktrees (default: C:\swarm-wt, or /tmp/swarm-wt).
         #[arg(long, value_name = "PATH")]
         worktree_root: Option<PathBuf>,
         /// Give up on the agent after this many minutes.
         #[arg(long, default_value_t = 30)]
         timeout_mins: u64,
+    },
+    /// Merge a reviewed task: rebase on the target, run the project checks, fast-forward.
+    Merge {
+        /// Task id, e.g. t7.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+        /// Main checkout of the game repo (must be on the target branch, no tracked changes).
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Branch to merge into.
+        #[arg(long, default_value = "main")]
+        target: String,
+        /// Project profile (TOML) with the checks to run. Without it no checks run.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
+        /// Folder the worktrees live in (default: C:\swarm-wt, or /tmp/swarm-wt).
+        #[arg(long, value_name = "PATH")]
+        worktree_root: Option<PathBuf>,
     },
     /// Cancel a task: a queued one never starts; a running one has its agent killed.
     Cancel {
@@ -237,6 +255,28 @@ async fn task_command(
         TaskCommand::List { json } => task::list(cli, json, out)?,
         TaskCommand::Cancel { id } => {
             task::cancel(cli, id, out)?;
+        }
+        TaskCommand::Merge {
+            id,
+            repo,
+            target,
+            profile,
+            worktree_root,
+        } => {
+            let repo =
+                std::path::absolute(&repo).with_context(|| format!("invalid repo {repo:?}"))?;
+            let root = match worktree_root {
+                Some(path) => std::path::absolute(&path)
+                    .with_context(|| format!("invalid worktree folder {path:?}"))?,
+                None => swarm_git::default_root(),
+            };
+            let opts = task::MergeOptions {
+                repo: &repo,
+                target: &target,
+                profile: profile.as_deref(),
+                worktree_root: &root,
+            };
+            task::merge(cli, id, &opts, out).await?;
         }
         TaskCommand::Run {
             agent,

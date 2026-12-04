@@ -43,7 +43,7 @@ Legend: [x] done · [ ] open
 - [x] M2.6 Project checks from the profile (exit code gate)
 - [x] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved
 - [x] M2.8 Deadlines and cancel (kill the whole tree), failure output kept on the task
-- [ ] M2.9 End-to-end test with `fake-agent`: submit → run → check → merge
+- [x] M2.9 End-to-end test with `fake-agent`: submit → run → check → merge
 
 ## M3 — Parallel
 - [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)

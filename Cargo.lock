@@ -916,6 +916,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm",
+ "dunce",
  "serde_json",
  "swarm-core",
  "swarm-engine",

@@ -24,6 +24,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+dunce.workspace = true
 swarm-core.workspace = true
 swarm-store.workspace = true
 swarm-testkit.workspace = true

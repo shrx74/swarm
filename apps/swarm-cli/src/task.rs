@@ -1,9 +1,10 @@
-//! `swarm-cli task submit | list | run | cancel`.
+//! `swarm-cli task submit | list | run | merge | cancel`.
 //!
 //! Submit only writes a queued row and returns. It does not start an agent, so the inbox can
 //! be filled as fast as the user can type. `run` dispatches the oldest queued task to one
 //! logged-in agent. `cancel` stops a queued task, or asks the process running a task to kill
-//! its agent (it polls the store and kills the whole process tree).
+//! its agent (it polls the store and kills the whole process tree). `merge` puts a reviewed
+//! task through the merge queue: rebase on the target, project checks, fast-forward.
 
 use std::io::Write;
 use std::path::Path;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use swarm_core::{AgentId, TaskId, TaskState};
-use swarm_engine::{IdleAgent, dispatch_one};
+use swarm_engine::{IdleAgent, MergeQueue, ProjectProfile, dispatch_one};
 use swarm_git::Worktrees;
 use swarm_providers::LoginStatus;
 use swarm_providers::driver::AgentContext;
@@ -189,6 +190,66 @@ pub async fn run_one(
         anyhow::bail!("task {} failed", done.task);
     }
     Ok(())
+}
+
+/// Where and how `task merge` merges.
+#[derive(Debug, Clone)]
+pub struct MergeOptions<'a> {
+    /// Main checkout of the game repo.
+    pub repo: &'a Path,
+    /// Branch to merge into.
+    pub target: &'a str,
+    /// Project profile with the checks to run; `None` runs no checks.
+    pub profile: Option<&'a Path>,
+    /// Folder the task worktrees live in.
+    pub worktree_root: &'a Path,
+}
+
+/// `task merge`: rebase a reviewed task on the target, run the checks, fast-forward.
+///
+/// Fails (non-zero exit) unless the task ends merged; the reason is printed and kept on the task.
+pub async fn merge(
+    cli: &mut Cli,
+    id: TaskId,
+    opts: &MergeOptions<'_>,
+    out: &mut dyn Write,
+) -> anyhow::Result<TaskState> {
+    let profile = match opts.profile {
+        Some(path) => ProjectProfile::load(path)?,
+        None => {
+            writeln!(out, "No --profile given: merging without project checks.")?;
+            ProjectProfile::without_checks("none")
+        }
+    };
+    let queue = MergeQueue::new(opts.repo, opts.target)?;
+    let worktrees = Worktrees::new(opts.worktree_root)?;
+    let result = queue
+        .merge(
+            &mut cli.store,
+            id,
+            &profile,
+            &worktrees,
+            CancellationToken::new(),
+        )
+        .await?;
+    match (&result.state, &result.head) {
+        (TaskState::Merged, Some(head)) => writeln!(
+            out,
+            "{id} merged into {} at {}.",
+            opts.target,
+            head.get(..10).unwrap_or(head)
+        )?,
+        (state, _) => {
+            writeln!(
+                out,
+                "{id} is {}: {}",
+                state.name(),
+                state.reason().unwrap_or("")
+            )?;
+            anyhow::bail!("task {id} was not merged");
+        }
+    }
+    Ok(result.state)
 }
 
 fn one_line(text: &str) -> String {
