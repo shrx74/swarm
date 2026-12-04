@@ -10,3 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+process-wrap.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

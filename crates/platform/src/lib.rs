@@ -3,6 +3,8 @@
 //! Layer: L1. May depend only on lower layers (see `CLAUDE.md`).
 #![forbid(unsafe_code)]
 
+pub mod process;
+
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 1;
 

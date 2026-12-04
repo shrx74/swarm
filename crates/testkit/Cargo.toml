@@ -16,4 +16,7 @@ path = "src/bin/fake-agent.rs"
 [dependencies]
 
 [dev-dependencies]
+swarm-platform.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 toml = "0.9"

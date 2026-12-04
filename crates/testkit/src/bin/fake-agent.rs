@@ -9,6 +9,11 @@
 //!   --rate-limit           emit a rate-limit error event and exit 2
 //!   --exit-code <N>        exit with code N (default 0)
 //!   --garbage              emit a non-JSON line first (parsers must cope)
+//!   --stdin-echo           read all of stdin and emit it as a `stdin` event
+//!   --spam <N>             emit N numbered lines
+//!   --long-line <N>        emit one line of N 'x' characters
+//!   --stderr <TEXT>        write TEXT as a line on stderr
+//!   --spawn-child <MS>     start a copy of itself that sleeps MS ms, emit its pid, don't wait
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -46,6 +51,11 @@ fn main() -> ExitCode {
     let mut rate_limit = false;
     let mut exit_code: u8 = 0;
     let mut garbage = false;
+    let mut stdin_echo = false;
+    let mut spam: u64 = 0;
+    let mut long_line: usize = 0;
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut spawn_child: Option<u64> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -59,6 +69,11 @@ fn main() -> ExitCode {
             "--rate-limit" => rate_limit = true,
             "--exit-code" => exit_code = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--garbage" => garbage = true,
+            "--stdin-echo" => stdin_echo = true,
+            "--spam" => spam = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--long-line" => long_line = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--stderr" => stderr_lines.push(args.next().unwrap_or_default()),
+            "--spawn-child" => spawn_child = args.next().and_then(|v| v.parse().ok()),
             "--version" => {
                 emit("fake-agent 0.1.0");
                 return ExitCode::SUCCESS;
@@ -74,6 +89,39 @@ fn main() -> ExitCode {
         "{{\"type\":\"start\",\"prompt\":\"{}\"}}",
         json_escape(&prompt)
     ));
+
+    for line in &stderr_lines {
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
+
+    if stdin_echo {
+        let mut input = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut input);
+        emit(&format!(
+            "{{\"type\":\"stdin\",\"text\":\"{}\"}}",
+            json_escape(&input)
+        ));
+    }
+
+    for i in 0..spam {
+        emit(&format!("{{\"type\":\"spam\",\"n\":{i}}}"));
+    }
+    if long_line > 0 {
+        emit(&"x".repeat(long_line));
+    }
+
+    if let Some(ms) = spawn_child {
+        let me = std::env::current_exe();
+        let child = me.and_then(|exe| {
+            std::process::Command::new(exe)
+                .args(["--sleep-ms", &ms.to_string()])
+                .spawn()
+        });
+        match child {
+            Ok(c) => emit(&format!("{{\"type\":\"child\",\"pid\":{}}}", c.id())),
+            Err(_) => emit("{\"type\":\"child\",\"pid\":null}"),
+        }
+    }
 
     if rate_limit {
         emit("{\"type\":\"error\",\"kind\":\"rate_limit\",\"retry_after_s\":60}");
