@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod process;
+pub mod profiles;
 pub mod program;
 pub mod prompt_file;
 

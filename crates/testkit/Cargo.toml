@@ -16,6 +16,8 @@ path = "src/bin/fake-agent.rs"
 [dependencies]
 
 [dev-dependencies]
+dunce.workspace = true
+swarm-core.workspace = true
 swarm-platform.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
