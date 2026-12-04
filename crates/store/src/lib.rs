@@ -33,8 +33,8 @@ pub use plans::{SUBTASK_SPEC_VERSION, SubtaskSpec, TriageKind};
 pub use runs::TaskRun;
 pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};
 pub use usage::{
-    AgentUsageTotals, BUCKET_1H_MS, QuotaBucket, QuotaSnapshot, UsageBucket, UsageRecord,
-    WINDOW_5H_MS, WINDOW_7D_MS, WINDOW_24H_MS, WindowUsage,
+    AgentUsageTotals, BUCKET_1H_MS, QuotaBucket, QuotaSnapshot, TaskUsageSummary, UsageBucket,
+    UsageRecord, WINDOW_5H_MS, WINDOW_7D_MS, WINDOW_24H_MS, WindowUsage,
 };
 
 /// Architectural layer of this crate (used by layering tests).

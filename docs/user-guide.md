@@ -268,6 +268,8 @@ Pass `--json` for machine-readable output.
 ### From the desktop app
 
 - **Board:** six columns by state (`queued`, `running`, `reviewing`, `held`, `failed`, `merged`). Click a card to open the **Task** detail panel and load its diff.
+- **Usage tab:** one card per agent (tokens over 5h / 24h / 7d, cost estimate, remaining / budget line, tokens-per-hour chart). Shows a "near limit → routing elsewhere" warning when an agent is rate-limited, Antigravity remaining is under 10%, or a Codex/Cursor budget is at least 90% used. Below the cards, a table lists recent tasks with tokens, cost, and tier (`-` until runs record a tier). Refreshes about every 10 seconds while the tab is open, and again when a run finishes.
+- **Timeline tab:** one lane per agent for the last 6 hours. Bars are runs (blue), retries (purple), and rate-limit pauses (orange); idle time is empty space. Hover a bar for the task title and times; click a bar to select that task on the board. Same refresh cadence as Usage.
 - **Diff panel:** shows the unified diff of the selected task's branch against the merge target (capped at 2 MB). Click **Diff** on a card or **Refresh** in the panel to reload.
 - **Output panel:** per-agent live stream (`text`, `tool`, `warning`, `error`, `rate_limit`), with one tab per agent.
 - **Event log:** newest-first log with filters by event kind and by the selected task.

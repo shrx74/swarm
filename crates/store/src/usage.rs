@@ -89,6 +89,26 @@ pub struct QuotaSnapshot {
     pub buckets: Vec<QuotaBucket>,
 }
 
+/// Aggregated tokens/cost for one task (dashboard cost table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskUsageSummary {
+    /// Task id.
+    pub task: TaskId,
+    /// Prompt text (caller may truncate for display).
+    pub prompt: String,
+    /// Current task state name.
+    pub state: String,
+    /// Sum of input tokens across runs (missing figures count as 0).
+    pub input_tokens: u64,
+    /// Sum of output tokens across runs.
+    pub output_tokens: u64,
+    /// Sum of estimated cost micros across runs.
+    pub cost_usd_micros: u64,
+    /// Effort tier when the store records one (M9); `None` until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+}
+
 /// Length of the short usage window (5 hours).
 pub const WINDOW_5H_MS: u64 = 5 * 60 * 60 * 1000;
 /// Length of the day window (24 hours).
@@ -305,6 +325,45 @@ impl Store {
         Ok(())
     }
 
+    /// Most recent tasks that have at least one usage row, newest task id first.
+    ///
+    /// `tier` is always `None` until a later migration records effort tiers on runs.
+    pub fn recent_task_usage(&self, limit: usize) -> Result<Vec<TaskUsageSummary>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.prompt, t.state,
+                    COALESCE(SUM(u.input_tokens), 0),
+                    COALESCE(SUM(u.output_tokens), 0),
+                    COALESCE(SUM(u.cost_usd_micros), 0)
+             FROM tasks t
+             INNER JOIN run_usage u ON u.task_id = t.id
+             GROUP BY t.id
+             ORDER BY t.id DESC
+             LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([limit])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let task_id = u64::try_from(row.get::<_, i64>(0)?).map_err(|_| {
+                StoreError::Corrupt("task id in recent usage is out of range".into())
+            })?;
+            let input = unsigned_sum(row.get(3)?)?;
+            let output = unsigned_sum(row.get(4)?)?;
+            let cost = unsigned_sum(row.get(5)?)?;
+            out.push(TaskUsageSummary {
+                task: TaskId(task_id),
+                prompt: row.get(1)?,
+                state: row.get(2)?,
+                input_tokens: input,
+                output_tokens: output,
+                cost_usd_micros: cost,
+                // Effort tier lands with M9; keep the column shaped as Option for the UI.
+                tier: None,
+            });
+        }
+        Ok(out)
+    }
+
     /// The latest stored Antigravity quota snapshot, if any.
     pub fn quota_snapshot(&self, agent: &AgentId) -> Result<Option<QuotaSnapshot>, StoreError> {
         let row: Option<(Option<String>, Option<i64>)> = self
@@ -373,6 +432,11 @@ fn add_to_bucket(bucket: &mut UsageBucket, usage: &UsageRecord) -> Result<(), St
 
 fn to_sql(field: &str, value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::InvalidValue(format!("{field} exceeds i64::MAX")))
+}
+
+fn unsigned_sum(value: i64) -> Result<u64, StoreError> {
+    u64::try_from(value)
+        .map_err(|_| StoreError::Corrupt("usage sum is negative or out of unsigned range".into()))
 }
 
 fn read_usage(row: &Row<'_>) -> rusqlite::Result<UsageRecord> {

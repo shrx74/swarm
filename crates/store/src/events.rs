@@ -36,17 +36,34 @@ impl Store {
         agent_id: Option<&AgentId>,
         message: &str,
     ) -> Result<EventRecord, StoreError> {
+        self.add_event_at(kind, task_id, agent_id, message, Timestamp::now())
+    }
+
+    /// Append an event at an explicit time (timeline tests and backfills).
+    pub fn add_event_at(
+        &self,
+        kind: &str,
+        task_id: Option<TaskId>,
+        agent_id: Option<&AgentId>,
+        message: &str,
+        at: Timestamp,
+    ) -> Result<EventRecord, StoreError> {
         let kind = clean_kind(kind)?;
         let message = clip_message(message);
         let task_sql = match task_id {
             Some(id) => Some(id_to_sql(id)?),
             None => None,
         };
-        let now = ms_to_sql(Timestamp::now().0);
         self.conn.execute(
             "INSERT INTO events (at_ms, kind, task_id, agent_id, message)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![now, kind, task_sql, agent_id.map(AgentId::as_str), message],
+            params![
+                ms_to_sql(at.0),
+                kind,
+                task_sql,
+                agent_id.map(AgentId::as_str),
+                message
+            ],
         )?;
         let id = self.conn.last_insert_rowid();
         self.event(id)?
@@ -61,6 +78,24 @@ impl Store {
         )?;
         let raws = stmt
             .query_map([id_to_sql(task_id)?], read_event)?
+            .collect::<Result<Vec<_>, _>>()?;
+        raws.into_iter().map(RawEvent::into_record).collect()
+    }
+
+    /// Events with `at_ms` in `[since, until]` (inclusive), oldest first.
+    pub fn events_between(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<EventRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, at_ms, kind, task_id, agent_id, message
+             FROM events
+             WHERE at_ms >= ?1 AND at_ms <= ?2
+             ORDER BY at_ms, id",
+        )?;
+        let raws = stmt
+            .query_map(params![ms_to_sql(since.0), ms_to_sql(until.0)], read_event)?
             .collect::<Result<Vec<_>, _>>()?;
         raws.into_iter().map(RawEvent::into_record).collect()
     }

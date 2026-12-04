@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use swarm_core::{AgentId, ProviderKind, TaskId, TaskState};
+use swarm_core::{AgentId, ProviderKind, TaskId, TaskState, Timestamp};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{LoginIsolation, LoginStatus, Provider};
@@ -25,6 +25,8 @@ use crate::preview::{
     start_managed, stop_managed,
 };
 use crate::runner::{Runner, RunnerAgent, RunnerConfig};
+use crate::timeline::TimelineView;
+use crate::usage::UsageDashboard;
 
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -154,6 +156,13 @@ pub enum Command {
     StopPreview {
         /// Task whose preview should stop.
         task: TaskId,
+    },
+    /// Rebuild the usage dashboard from the store (off the UI thread).
+    RefreshUsage,
+    /// Rebuild the agent-lane timeline from the store for `[since, now]`.
+    RefreshTimeline {
+        /// Inclusive window start (unix ms).
+        since: Timestamp,
     },
     /// Stop the background thread.
     Shutdown,
@@ -352,6 +361,10 @@ pub enum Event {
         /// `true` when the profile's checks include a `rojo` program.
         rojo: bool,
     },
+    /// Usage dashboard payload ([`Command::RefreshUsage`]).
+    Usage(UsageDashboard),
+    /// Agent-lane timeline ([`Command::RefreshTimeline`]).
+    Timeline(TimelineView),
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -781,6 +794,14 @@ fn engine_thread(
                 Some(store) => {
                     recover_accept(store, task, &mut last_snapshot, &event_tx, &waker);
                 }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::RefreshUsage) => match store.as_ref() {
+                Some(store) => refresh_usage(store, &event_tx, &waker),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::RefreshTimeline { since }) => match store.as_ref() {
+                Some(store) => refresh_timeline(store, since, &event_tx, &waker),
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
             Ok(Command::DiscardTask { task }) => match store.as_mut() {
@@ -1379,6 +1400,35 @@ fn load_diff(
         Err(err) => DiffBody::Unavailable(format!("could not read the task run: {err}")),
     };
     emit(event_tx, waker, Event::Diff { task, body });
+}
+
+fn refresh_usage(store: &Store, event_tx: &Sender<Event>, waker: &Arc<dyn Fn() + Send + Sync>) {
+    match crate::usage::usage_dashboard(store, Timestamp::now()) {
+        Ok(dashboard) => emit(event_tx, waker, Event::Usage(dashboard)),
+        Err(err) => emit(
+            event_tx,
+            waker,
+            Event::Error(format!("could not build usage dashboard: {err}")),
+        ),
+    }
+}
+
+fn refresh_timeline(
+    store: &Store,
+    since: Timestamp,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let until = Timestamp::now();
+    let since = if since.0 > until.0 { until } else { since };
+    match crate::timeline::timeline_view(store, since, until) {
+        Ok(view) => emit(event_tx, waker, Event::Timeline(view)),
+        Err(err) => emit(
+            event_tx,
+            waker,
+            Event::Error(format!("could not build timeline: {err}")),
+        ),
+    }
 }
 
 const NO_REPO_MESSAGE: &str = "start the runner once so Swarm knows the repo";

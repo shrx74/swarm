@@ -1,14 +1,21 @@
-//! Per-agent usage view shared by the CLI and (later) the dashboard.
+//! Per-agent usage view shared by the CLI and the dashboard.
 //!
 //! Builds windowed token totals, hourly buckets, and a typed "remaining" model from data
 //! Swarm already stores (run usage, rate limits, budgets, Antigravity quota snapshots).
 
 use serde::{Deserialize, Serialize};
-use swarm_core::{AgentId, ProviderKind, Timestamp};
+use swarm_core::{AgentId, ProviderKind, TaskId, Timestamp};
 use swarm_store::{
     AgentRecord, BUCKET_1H_MS, QuotaBucket, QuotaSnapshot, RateLimit, Store, StoreError,
     UsageBucket, WINDOW_5H_MS, WINDOW_7D_MS, WINDOW_24H_MS, WindowUsage,
 };
+
+/// Antigravity remaining % at or below this is treated as near-limit (routing warning).
+pub const AGY_NEAR_LIMIT_REMAINING_PERCENT: u8 = 10;
+/// Budget used % at or above this is treated as near-limit (routing warning).
+pub const BUDGET_NEAR_LIMIT_USED_PERCENT: u16 = 90;
+/// How many recent tasks the usage dashboard cost table shows.
+pub const USAGE_RECENT_TASKS: usize = 40;
 
 /// Everything the usage dashboard / `swarm-cli usage` needs for one agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +143,43 @@ impl RemainingStatus {
     }
 }
 
+/// One row in the usage dashboard cost-per-task table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCostRow {
+    /// Task id.
+    pub task: TaskId,
+    /// Short title (prompt, may already be truncated by the store reader).
+    pub title: String,
+    /// Input + output tokens across recorded runs.
+    pub tokens: u64,
+    /// Estimated cost in millionths of a US dollar.
+    pub cost_usd_micros: u64,
+    /// Effort tier when recorded; `None` until runs store a tier (shows as "-" in the UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+}
+
+/// Payload for [`crate::Event::Usage`]: agent cards plus the recent cost table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageDashboard {
+    /// One entry per agent (oldest first), with near-limit flags.
+    pub agents: Vec<AgentUsageEntry>,
+    /// Newest tasks with recorded usage first.
+    pub recent_tasks: Vec<TaskCostRow>,
+}
+
+/// An agent usage card plus the near-limit routing warning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUsageEntry {
+    /// Windowed tokens, buckets, remaining model.
+    pub usage: AgentUsageView,
+    /// True when Swarm should prefer other agents (rate-limited / low quota / high budget use).
+    pub near_limit: bool,
+    /// Short reason when [`Self::near_limit`] is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub near_limit_reason: Option<String>,
+}
+
 /// Build the usage view for every agent (oldest first).
 pub fn usage_views(store: &Store, now: Timestamp) -> Result<Vec<AgentUsageView>, StoreError> {
     store
@@ -143,6 +187,79 @@ pub fn usage_views(store: &Store, now: Timestamp) -> Result<Vec<AgentUsageView>,
         .into_iter()
         .map(|agent| agent_usage_view(store, &agent, now))
         .collect()
+}
+
+/// Build the full usage dashboard (agent cards + recent task costs).
+pub fn usage_dashboard(store: &Store, now: Timestamp) -> Result<UsageDashboard, StoreError> {
+    let agents = store
+        .agents()?
+        .into_iter()
+        .map(|agent| {
+            let usage = agent_usage_view(store, &agent, now)?;
+            let rate_limited = store.rate_limit(&agent.id, now)?.is_some();
+            let warning = near_limit_warning(&usage, rate_limited);
+            Ok(AgentUsageEntry {
+                near_limit: warning.is_some(),
+                near_limit_reason: warning.map(str::to_owned),
+                usage,
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let recent_tasks = store
+        .recent_task_usage(USAGE_RECENT_TASKS)?
+        .into_iter()
+        .map(|row| TaskCostRow {
+            task: row.task,
+            title: row.prompt,
+            tokens: row.input_tokens.saturating_add(row.output_tokens),
+            cost_usd_micros: row.cost_usd_micros,
+            tier: row.tier,
+        })
+        .collect();
+    Ok(UsageDashboard {
+        agents,
+        recent_tasks,
+    })
+}
+
+/// Whether this agent should show the "near limit → routing elsewhere" warning.
+///
+/// Thresholds live here (not in the UI): rate-limited, Antigravity remaining below
+/// [`AGY_NEAR_LIMIT_REMAINING_PERCENT`], or budget used at/above
+/// [`BUDGET_NEAR_LIMIT_USED_PERCENT`].
+pub fn near_limit_warning(view: &AgentUsageView, rate_limited: bool) -> Option<&'static str> {
+    if rate_limited {
+        return Some("near limit → routing elsewhere (rate-limited)");
+    }
+    match &view.remaining {
+        RemainingStatus::Agy {
+            snapshot: Some(snapshot),
+        } => tightest_bucket(&snapshot.buckets)
+            .filter(|b| b.remaining_percent <= AGY_NEAR_LIMIT_REMAINING_PERCENT)
+            .map(|_| "near limit → routing elsewhere (agy quota low)"),
+        RemainingStatus::Budget {
+            window_5h,
+            window_7d,
+        } => {
+            if budget_near_limit(window_5h) || budget_near_limit(window_7d) {
+                Some("near limit → routing elsewhere (budget nearly used)")
+            } else {
+                None
+            }
+        }
+        RemainingStatus::Claude {
+            status: ClaudeRemaining::Limited { .. },
+        } => Some("near limit → routing elsewhere (rate-limited)"),
+        RemainingStatus::Agy { snapshot: None } | RemainingStatus::Claude { .. } => None,
+    }
+}
+
+fn budget_near_limit(window: &BudgetRemaining) -> bool {
+    matches!(
+        window,
+        BudgetRemaining::Estimate { percent_used, .. }
+            if *percent_used >= BUDGET_NEAR_LIMIT_USED_PERCENT
+    )
 }
 
 /// Build the usage view for one agent record.
@@ -504,5 +621,118 @@ mod tests {
         assert_eq!(json["id"], "c");
         assert_eq!(json["remaining"]["kind"], "claude");
         assert_eq!(json["remaining"]["status"]["status"], "ok");
+    }
+
+    #[test]
+    fn near_limit_when_rate_limited() {
+        let (store, agent) = store_with(ProviderKind::Codex, "c");
+        let now = Timestamp(1_000_000);
+        let view = agent_usage_view(&store, &agent, now).unwrap();
+        assert!(near_limit_warning(&view, false).is_none());
+        assert!(
+            near_limit_warning(&view, true)
+                .unwrap()
+                .contains("rate-limited")
+        );
+    }
+
+    #[test]
+    fn near_limit_when_agy_remaining_low() {
+        let (store, agent) = store_with(ProviderKind::Antigravity, "agy");
+        let now = Timestamp(1_000);
+        let snapshot = swarm_providers::QuotaSnapshot {
+            headroom_permille: 50,
+            buckets: vec![swarm_providers::QuotaBucket {
+                id: None,
+                window: "weekly".into(),
+                remaining_percent: AGY_NEAR_LIMIT_REMAINING_PERCENT,
+                reset_at: None,
+            }],
+        };
+        persist_provider_quota(&store, &agent.id, now, &snapshot).unwrap();
+        let view = agent_usage_view(&store, &agent, now).unwrap();
+        assert!(
+            near_limit_warning(&view, false)
+                .unwrap()
+                .contains("agy quota low")
+        );
+        // Just above the threshold: no warning.
+        let snapshot = swarm_providers::QuotaSnapshot {
+            headroom_permille: 110,
+            buckets: vec![swarm_providers::QuotaBucket {
+                id: None,
+                window: "weekly".into(),
+                remaining_percent: AGY_NEAR_LIMIT_REMAINING_PERCENT + 1,
+                reset_at: None,
+            }],
+        };
+        persist_provider_quota(&store, &agent.id, now, &snapshot).unwrap();
+        let view = agent_usage_view(&store, &agent, now).unwrap();
+        assert!(near_limit_warning(&view, false).is_none());
+    }
+
+    #[test]
+    fn near_limit_when_budget_nearly_used() {
+        let (store, agent) = store_with(ProviderKind::Cursor, "cur");
+        let task = store.add_task("t").unwrap();
+        let now = Timestamp(1_000_000);
+        store
+            .set_agent_budget(&agent.id, Some(Some(100)), Some(None))
+            .unwrap();
+        store
+            .record_usage_at(
+                task.id,
+                &agent.id,
+                &UsageRecord {
+                    input_tokens: Some(90),
+                    output_tokens: Some(0),
+                    ..UsageRecord::default()
+                },
+                now,
+            )
+            .unwrap();
+        let agent = store.agent(&agent.id).unwrap().unwrap();
+        let view = agent_usage_view(&store, &agent, now).unwrap();
+        assert!(
+            near_limit_warning(&view, false)
+                .unwrap()
+                .contains("budget nearly used")
+        );
+    }
+
+    #[test]
+    fn usage_dashboard_includes_recent_tasks_and_warnings() {
+        let (store, agent) = store_with(ProviderKind::Claude, "claude-1");
+        let task = store.add_task("fix the button").unwrap();
+        let now = Timestamp(5_000);
+        store
+            .record_usage_at(
+                task.id,
+                &agent.id,
+                &UsageRecord {
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    cost_usd_micros: Some(250),
+                    ..UsageRecord::default()
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .record_rate_limit(
+                &agent.id,
+                Some(Timestamp(now.0 + 60_000)),
+                now,
+                swarm_store::Backoff::default(),
+            )
+            .unwrap();
+        let dash = usage_dashboard(&store, now).unwrap();
+        assert_eq!(dash.agents.len(), 1);
+        assert!(dash.agents[0].near_limit);
+        assert_eq!(dash.recent_tasks.len(), 1);
+        assert_eq!(dash.recent_tasks[0].task, task.id);
+        assert_eq!(dash.recent_tasks[0].tokens, 15);
+        assert_eq!(dash.recent_tasks[0].cost_usd_micros, 250);
+        assert!(dash.recent_tasks[0].tier.is_none());
     }
 }
