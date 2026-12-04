@@ -2,6 +2,22 @@
 
 _Last updated: 2026-12-04_
 
+## Overnight report (2026-12-04)
+
+Merge in this order, retargeting each to `main` after the one below it merges:
+#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8–14).
+All four passed `cargo fmt`, `cargo clippy -D warnings` (Windows and Linux target) and
+`cargo test --workspace` (last: 55 suites, 503 passed, 0 failed). Fake agents only: no live
+provider, Rojo or Studio run.
+
+- Nothing needed your decision. Codex hit its usage limit at the very end of round 14 (its
+  work was finished; Claude ran the final gate).
+- Needs you: M4.3c live check of the orchestrator's read-only flags (docs/providers.md,
+  "Orchestrator permissions"); M1.15 two real Claude logins side by side; M6.6 a first real
+  week on the game.
+- `swarm-cli task preview` refuses to start while an old `.swarm-preview.project.json` is in
+  the worktree (e.g. after a crash); delete it by hand.
+
 ## Done
 - **M0 — workspace skeleton (M0.1–M0.9 all done).** Cargo workspace (edition 2024, resolver 3) with crates `core`,
   `platform`, `git`, `providers`, `locks`, `store`, `engine`, `ui`, `testkit` and apps `swarm`,
@@ -38,6 +54,8 @@ _Last updated: 2026-12-04_
   the merge queue. End-to-end test with `fake-agent`: two tasks submitted, both run, both pass
   checks and merge in order (the second rebases onto the first), linear history, worktrees and
   branches gone; failing checks leave `main` untouched and keep the output on the task.
+- **M2.10 (CLI)** `swarm-cli task requeue`, `task accept`, and `task discard --yes` recover
+  held or failed tasks.
 - **M3.1** Lock manager: path-glob + named-resource acquire/release with conflict detail.
 - **M3.2** `engine::schedule::pick`: pure, in queue order; lock manager decides overlap; a
   blocked task does not block later ones; preferred agent; deterministic agent choice.
@@ -79,7 +97,9 @@ _Last updated: 2026-12-04_
 - **M6.4** `swarm-cli task conflicts --repo <path> [--target main] [--json]`: previews each
   running/reviewing task branch against the target and against each other with
   `git merge-tree --write-tree` (Git 2.38+; nothing checked out is touched). `ConflictWatch`
-  logs `conflict_warning` / `conflict_cleared` once per change. One-shot for now (M6.4b).
+  logs `conflict_warning` / `conflict_cleared` once per change.
+- **M6.4b** The runner scans active task branch tips in the background every two minutes and
+  records warnings and clearances in the event log.
 
 - **M4.2b** Run loop (`engine::runner`, `swarm-cli run --repo <path> [--profile <toml>]`):
   triage → simple tasks straight to a free agent, multi tasks planned into child tasks
@@ -103,29 +123,50 @@ _Last updated: 2026-12-04_
 - **M4.7** Safety net for simple tasks: a branch that changes a file another running task owns
   is held; more than `simple_file_limit` (20) changed files → the orchestrator reviews it against
   the task text, or it is held when no orchestrator is free.
-- **M6.3b (engine)** `preview::PreviewServer` starts `rojo serve` for a task's preview port
-  through `platform::process`, keeps its last 50 output lines, and stops it (also on drop).
-  CLI/app commands are still to do.
+- **M6.3b** `swarm-cli task preview <id>` serves a task's worktree on a dedicated localhost port.
+  It logs start and stop, removes the temporary project on exit, and prints Rojo's recent output
+  when Rojo exits unexpectedly. The app button is tracked in M6.3c.
 - **M3.7** `crates/engine/tests/parallel.rs`: several tasks on several fake agents, cap 2 on one
   agent, overlapping globs and `studio` serialised, rate-limit failover, cancel stops all runs.
 - **M5.4** App run bar (start/stop the runner on its own thread) and a live output panel per
   agent.
+- **M5.4b** Runner keepalive: after Start, the runner thread loops `run_until_idle` + ~1 s idle
+  poll (cancel-aware) so tasks typed after the inbox empties start without pressing Start again.
+  Run bar shows `running — idle, waiting for tasks` / `running — N in flight` (deduped).
+  StartRunner login checks run on the runner thread (CheckLogin still blocks the engine thread).
 - **M5.5** Diff viewer: `Command::LoadDiff` → `Event::Diff` (`DiffBody::Text` /
   `Unavailable`, capped at 2 MB); board selection / Diff button loads it; virtualised monospace
   panel with coloured lines.
 - **M5.2** Agents panel: add / remove / make orchestrator / check login from the app (login
   itself still `swarm-cli agent login <id>`).
+- **M4.6c** Checks that fail only after the merge-queue rebase send the task back to its worker
+  (resumed session, rebased worktree, capped check output); with no retries left it is held.
+- **M4.1** `swarm-cli agent orchestrator <id>` (or `--none`) changes the orchestrator later; the
+  CLI and the app use the same store change and both log an `orchestrator` event.
+- **M5.2b** The app's login Check runs off the engine thread, so other commands keep working
+  while a CLI answers slowly.
+- **M6.5** Rate limits: the provider's reset time when it is in the future, otherwise backoff
+  1, 2, 4 … 30 min per agent (`RunnerConfig`), reset after a successful run. Each limit and
+  each lift is an event. A subtask whose preferred agent is limited may run on another agent.
+- **M4.3c (code)** Orchestrator questions run in a disposable detached checkout with read-only
+  flags where documented; anything it edits is logged as a warning and thrown away.
+- **M4.3d** Orchestrator checkouts are reused (reset + `git clean` between questions) and
+  removed when the runner stops; a crashed run's leftovers are removed on the next start.
+- **M6.6 (packaging)** `scripts/package.ps1` (Windows zip) and `scripts/package.sh` (tar.gz)
+  build release binaries and bundle them with `profiles/`, the user guide and the README.
+- **M6.3c** Preview button in the app: starts/stops `rojo serve` for the selected task on its
+  own port; disabled unless the engine says the profile runs Rojo and the task has a worktree.
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
   Swarm's scratch files (`SWARM_SCRATCH_FILES`) are never listed as changes nor committed.
+- **Docs** `docs/user-guide.md`: how to use Swarm today.
 
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
-- **M2 done** (one task end to end, run and merge as separate CLI steps). Next: M3.
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
 
 ## Known gaps
 - `git` is layer 2 (above `platform`, which it uses for every git command). Crates that are still
   stubs add their real dependencies when they get code.
 - **M0.10** everything through M4.3 is on `main`; CI is green on Windows and Ubuntu.
-- Gemini profile isolation and login check unverified (see `providers.md`).
+- **M2.10** Desktop app recovery buttons are in progress.

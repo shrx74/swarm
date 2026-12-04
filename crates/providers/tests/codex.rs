@@ -59,6 +59,7 @@ fn request() -> RunRequest {
     RunRequest {
         prompt: "do it".into(),
         worktree: PathBuf::from(r"C:\work tree"),
+        read_only: false,
         resume: None,
         output_schema: None,
         timeout: Duration::from_secs(60),
@@ -317,6 +318,44 @@ fn run_arguments_follow_the_guide() {
     assert!(!args(&inv).iter().any(|a| a == "--full-auto"));
     assert_eq!(inv.stdin, StdinSource::Bytes(b"do it".to_vec()));
     assert!(inv.files.is_empty());
+}
+
+#[test]
+fn read_only_questions_keep_the_sandbox_on_resume() {
+    let provider = CodexProvider::default();
+    let mut req = request();
+    req.read_only = true;
+    assert_eq!(
+        args(&provider.run(&req)),
+        [
+            "--no-daemon",
+            "exec",
+            "--json",
+            "--sandbox",
+            "read-only",
+            "-c",
+            "approval_policy=never",
+            "-C",
+            r"C:\work tree",
+            "-",
+        ]
+    );
+    req.resume = Some(session(7));
+    assert_eq!(
+        args(&provider.run(&req)),
+        [
+            "--no-daemon",
+            "exec",
+            "resume",
+            "--json",
+            "-c",
+            "sandbox_mode=read-only",
+            "-c",
+            "approval_policy=never",
+            session(7).as_str(),
+            "-",
+        ]
+    );
 }
 
 #[test]

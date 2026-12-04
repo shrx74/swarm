@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 use swarm_core::{TaskId, TaskState};
 use swarm_git::{GitError, MergePreview, local_branch_tips, preview_merge, rev_parse};
-use swarm_store::{Store, StoreError};
+use swarm_store::{Store, StoreError, TaskRun};
 
 /// A conflict between a task and the target branch or another task.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -55,12 +55,7 @@ pub enum ConflictScanError {
     Git(#[from] GitError),
 }
 
-/// Preview each active task against the target, then each pair of active tasks.
-pub async fn scan(
-    store: &Store,
-    repo: &Path,
-    target: &str,
-) -> Result<Vec<ConflictWarning>, ConflictScanError> {
+pub(crate) fn active_runs(store: &Store) -> Result<Vec<TaskRun>, StoreError> {
     let mut runs = Vec::new();
     for task in store.tasks()? {
         if matches!(task.state(), TaskState::Running | TaskState::Reviewing)
@@ -69,6 +64,24 @@ pub async fn scan(
             runs.push(run);
         }
     }
+    Ok(runs)
+}
+
+/// Preview each active task against the target, then each pair of active tasks.
+pub async fn scan(
+    store: &Store,
+    repo: &Path,
+    target: &str,
+) -> Result<Vec<ConflictWarning>, ConflictScanError> {
+    let runs = active_runs(store)?;
+    Ok(scan_runs(&runs, repo, target).await?)
+}
+
+pub(crate) async fn scan_runs(
+    runs: &[TaskRun],
+    repo: &Path,
+    target: &str,
+) -> Result<Vec<ConflictWarning>, GitError> {
     if runs.is_empty() {
         return Ok(Vec::new());
     }
@@ -116,6 +129,10 @@ impl ConflictWatch {
     /// Start a watch with no previously reported warnings.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn has_warnings(&self) -> bool {
+        !self.reported.is_empty()
     }
 
     /// Append one event for each new or cleared warning.

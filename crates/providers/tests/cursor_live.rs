@@ -66,6 +66,7 @@ async fn logged_out_run_fails_with_the_cli_error() {
         RunRequest {
             prompt: "Reply OK.".into(),
             worktree,
+            read_only: false,
             resume: None,
             output_schema: None,
             timeout: Duration::from_secs(120),

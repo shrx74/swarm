@@ -10,12 +10,13 @@ use crate::run::git;
 /// committed.
 pub const SWARM_SCRATCH_FILES: &[&str] = &[".swarm-preview.project.json", ".swarm-check.rbxl"];
 
-/// `-- . :(exclude)<file>...` for every [`SWARM_SCRATCH_FILES`] entry.
+/// Exclude scratch files, including Rojo previews beside nested project files.
 pub(crate) fn pathspec_without_scratch() -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec!["--".into(), ".".into()];
     for file in SWARM_SCRATCH_FILES {
         args.push(format!(":(top,exclude,literal){file}").into());
     }
+    args.push(":(top,exclude,glob)**/.swarm-preview.project.json".into());
     args
 }
 
@@ -68,6 +69,15 @@ pub async fn branch_diff(worktree: &Path, base: &str) -> Result<String, GitError
 /// Paths changed on the worktree's branch since it left `base` (`git diff --name-only
 /// base...HEAD`), forward slashes, without Swarm's scratch files.
 pub async fn branch_changed_paths(worktree: &Path, base: &str) -> Result<Vec<String>, GitError> {
+    diff_paths(worktree, format!("{base}...HEAD")).await
+}
+
+/// Paths that differ between the original commit and the current `HEAD` of a checkout.
+pub async fn committed_changed_paths(worktree: &Path, base: &str) -> Result<Vec<String>, GitError> {
+    diff_paths(worktree, format!("{base}..HEAD")).await
+}
+
+async fn diff_paths(worktree: &Path, range: String) -> Result<Vec<String>, GitError> {
     if !worktree.is_absolute() {
         return Err(GitError::NotAbsolute(worktree.to_path_buf()));
     }
@@ -79,7 +89,7 @@ pub async fn branch_changed_paths(worktree: &Path, base: &str) -> Result<Vec<Str
             "diff".into(),
             "--name-only".into(),
             "--no-renames".into(),
-            format!("{base}...HEAD").into(),
+            range.into(),
         ]
         .into_iter()
         .chain(pathspec_without_scratch())

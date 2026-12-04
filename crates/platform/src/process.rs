@@ -398,6 +398,49 @@ pub async fn run_collect(
     Ok((outcome, lines))
 }
 
+/// Check whether a PID still exists. An inconclusive probe must be treated as live
+/// by callers deciding whether it is safe to recover another process's files.
+#[cfg(windows)]
+pub async fn pid_is_live(pid: u32) -> Option<bool> {
+    let script = format!(
+        "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'live' }} else {{ 'missing' }}"
+    );
+    let spec = ProcessSpec::new("powershell.exe", Duration::from_secs(10))
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-Command")
+        .arg(script);
+    let (result, lines) = run_collect(spec, CancellationToken::new()).await.ok()?;
+    if !result.success() {
+        return None;
+    }
+    match lines
+        .iter()
+        .find(|line| line.stream == Stream::Stdout)?
+        .text
+        .trim()
+    {
+        "live" => Some(true),
+        "missing" => Some(false),
+        _ => None,
+    }
+}
+
+/// Check whether a PID still exists, including processes owned by another user.
+#[cfg(unix)]
+pub async fn pid_is_live(pid: u32) -> Option<bool> {
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    match kill(Pid::from_raw(pid), None) {
+        Ok(()) | Err(Errno::EPERM) => Some(true),
+        Err(Errno::ESRCH) => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// Upper estimate of the command-line length in UTF-16 units: each argument may need two quotes,
 /// a separating space, and a backslash before every embedded quote.
 fn command_line_len(spec: &ProcessSpec) -> usize {

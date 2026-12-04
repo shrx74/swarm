@@ -41,7 +41,7 @@ pub fn format_event_line(event: &EventRow) -> String {
         truncate_chars(&event.message, EVENT_MESSAGE_CHARS)
     );
     if let Some(task) = event.task_id {
-        line.push_str(&format!("  #{task}"));
+        line.push_str(&format!("  {task}"));
     }
     if let Some(agent) = &event.agent_id {
         line.push_str(&format!("  @{agent}"));
@@ -121,4 +121,25 @@ pub fn show_event_log(
                 *follow_top = true;
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_lines_name_the_task_the_way_the_cli_does() {
+        let event = EventRow {
+            id: 1,
+            at_ms: 0,
+            kind: "dispatch".into(),
+            task_id: Some(TaskId(7)),
+            agent_id: Some("claude-1".into()),
+            message: "started on claude-1".into(),
+        };
+        assert_eq!(
+            format_event_line(&event),
+            "dispatch  started on claude-1  t7  @claude-1"
+        );
+    }
 }

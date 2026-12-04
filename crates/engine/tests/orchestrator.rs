@@ -7,21 +7,20 @@
     clippy::panic
 )]
 
-use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use serde_json::json;
-use swarm_core::{AgentId, PlanKind, SessionId};
+use swarm_core::{PlanKind, SessionId};
 use swarm_engine::orchestrator::{plan, triage};
 use swarm_engine::{
     Answer, CliOrchestrator, Orchestrator, OrchestratorError, PlanInput, Triage, TriageSource,
 };
-use swarm_platform::profiles::AppDirs;
-use swarm_providers::driver::AgentContext;
 use swarm_providers::{ProviderError, RunStatus};
-use swarm_testkit::FakeProvider;
 use tokio_util::sync::CancellationToken;
+
+#[path = "support/orchestrator.rs"]
+mod fixture;
+use fixture::Fixture;
 
 /// Replays scripted answers and records every question.
 struct Scripted {
@@ -209,38 +208,14 @@ async fn a_usage_limit_is_reported_as_such() {
     );
 }
 
-struct Temp(PathBuf);
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn fake(tag: &str, args: &[&str]) -> (Temp, FakeProvider, AgentContext) {
-    let tmp =
-        Temp(std::env::temp_dir().join(format!("swarm orchestrator {tag} {}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&tmp.0);
-    std::fs::create_dir_all(&tmp.0).unwrap();
-    let exe = swarm_testkit::fake_agent_exe().expect("fake-agent is not built");
-    let provider = FakeProvider::new(exe.to_string_lossy().into_owned()).with_args(args.to_vec());
-    let app = AppDirs::new(tmp.0.join("Project Swarm"), &tmp.0.join("pretend temp")).unwrap();
-    let profile = app
-        .ensure_profile(&AgentId::new("orch").unwrap(), provider.kind)
-        .unwrap();
-    let ctx = AgentContext::resolve(&provider, profile).unwrap();
-    (tmp, provider, ctx)
-}
-
 #[tokio::test]
 async fn the_cli_orchestrator_returns_a_structured_plan_from_a_real_process() {
     let plan_json = good_plan().to_string();
-    let (tmp, provider, ctx) = fake("plan", &["--structured", &plan_json]);
+    let fixture = Fixture::new("plan", &["--structured", &plan_json]).await;
     let o = CliOrchestrator::new(
-        &provider,
-        &ctx,
-        tmp.0.clone(),
-        Duration::from_secs(30),
+        &fixture.provider,
+        &fixture.context,
+        fixture.checkout(),
         CancellationToken::new(),
     );
     let out = plan(&o, &input()).await.unwrap();
@@ -250,12 +225,11 @@ async fn the_cli_orchestrator_returns_a_structured_plan_from_a_real_process() {
 
 #[tokio::test]
 async fn the_cli_orchestrator_fails_visibly_when_the_process_fails() {
-    let (tmp, provider, ctx) = fake("fail", &["--exit-code", "1"]);
+    let fixture = Fixture::new("fail", &["--exit-code", "1"]).await;
     let o = CliOrchestrator::new(
-        &provider,
-        &ctx,
-        tmp.0.clone(),
-        Duration::from_secs(30),
+        &fixture.provider,
+        &fixture.context,
+        fixture.checkout(),
         CancellationToken::new(),
     );
     let err = triage(&o, "fix the button").await.unwrap_err();

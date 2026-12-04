@@ -51,6 +51,7 @@ fn request() -> RunRequest {
     RunRequest {
         prompt: "do it".into(),
         worktree: PathBuf::from("."),
+        read_only: false,
         resume: None,
         output_schema: None,
         timeout: Duration::from_secs(60),
@@ -333,6 +334,34 @@ fn run_arguments_follow_the_guide() {
     );
     assert!(!args.iter().any(|a| a == "--bare"));
     assert_eq!(inv.stdin, StdinSource::Bytes(b"do it".to_vec()));
+}
+
+#[test]
+fn read_only_questions_use_a_fixed_read_tool_allowlist() {
+    let provider = ClaudeProvider {
+        allowed_tools: vec!["Bash".into(), "Edit".into()],
+        model: None,
+    };
+    let mut req = request();
+    req.read_only = true;
+    req.resume = Some(session(7));
+    assert_eq!(
+        provider.run(&req).args,
+        [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--allowedTools",
+            "Read Glob Grep",
+            "--resume",
+            session(7).as_str(),
+        ]
+    );
 }
 
 #[test]
