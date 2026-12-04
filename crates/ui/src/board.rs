@@ -78,7 +78,7 @@ fn show_card(
 ) -> Option<BoardAction> {
     let is_selected = selected.as_ref() == Some(&task.id);
     let prompt = truncate_chars(&task.prompt, CARD_PROMPT_CHARS);
-    let mut text = format!("#{}  {prompt}", task.id.0);
+    let mut text = format!("{}  {prompt}", task.id);
     if let Some(agent) = &task.agent_id {
         text.push_str(&format!("\n@{agent}"));
     }

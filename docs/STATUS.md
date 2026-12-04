@@ -122,11 +122,10 @@ _Last updated: 2026-12-04_
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
-- **M2 done** (one task end to end, run and merge as separate CLI steps). Next: M3.
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
 
 ## Known gaps
 - `git` is layer 2 (above `platform`, which it uses for every git command). Crates that are still
   stubs add their real dependencies when they get code.
 - **M0.10** everything through M4.3 is on `main`; CI is green on Windows and Ubuntu.
-- Gemini profile isolation and login check unverified (see `providers.md`).
+- Held and failed tasks have no recovery command yet (M2.10): inspect the worktree by hand.

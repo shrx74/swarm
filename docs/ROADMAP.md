@@ -45,6 +45,9 @@ Legend: [x] done · [ ] open
 - [x] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved
 - [x] M2.8 Deadlines and cancel (kill the whole tree), failure output kept on the task
 - [x] M2.9 End-to-end test with `fake-agent`: submit → run → check → merge
+- [ ] M2.10 Recover held/failed tasks: `task requeue <id>` (back to the queue, worktree and branch
+  discarded), `task accept <id>` (a held result goes on to verification and merge), `task discard
+  <id>` (remove worktree and branch, keep the record); same buttons in the app
 
 ## M3 — Parallel
 - [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
