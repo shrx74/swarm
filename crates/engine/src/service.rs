@@ -5,6 +5,7 @@
 //! until [`Command::Shutdown`].
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -21,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::checks::ProjectProfile;
 use crate::preview::{
-    DEFAULT_PROJECT_FILE, PortPool, PreviewServer, previewable_state, profile_has_rojo,
-    start_managed, stop_managed,
+    DEFAULT_PROJECT_FILE, PortPool, PreviewServer, STALE_PREVIEW_REMOVED, previewable_state,
+    profile_has_rojo, start_managed, stop_managed,
 };
 use crate::runner::{Runner, RunnerAgent, RunnerConfig};
 
@@ -100,6 +101,11 @@ pub enum Command {
     },
     /// Ask the provider CLI whether this agent's profile is logged in.
     CheckLogin {
+        /// Agent id.
+        id: String,
+    },
+    /// Open an interactive login console for this agent (`swarm-cli agent login`), then re-check.
+    OpenLogin {
         /// Agent id.
         id: String,
     },
@@ -315,6 +321,13 @@ pub enum Event {
         /// Human-readable status (`logged in`, `logged out`, …).
         status: String,
     },
+    /// Interactive login window lifecycle for one agent ([`Command::OpenLogin`]).
+    LoginWindow {
+        /// Agent id.
+        id: String,
+        /// `"opened"`, `"closed"`, or a clear error (e.g. swarm-cli missing).
+        message: String,
+    },
     /// Inbox runner started, stopped, finished, or failed to start.
     RunnerState {
         /// Whether a runner thread is currently active.
@@ -364,6 +377,16 @@ pub enum ServiceError {
     Spawn(String),
 }
 
+/// Optional overrides for [`EngineService`] (test hooks and future config).
+#[derive(Debug, Clone, Default)]
+pub struct EngineOptions {
+    /// Override path to `swarm-cli` for [`Command::OpenLogin`].
+    ///
+    /// When `None`, the engine looks beside [`std::env::current_exe`] (Windows only). Tests may
+    /// inject a stand-in binary; this is not a process-wide global.
+    pub login_cli: Option<PathBuf>,
+}
+
 /// Entry point that spawns the background engine.
 pub struct EngineService;
 
@@ -378,17 +401,53 @@ impl EngineService {
         waker: Box<dyn Fn() + Send>,
         providers: ProviderFactory,
     ) -> Result<EngineHandle, ServiceError> {
+        Self::start_with(data_dir, waker, providers, EngineOptions::default())
+    }
+
+    /// Like [`Self::start`], with optional overrides (e.g. a test `login_cli` path).
+    pub fn start_with(
+        data_dir: PathBuf,
+        waker: Box<dyn Fn() + Send>,
+        providers: ProviderFactory,
+        options: EngineOptions,
+    ) -> Result<EngineHandle, ServiceError> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("swarm-engine".into())
-            .spawn(move || engine_thread(data_dir, cmd_rx, event_tx, waker, providers))
+            .spawn(move || engine_thread(data_dir, cmd_rx, event_tx, waker, providers, options))
             .map_err(|e| ServiceError::Spawn(e.to_string()))?;
         Ok(EngineHandle {
             cmd_tx,
             event_rx,
             join: Some(join),
         })
+    }
+}
+
+/// Clear message when the app cannot open an interactive login window.
+pub fn login_cli_missing_message(agent_id: &str) -> String {
+    format!("swarm-cli was not found next to the app; run: swarm-cli agent login {agent_id}")
+}
+
+/// Resolve `swarm-cli` beside the running executable, or `None` when missing / not Windows.
+pub fn resolve_login_cli(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        return Some(path.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        let candidate = dir.join(format!("swarm-cli{}", std::env::consts::EXE_SUFFIX));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -451,6 +510,7 @@ fn engine_thread(
     event_tx: Sender<Event>,
     waker: Box<dyn Fn() + Send>,
     providers: ProviderFactory,
+    options: EngineOptions,
 ) {
     // Shareable waker so the runner thread can emit RunnerState without blocking the engine.
     let waker: Arc<dyn Fn() + Send + Sync> = {
@@ -509,9 +569,10 @@ fn engine_thread(
     let mut runner_paths: Option<RunnerPaths> = None;
     // Per-task Rojo preview servers (M6.3c).
     let mut previews = ActivePreviews::default();
-    // Login checks run on the tokio runtime so the engine thread stays free (M5.2b).
+    // Login checks / login windows run on the tokio runtime so the engine thread stays free.
     let login_cancel = CancellationToken::new();
     let login_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let login_windows: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut login_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
@@ -622,6 +683,30 @@ fn engine_thread(
                             runtime: &runtime,
                             login_cancel: &login_cancel,
                             login_inflight: &login_inflight,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        &id,
+                    ) {
+                        login_tasks.push(task);
+                    }
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::OpenLogin { id }) => match store.as_mut() {
+                Some(store) => {
+                    if let Some(task) = start_open_login(
+                        OpenLoginCtx {
+                            store,
+                            app: &app,
+                            providers: &providers,
+                            runtime: &runtime,
+                            data_dir: &data_dir,
+                            login_cli: options.login_cli.as_deref(),
+                            login_cancel: &login_cancel,
+                            login_inflight: &login_inflight,
+                            login_windows: &login_windows,
+                            last_snapshot: &mut last_snapshot,
                             event_tx: &event_tx,
                             waker: &waker,
                         },
@@ -1191,7 +1276,7 @@ fn start_preview(ctx: PreviewCtx<'_>, task: TaskId, rojo: &str) {
         rojo.trim()
     };
     // Enter the runtime so PreviewServer can spawn without blocking this thread on the child.
-    let server = {
+    let started = {
         let _enter = ctx.runtime.enter();
         start_managed(
             &mut ctx.previews.pool,
@@ -1201,11 +1286,22 @@ fn start_preview(ctx: PreviewCtx<'_>, task: TaskId, rojo: &str) {
             rojo,
         )
     };
-    match server {
-        Ok(server) => {
-            let port = server.port();
+    match started {
+        Ok(started) => {
+            if started.removed_stale
+                && let Err(err) =
+                    ctx.store
+                        .add_event("warning", Some(task), None, STALE_PREVIEW_REMOVED)
+            {
+                emit(
+                    ctx.event_tx,
+                    ctx.waker,
+                    Event::Error(format!("could not record preview warning: {err}")),
+                );
+            }
+            let port = started.server.port();
             let message = format!("serving on port {port}");
-            ctx.previews.servers.insert(task, server);
+            ctx.previews.servers.insert(task, started.server);
             preview_side_effect(
                 ctx.store,
                 ctx.last_snapshot,
@@ -2049,6 +2145,236 @@ fn clear_login_inflight(inflight: &Arc<Mutex<HashSet<String>>>, id: &str) {
     set.remove(id);
 }
 
+struct OpenLoginCtx<'a> {
+    store: &'a mut Store,
+    app: &'a AppDirs,
+    providers: &'a ProviderFactory,
+    runtime: &'a tokio::runtime::Runtime,
+    data_dir: &'a Path,
+    login_cli: Option<&'a Path>,
+    login_cancel: &'a CancellationToken,
+    login_inflight: &'a Arc<Mutex<HashSet<String>>>,
+    login_windows: &'a Arc<Mutex<HashSet<String>>>,
+    last_snapshot: &'a mut Option<Snapshot>,
+    event_tx: &'a Sender<Event>,
+    waker: &'a Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Open a visible console running `swarm-cli agent login`, then re-check login status.
+fn start_open_login(ctx: OpenLoginCtx<'_>, id_raw: &str) -> Option<tokio::task::JoinHandle<()>> {
+    let id = match AgentId::new(id_raw.to_owned()) {
+        Ok(id) => id,
+        Err(e) => {
+            emit(ctx.event_tx, ctx.waker, Event::Error(e.to_string()));
+            return None;
+        }
+    };
+    let id_str = id.as_str().to_owned();
+    let record = match ctx.store.agent(&id) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("no agent named {:?}", id.as_str())),
+            );
+            return None;
+        }
+        Err(e) => {
+            emit(ctx.event_tx, ctx.waker, Event::Error(e.to_string()));
+            return None;
+        }
+    };
+
+    {
+        let mut set = match ctx.login_windows.lock() {
+            Ok(set) => set,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !set.insert(id_str.clone()) {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!(
+                    "login window for {id_str} is already open; ignoring duplicate"
+                )),
+            );
+            return None;
+        }
+    }
+
+    let provider = (ctx.providers)(record.provider, record.model.clone());
+    let profile = match ctx.app.ensure_profile(&id, record.provider) {
+        Ok(profile) => profile,
+        Err(e) => {
+            clear_login_inflight(ctx.login_windows, &id_str);
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("could not open the profile folder: {e}")),
+            );
+            return None;
+        }
+    };
+    let agent_ctx = match AgentContext::resolve(provider.as_ref(), profile) {
+        Ok(agent_ctx) => agent_ctx,
+        Err(e) => {
+            clear_login_inflight(ctx.login_windows, &id_str);
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("login check for {id_str}: {e}")),
+            );
+            return None;
+        }
+    };
+
+    let Some(cli_path) = resolve_login_cli(ctx.login_cli) else {
+        clear_login_inflight(ctx.login_windows, &id_str);
+        let message = login_cli_missing_message(&id_str);
+        login_window_side_effect(
+            ctx.store,
+            ctx.last_snapshot,
+            ctx.event_tx,
+            ctx.waker,
+            &id,
+            &message,
+        );
+        return None;
+    };
+
+    let data_dir = ctx.data_dir.to_path_buf();
+    let child = match swarm_platform::process::spawn_console(
+        &cli_path,
+        [
+            OsString::from("--data-dir"),
+            data_dir.as_os_str().to_owned(),
+            OsString::from("agent"),
+            OsString::from("login"),
+            OsString::from(id_str.as_str()),
+        ],
+    ) {
+        Ok(child) => child,
+        Err(e) => {
+            clear_login_inflight(ctx.login_windows, &id_str);
+            let message = format!("could not open login window: {e}");
+            login_window_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                &id,
+                &message,
+            );
+            return None;
+        }
+    };
+
+    login_window_side_effect(
+        ctx.store,
+        ctx.last_snapshot,
+        ctx.event_tx,
+        ctx.waker,
+        &id,
+        "opened",
+    );
+
+    let cancel = ctx.login_cancel.child_token();
+    let event_tx = ctx.event_tx.clone();
+    let waker = Arc::clone(ctx.waker);
+    let windows = Arc::clone(ctx.login_windows);
+    let inflight = Arc::clone(ctx.login_inflight);
+    let data_dir_for_event = data_dir;
+    let id_for_event = id.clone();
+    Some(ctx.runtime.spawn(async move {
+        let wait_message = match child.wait_async().await {
+            Ok(_) => "closed".to_owned(),
+            Err(e) => format!("login window wait failed: {e}"),
+        };
+        record_login_store_event(&data_dir_for_event, Some(&id_for_event), &wait_message);
+        emit(
+            &event_tx,
+            &waker,
+            Event::LoginWindow {
+                id: id_str.clone(),
+                message: wait_message,
+            },
+        );
+        clear_login_inflight(&windows, &id_str);
+
+        // Same login-status check as CheckLogin, after the console closes.
+        {
+            let mut set = match inflight.lock() {
+                Ok(set) => set,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if !set.insert(id_str.clone()) {
+                return;
+            }
+        }
+        emit(
+            &event_tx,
+            &waker,
+            Event::LoginStatus {
+                id: id_str.clone(),
+                status: LOGIN_STATUS_CHECKING.into(),
+            },
+        );
+        let status =
+            driver::check_login(provider.as_ref(), &agent_ctx, LOGIN_CHECK_TIMEOUT, cancel).await;
+        match status {
+            Ok(status) => emit(
+                &event_tx,
+                &waker,
+                Event::LoginStatus {
+                    id: id_str.clone(),
+                    status: format_login_status(&status),
+                },
+            ),
+            Err(e) => emit(
+                &event_tx,
+                &waker,
+                Event::Error(format!("login check for {id_str}: {e}")),
+            ),
+        }
+        clear_login_inflight(&inflight, &id_str);
+    }))
+}
+
+fn login_window_side_effect(
+    store: &mut Store,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+    id: &AgentId,
+    message: &str,
+) {
+    if let Err(err) = store.add_event("login", None, Some(id), message) {
+        emit(
+            event_tx,
+            waker,
+            Event::Error(format!("could not record login event: {err}")),
+        );
+    }
+    emit(
+        event_tx,
+        waker,
+        Event::LoginWindow {
+            id: id.as_str().to_owned(),
+            message: message.to_owned(),
+        },
+    );
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn record_login_store_event(data_dir: &Path, agent: Option<&AgentId>, message: &str) {
+    let db = data_dir.join(DB_FILE);
+    let Ok(store) = Store::open(&db) else {
+        return;
+    };
+    let _ = store.add_event("login", None, agent, message);
+}
+
 fn format_login_status(status: &LoginStatus) -> String {
     match status {
         LoginStatus::LoggedIn => "logged in".into(),
@@ -2887,6 +3213,142 @@ mod tests {
             panic!("expected Error");
         };
         assert!(msg.contains("agent") || msg.contains("Invalid"), "{msg}");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_login_without_swarm_cli_emits_clear_message() {
+        let dir = temp_data_dir("open-login-missing");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "cli-miss".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        handle
+            .send(Command::OpenLogin {
+                id: "cli-miss".into(),
+            })
+            .unwrap();
+        let Event::LoginWindow { id, message } =
+            wait_for(&handle, |e| matches!(e, Event::LoginWindow { .. }))
+        else {
+            panic!("expected LoginWindow");
+        };
+        assert_eq!(id, "cli-miss");
+        assert_eq!(message, login_cli_missing_message("cli-miss"));
+
+        let store = Store::open(&dir.join(DB_FILE)).unwrap();
+        let events = store.board_snapshot(SNAPSHOT_EVENT_LIMIT).unwrap().events;
+        assert!(
+            events.iter().any(|e| {
+                e.kind == "login"
+                    && e.message.contains("swarm-cli agent login cli-miss")
+                    && e.agent_id.as_ref().map(AgentId::as_str) == Some("cli-miss")
+            }),
+            "{events:?}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_login_with_injected_cli_closes_then_checks_login() {
+        let dir = temp_data_dir("open-login-fake");
+        let fake = swarm_testkit::fake_agent_exe()
+            .expect("build fake-agent first (cargo build -p swarm-testkit --bins)");
+        let handle = EngineService::start_with(
+            dir.clone(),
+            Box::new(|| {}),
+            fake_providers(),
+            EngineOptions {
+                login_cli: Some(fake),
+            },
+        )
+        .unwrap();
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "cli-ok".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        handle
+            .send(Command::OpenLogin {
+                id: "cli-ok".into(),
+            })
+            .unwrap();
+        let Event::LoginWindow { id, .. } = wait_for(
+            &handle,
+            |e| matches!(e, Event::LoginWindow { message, .. } if message == "opened"),
+        ) else {
+            panic!("expected opened LoginWindow");
+        };
+        assert_eq!(id, "cli-ok");
+
+        let Event::LoginWindow {
+            id,
+            message: closed,
+        } = wait_for(
+            &handle,
+            |e| matches!(e, Event::LoginWindow { message, .. } if message == "closed"),
+        )
+        else {
+            panic!("expected closed LoginWindow");
+        };
+        assert_eq!(id, "cli-ok");
+        assert_eq!(closed, "closed");
+
+        let Event::LoginStatus { id, status } = wait_for(&handle, |e| {
+            matches!(
+                e,
+                Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+            )
+        }) else {
+            panic!("expected LoginStatus after login window");
+        };
+        assert_eq!(id, "cli-ok");
+        assert_eq!(status, "logged out");
+
+        let store = Store::open(&dir.join(DB_FILE)).unwrap();
+        let events = store.board_snapshot(SNAPSHOT_EVENT_LIMIT).unwrap().events;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "login" && e.message == "opened"),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "login" && e.message == "closed"),
+            "{events:?}"
+        );
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3941,6 +4403,50 @@ mod tests {
             message.contains("already running") && message.contains(&port.to_string()),
             "{message}"
         );
+
+        handle.send(Command::StopPreview { task: task_id }).unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_preview_removes_stale_preview_file() {
+        let _turn = preview_turn();
+        let (dir, handle, task_id, worktree) = setup_preview_task("preview-stale");
+        let leftover = worktree.join(crate::preview::PREVIEW_PROJECT_FILE);
+        std::fs::write(&leftover, r#"{"name":"stale","servePort":1,"tree":{}}"#).unwrap();
+        assert!(leftover.is_file());
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview { port, .. } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        }) else {
+            panic!("expected Preview with port");
+        };
+        let port = port.expect("port");
+        wait_until_port_accepts(port);
+
+        let store = Store::open(&dir.join(DB_FILE)).unwrap();
+        let events = store.events_for_task(task_id).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.kind == "warning" && e.message == crate::preview::STALE_PREVIEW_REMOVED
+            }),
+            "{events:?}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&leftover).unwrap()).unwrap();
+        assert_eq!(parsed["servePort"], serde_json::json!(port));
 
         handle.send(Command::StopPreview { task: task_id }).unwrap();
         let _ = wait_for(

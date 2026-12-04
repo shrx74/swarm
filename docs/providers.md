@@ -216,3 +216,19 @@ on the user's signed-in account (approved); scrubbed fixtures in
   limit), the non-TTY stdout hangs reported for some versions (none seen with 1.5.24; the
   driver deadline covers it).
 
+## Effort tiers (2026-12-04)
+
+Flags below were checked from each CLI's `--help` on 2026-12-04 and have **not yet been verified
+in a live run**.
+
+| Provider (CLI version) | Model & effort flags (`--help`) | Light | Standard | Heavy |
+|---|---|---|---|---|
+| Claude Code (`2.1.336`) | `--model <alias or full name>` (aliases `fable`, `opus`, `sonnet`), `--effort <low\|medium\|high\|xhigh\|max>` | `--model sonnet --effort low` | `--effort medium` | `--model opus --effort high` |
+| Codex CLI (`0.174.0`) | `-m` / `--model`, `-c model_reasoning_effort=<low\|medium\|high\|xhigh>` | `-c model_reasoning_effort=low` | `-c model_reasoning_effort=medium` | `-c model_reasoning_effort=high` |
+| Antigravity CLI (`agy` `1.5.24`) | `--model <id>`, `--effort <low\|medium\|high\|xhigh\|max>` | `--effort low` | `--effort medium` | `--effort high` |
+| Cursor Agent (`2026.12.02`) | `--model <id>` (no separate effort flag; effort is part of the model id, default `auto`) | `--model gpt-5.3-codex-low` | *(none; keep user/auto model)* | `--model gpt-5.3-codex-high` |
+
+- When an agent has an explicit model configured, Swarm drops the tier table's model flags
+  (`--model` / `-m` pairs) and keeps only the effort flags (`tier_args_for` in
+  `crates/providers/src/tiers.rs`).
+

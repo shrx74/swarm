@@ -21,7 +21,7 @@ use swarm_engine::{AgentRow, Command, EngineHandle, EngineService, Event, EventR
 
 pub use agents::{
     ADD_CAP_MAX, ADD_CAP_MIN, AgentsPanelState, ValidAddAgent, format_agent_title, format_cost_usd,
-    format_load_line, format_usage_line, login_command, validate_add_form,
+    format_load_line, format_usage_line, login_command, status_is_logged_in, validate_add_form,
 };
 pub use board::{
     BOARD_STATES, BoardAction, CARD_PROMPT_CHARS, DISCARD_CONFIRM, PreviewButtonState,
@@ -161,6 +161,9 @@ impl SwarmApp {
                 Event::TaskQueued(_) => {}
                 Event::LoginStatus { id, status } => {
                     self.agents_panel.set_login_status(id, status);
+                }
+                Event::LoginWindow { id, message } => {
+                    self.agents_panel.set_login_window(id, message);
                 }
                 Event::RunnerState { running, message } => {
                     self.run_bar.set_runner_state(running, message);

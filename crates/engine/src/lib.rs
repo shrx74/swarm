@@ -7,6 +7,7 @@ pub mod cancel;
 pub mod checks;
 pub mod conflicts;
 pub mod dispatch;
+pub mod doctor;
 pub mod merge;
 pub mod orchestrator;
 pub mod ownership;
@@ -28,8 +29,9 @@ pub use dispatch::{
 };
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use orchestrator::{
-    Answer, CliOrchestrator, Orchestrator, OrchestratorError, PLAN_PREFIX, PlanOutcome,
-    QUICK_PREFIX, Triage, TriageDecision, TriageSource, override_of, parse_triage_word,
+    Answer, CliOrchestrator, HEAVY_PREFIX, LIGHT_PREFIX, Orchestrator, OrchestratorError,
+    Overrides, PLAN_PREFIX, PlanOutcome, QUICK_PREFIX, Triage, TriageDecision, TriageSource,
+    override_of, overrides_of, parse_triage_word,
 };
 pub use ownership::{OwnershipError, StrayPath, StrayReason, hold_reason, stray_paths};
 pub use prompts::{
@@ -47,9 +49,9 @@ pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, 
 pub use service::{
     AGENT_OUTPUT_KINDS, AGENT_OUTPUT_LIMIT, AgentRow, Command, DEFAULT_DIFF_TARGET,
     DEFAULT_ORCHESTRATOR_TIMEOUT, DEFAULT_RUN_TIMEOUT, DIFF_TEXT_CAP, DiffBody, EngineHandle,
-    EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT, LOGIN_STATUS_CHECKING, ProviderFactory,
-    RUNNER_IDLE_POLL, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError,
-    Snapshot, TaskRow,
+    EngineOptions, EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT, LOGIN_STATUS_CHECKING,
+    ProviderFactory, RUNNER_IDLE_POLL, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH,
+    ServiceError, Snapshot, TaskRow, login_cli_missing_message, resolve_login_cli,
 };
 
 /// Architectural layer of this crate (used by layering tests).

@@ -181,6 +181,56 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_previous_schema_and_preserves_the_database_and_backup() {
+        use swarm_core::{AgentId, ProviderKind};
+
+        let dir = std::env::temp_dir().join(format!("swarm store upgrade {}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(DB_FILE);
+        let (latest, previous) = migrate::MIGRATIONS.split_last().unwrap();
+        let previous_version = latest.version - 1;
+        let backup_path = dir.join(format!("{DB_FILE}.bak-v{previous_version}"));
+
+        let old = Store::open_with(&path, previous).unwrap();
+        assert_eq!(old.schema_version().unwrap(), previous_version);
+        let id = AgentId::new("worker").unwrap();
+        let agent = old
+            .add_agent(NewAgent::new(id.clone(), ProviderKind::Codex))
+            .unwrap();
+        let task = old.add_task("Existing task").unwrap();
+        let event = old
+            .add_event("dispatch", Some(task.id), Some(&id), "Existing event")
+            .unwrap();
+        assert!(!backup_path.exists());
+
+        // Keep the previous connection open so the backup must also capture WAL data.
+        let upgraded = Store::open(&path).unwrap();
+        assert_eq!(
+            upgraded.schema_version().unwrap(),
+            migrate::latest_version()
+        );
+        let backup = Store {
+            conn: Connection::open_with_flags(
+                &backup_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap(),
+        };
+        assert_eq!(backup.schema_version().unwrap(), previous_version);
+
+        for store in [&upgraded, &backup] {
+            assert_eq!(store.agent(&id).unwrap().as_ref(), Some(&agent));
+            assert_eq!(store.task(task.id).unwrap().as_ref(), Some(&task));
+            assert_eq!(
+                store.events_for_task(task.id).unwrap().as_slice(),
+                std::slice::from_ref(&event)
+            );
+        }
+        drop((upgraded, backup, old));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn upgrading_an_existing_database_backs_it_up_first() {
         let dir = std::env::temp_dir().join(format!("swarm store backup {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

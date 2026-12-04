@@ -4,7 +4,9 @@ use std::io::Write;
 
 use anyhow::{Context as _, bail, ensure};
 use swarm_core::TaskId;
-use swarm_engine::preview::{DEFAULT_PROJECT_FILE, PortPool, start_managed, stop_managed};
+use swarm_engine::preview::{
+    DEFAULT_PROJECT_FILE, PortPool, STALE_PREVIEW_REMOVED, start_managed, stop_managed,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::Cli;
@@ -44,7 +46,12 @@ pub async fn run(
         Some(port) => PortPool::new(port..=port),
         None => PortPool::default(),
     };
-    let mut server = start_managed(&mut ports, id, &run.worktree, &opts.project, &opts.rojo)?;
+    let started = start_managed(&mut ports, id, &run.worktree, &opts.project, &opts.rojo)?;
+    if started.removed_stale {
+        cli.store
+            .add_event("warning", Some(id), None, STALE_PREVIEW_REMOVED)?;
+    }
+    let mut server = started.server;
     let port = server.port();
 
     let result = async {
