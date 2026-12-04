@@ -4,6 +4,15 @@ Project Swarm turns several AI coding CLI subscriptions into one local team. You
 
 This guide covers using Swarm on Windows with a Rojo game repository and any mix of Claude Code, Codex CLI, Cursor Agent, and Antigravity CLI (`agy`).
 
+## Install from a release zip
+
+1. Download the Windows zip (`swarm-<version>[-<sha>]-windows-x86_64.zip`) and unpack it somewhere permanent (not under `%TEMP%`).
+2. Keep the folder layout as unpacked: `swarm.exe`, `swarm-cli.exe`, `profiles\`, `docs\user-guide.md`, and `README.md` stay together.
+3. Run `swarm.exe` for the desktop app, or `swarm-cli.exe --help` for the headless CLI. Data still defaults to `%LOCALAPPDATA%\Project Swarm` (override with `SWARM_HOME` or `--data-dir`).
+4. You still need the provider CLIs (Claude Code, Codex, Cursor Agent, and/or `agy`) installed and on `PATH`, plus `git`. For Roblox projects, install the tools listed in the Roblox profile (`selene`, `stylua`, `rojo`).
+
+To build a zip yourself from a checkout, run `.\scripts\package.ps1` (or `./scripts/package.sh` on Linux/macOS).
+
 ## 1. Build and run
 
 Build both binaries from the repository root:
