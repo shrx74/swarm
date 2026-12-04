@@ -55,8 +55,8 @@ Legend: [x] done · [ ] open
 - [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
 - [x] M3.4b Prefer the agent with the most headroom in `pick` (`AgentSlot.headroom`, permille;
   known beats unknown; tie-break after running count)
-- [ ] M3.4c Fill in headroom: `agy usage --json` quota, and an estimate from M3.4 totals for the
-  others (today every agent's headroom is unknown, so the tie-break never fires)
+- [x] M3.4c Read headroom from `agy usage --json`. Other providers report unknown quota.
+  The runner does not call `check_headroom` yet (Claude will wire it in).
 - [x] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent (attempt is
   discarded; resuming it on the same agent after reset is M6.5 / M4.6)
 - [x] M3.6 `swarm-cli watch`: live board of all tasks and agents (`--once` for plain output)

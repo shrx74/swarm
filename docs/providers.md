@@ -162,6 +162,7 @@ on the user's signed-in account (approved); scrubbed fixtures in
   `agy usage --json` → `{"status":"SUCCESS","response":"<table>","command":{"data":{"groups":[{name,
   buckets:[{id,window:"weekly"|"5h",remaining_fraction,reset_time}]}]}}}` (also the quota
   source for headroom). Logged-out shape not observed (cannot log out one profile).
+- Headroom is the smallest `remaining_fraction` across all groups and buckets, in permille.
 - `-p`/`--print` takes the prompt as its **value** (`-p -` is the literal prompt "-"; `-p` last
   errors "flag needs an argument"). For stdin use `--input-format stream-json` (with
   `--output-format stream-json`, no `-p`): one NDJSON line per turn,
