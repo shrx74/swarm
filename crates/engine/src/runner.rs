@@ -49,7 +49,7 @@ use crate::prompts::{
     PlanInput, PromptError, RetryInput, ReviewInput, WorkerInput, render_retry, render_worker,
 };
 use crate::review::{self, ReviewError, Verdict};
-use crate::schedule::{AgentSlot, ReadyTask, pick};
+use crate::schedule::{AgentSlot, PassRate, ReadyTask, pick, task_type_of};
 
 /// One logged-in agent the runner may use.
 #[derive(Clone)]
@@ -183,6 +183,9 @@ struct RetryFeedback {
 pub const HEADROOM_REFRESH: Duration = Duration::from_secs(10 * 60);
 
 /// Deadline for one headroom read.
+/// How far back routing by results looks (M12.3): 30 days, in milliseconds.
+const PASS_RATE_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
 const HEADROOM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What verifying one finished run found.
@@ -963,6 +966,7 @@ impl Runner {
                         .and_then(|name| AgentId::new(name).ok());
                     ready.push(ReadyTask {
                         task: task.id,
+                        task_type: task_type_of(&spec.owns),
                         owns: spec.owns.clone(),
                         resources: spec.resources.clone(),
                         preferred_agent: preferred,
@@ -975,6 +979,7 @@ impl Runner {
                     }
                     ready.push(ReadyTask {
                         task: task.id,
+                        task_type: task_type_of(&[]),
                         owns: Vec::new(),
                         resources: self.cfg.profile.resources().to_vec(),
                         preferred_agent: None,
@@ -987,6 +992,15 @@ impl Runner {
         }
 
         let now = Timestamp::now();
+        // Routing by results (M12.3): pass rates over the last 30 days, per agent and task type.
+        let since = Timestamp(now.0.saturating_sub(PASS_RATE_WINDOW_MS));
+        let mut rates: HashMap<AgentId, HashMap<String, PassRate>> = HashMap::new();
+        for rate in store.pass_rates(since)? {
+            rates
+                .entry(rate.agent.clone())
+                .or_default()
+                .insert(rate.task_type.clone(), rate);
+        }
         let mut slots = Vec::with_capacity(self.agents.len());
         for agent in &self.agents {
             let state = match store.rate_limit(&agent.id, now)? {
@@ -999,6 +1013,7 @@ impl Runner {
                 running_count: self.running.get(&agent.id).copied().unwrap_or(0),
                 concurrency_cap: agent.concurrency_cap.max(1),
                 headroom: self.headroom.get(&agent.id).and_then(|(h, _)| *h),
+                pass_rates: rates.remove(&agent.id).unwrap_or_default(),
             });
         }
         let picked = pick(&ready, &slots, &mut self.locks, now);
