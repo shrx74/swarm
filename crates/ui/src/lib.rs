@@ -5,9 +5,18 @@
 //! store, never spawns processes, and never blocks on engine work.
 #![forbid(unsafe_code)]
 
+mod agents;
+mod board;
+mod events;
+mod input;
+
 use std::path::PathBuf;
 
-use swarm_engine::{AgentRow, Command, EngineHandle, EngineService, Event, TaskRow};
+use swarm_core::TaskId;
+use swarm_engine::{AgentRow, Command, EngineHandle, EngineService, Event, EventRow, TaskRow};
+
+pub use board::{BOARD_STATES, CARD_PROMPT_CHARS, group_tasks_by_state};
+pub use events::{EVENT_MESSAGE_CHARS, event_kinds, filter_events, format_event_line};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 4;
@@ -28,7 +37,7 @@ pub enum UiError {
 pub fn run(data_dir: PathBuf) -> Result<(), UiError> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 700.0])
+            .with_inner_size([1280.0, 800.0])
             .with_title("Project Swarm"),
         ..Default::default()
     };
@@ -48,37 +57,32 @@ pub fn run(data_dir: PathBuf) -> Result<(), UiError> {
     .map_err(|e| UiError::Window(e.to_string()))
 }
 
-/// Board columns in display order.
-const TASK_STATE_ORDER: &[&str] = &["queued", "running", "reviewing", "merged", "failed", "held"];
-
-/// Group tasks by state name, preserving [`TASK_STATE_ORDER`] then any unknown states.
-///
-/// Pure helper — unit-tested without opening a window.
-pub fn group_tasks_by_state(tasks: &[TaskRow]) -> Vec<(String, Vec<TaskRow>)> {
-    let mut groups: Vec<(String, Vec<TaskRow>)> = TASK_STATE_ORDER
-        .iter()
-        .map(|name| ((*name).to_owned(), Vec::new()))
-        .collect();
-
-    for task in tasks {
-        if let Some((_, bucket)) = groups.iter_mut().find(|(name, _)| name == &task.state) {
-            bucket.push(task.clone());
-        } else {
-            groups.push((task.state.clone(), vec![task.clone()]));
-        }
+/// Truncate to at most `max_chars` Unicode scalars, appending an ellipsis when cut.
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
     }
-
-    groups.retain(|(_, bucket)| !bucket.is_empty());
-    groups
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{kept}…")
+    } else {
+        kept
+    }
 }
 
 struct SwarmApp {
     engine: Option<EngineHandle>,
     agents: Vec<AgentRow>,
     tasks: Vec<TaskRow>,
+    events: Vec<EventRow>,
     task_input: String,
     last_error: Option<String>,
     focus_task_input: bool,
+    selected_task: Option<TaskId>,
+    event_kind_filter: Option<String>,
+    event_filter_selected_task: bool,
+    event_follow_top: bool,
 }
 
 impl SwarmApp {
@@ -87,9 +91,14 @@ impl SwarmApp {
             engine: Some(engine),
             agents: Vec::new(),
             tasks: Vec::new(),
+            events: Vec::new(),
             task_input: String::new(),
             last_error: None,
             focus_task_input: true,
+            selected_task: None,
+            event_kind_filter: None,
+            event_filter_selected_task: false,
+            event_follow_top: true,
         }
     }
 
@@ -99,9 +108,15 @@ impl SwarmApp {
         };
         while let Some(event) = engine.try_recv() {
             match event {
-                Event::Snapshot { agents, tasks } => {
-                    self.agents = agents;
-                    self.tasks = tasks;
+                Event::Snapshot(snapshot) => {
+                    self.agents = snapshot.agents;
+                    self.tasks = snapshot.tasks;
+                    self.events = snapshot.events;
+                    if let Some(id) = self.selected_task
+                        && !self.tasks.iter().any(|t| t.id == id)
+                    {
+                        self.selected_task = None;
+                    }
                 }
                 Event::TaskQueued(_) => {}
                 Event::Error(message) => {
@@ -116,19 +131,36 @@ impl SwarmApp {
         if prompt.is_empty() {
             return;
         }
+        // Clear and keep focus before the engine answers — the inbox must never wait.
+        self.task_input.clear();
+        self.focus_task_input = true;
         if let Some(engine) = self.engine.as_ref()
             && let Err(e) = engine.send(Command::SubmitTask(prompt))
         {
             self.last_error = Some(e.to_string());
         }
-        self.task_input.clear();
-        self.focus_task_input = true;
     }
 
     fn shutdown_engine(&mut self) {
         if let Some(engine) = self.engine.take() {
             engine.shutdown();
         }
+    }
+
+    fn show_error_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(err) = self.last_error.clone() else {
+            return;
+        };
+        egui::Panel::top("error_banner").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(egui::Color32::from_rgb(200, 80, 80), &err);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Dismiss").clicked() {
+                        self.last_error = None;
+                    }
+                });
+            });
+        });
     }
 }
 
@@ -140,73 +172,25 @@ impl eframe::App for SwarmApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
 
-        egui::Panel::bottom("status").show(ui, |ui| match &self.last_error {
-            Some(err) => {
-                ui.colored_label(egui::Color32::from_rgb(200, 80, 80), err);
-            }
-            None => {
-                ui.label("Ready");
-            }
-        });
-
-        egui::Panel::left("agents")
-            .default_size(220.0)
-            .show(ui, |ui| {
-                ui.heading("Agents");
-                ui.separator();
-                if self.agents.is_empty() {
-                    ui.weak("No agents yet. Add them with swarm-cli.");
-                } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for agent in &self.agents {
-                            let orch = if agent.is_orchestrator {
-                                "  [orch]"
-                            } else {
-                                ""
-                            };
-                            ui.label(format!("{} · {}{orch}", agent.id, agent.provider));
-                            if agent.display_name != agent.id {
-                                ui.weak(&agent.display_name);
-                            }
-                            ui.add_space(4.0);
-                        }
-                    });
-                }
-            });
+        self.show_error_banner(ui);
+        agents::show_agents(ui, &self.agents);
+        events::show_event_log(
+            ui,
+            &self.events,
+            &mut self.event_kind_filter,
+            &mut self.event_filter_selected_task,
+            self.selected_task,
+            &mut self.event_follow_top,
+        );
+        board::show_detail_panel(ui, &self.tasks, &self.events, self.selected_task);
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Tasks");
-            ui.horizontal(|ui| {
-                let edit = egui::TextEdit::singleline(&mut self.task_input)
-                    .hint_text("Type a task and press Enter…")
-                    .desired_width(f32::INFINITY);
-                let response = ui.add(edit);
-                if self.focus_task_input {
-                    response.request_focus();
-                    self.focus_task_input = false;
-                }
-                let submitted =
-                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if submitted {
-                    self.submit_task();
-                }
-            });
+            if input::show_task_input(ui, &mut self.task_input, &mut self.focus_task_input) {
+                self.submit_task();
+            }
             ui.separator();
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let groups = group_tasks_by_state(&self.tasks);
-                if groups.is_empty() {
-                    ui.weak("No tasks yet.");
-                } else {
-                    for (state, tasks) in groups {
-                        ui.heading(state);
-                        for task in tasks {
-                            ui.label(format!("{} — {}", task.id, task.prompt));
-                        }
-                        ui.add_space(8.0);
-                    }
-                }
-            });
+            ui.heading("Board");
+            board::show_board(ui, &self.tasks, &mut self.selected_task);
         });
     }
 }
@@ -222,8 +206,31 @@ mod tests {
     #![allow(clippy::indexing_slicing)]
 
     use swarm_core::TaskId;
+    use swarm_engine::EventRow;
 
     use super::*;
+
+    fn task(id: u64, state: &str, prompt: &str) -> TaskRow {
+        TaskRow {
+            id: TaskId(id),
+            prompt: prompt.into(),
+            state: state.into(),
+            reason: None,
+            agent_id: None,
+            branch: None,
+        }
+    }
+
+    fn event(id: i64, kind: &str, task_id: Option<u64>) -> EventRow {
+        EventRow {
+            id,
+            at_ms: id as u64 * 1_000,
+            kind: kind.into(),
+            task_id: task_id.map(TaskId),
+            agent_id: None,
+            message: format!("msg-{id}"),
+        }
+    }
 
     #[test]
     fn layer_is_set() {
@@ -231,34 +238,69 @@ mod tests {
     }
 
     #[test]
-    fn group_tasks_by_state_orders_known_states() {
+    fn group_tasks_by_state_keeps_all_board_columns() {
         let tasks = vec![
-            TaskRow {
-                id: TaskId(2),
-                prompt: "b".into(),
-                state: "running".into(),
-            },
-            TaskRow {
-                id: TaskId(1),
-                prompt: "a".into(),
-                state: "queued".into(),
-            },
-            TaskRow {
-                id: TaskId(3),
-                prompt: "c".into(),
-                state: "queued".into(),
-            },
-            TaskRow {
-                id: TaskId(4),
-                prompt: "d".into(),
-                state: "failed".into(),
-            },
+            task(2, "running", "b"),
+            task(1, "queued", "a"),
+            task(3, "queued", "c"),
+            task(4, "failed", "d"),
         ];
         let groups = group_tasks_by_state(&tasks);
         let names: Vec<&str> = groups.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["queued", "running", "failed"]);
+        assert_eq!(
+            names,
+            ["queued", "running", "reviewing", "held", "failed", "merged"]
+        );
         assert_eq!(groups[0].1.len(), 2);
         assert_eq!(groups[0].1[0].id, TaskId(1));
         assert_eq!(groups[1].1[0].id, TaskId(2));
+        assert!(groups[2].1.is_empty());
+        assert_eq!(groups[4].1[0].id, TaskId(4));
+    }
+
+    #[test]
+    fn group_tasks_by_state_appends_unknown_states() {
+        let groups = group_tasks_by_state(&[task(9, "weird", "x")]);
+        assert_eq!(groups.last().map(|(n, _)| n.as_str()), Some("weird"));
+        assert_eq!(groups.last().map(|(_, t)| t.len()), Some(1));
+    }
+
+    #[test]
+    fn truncate_chars_cuts_on_unicode_scalars() {
+        assert_eq!(truncate_chars("hello", 10), "hello");
+        assert_eq!(truncate_chars("hello", 5), "hello");
+        assert_eq!(truncate_chars("hello world", 5), "hello…");
+        assert_eq!(truncate_chars("åäö", 2), "åä…");
+        assert_eq!(truncate_chars("abc", 0), "");
+    }
+
+    #[test]
+    fn filter_events_by_kind_and_task() {
+        let events = vec![
+            event(3, "merge", Some(1)),
+            event(2, "dispatch", Some(2)),
+            event(1, "dispatch", Some(1)),
+        ];
+        let by_kind = filter_events(&events, Some("dispatch"), None);
+        assert_eq!(by_kind.len(), 2);
+        assert_eq!(by_kind[0].id, 2);
+
+        let by_task = filter_events(&events, None, Some(TaskId(1)));
+        assert_eq!(by_task.len(), 2);
+        assert_eq!(by_task[0].id, 3);
+
+        let both = filter_events(&events, Some("dispatch"), Some(TaskId(1)));
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].id, 1);
+    }
+
+    #[test]
+    fn event_kinds_are_sorted_unique() {
+        let events = vec![
+            event(1, "merge", None),
+            event(2, "dispatch", None),
+            event(3, "merge", None),
+        ];
+        assert_eq!(event_kinds(&events), ["dispatch", "merge"]);
     }
 }
