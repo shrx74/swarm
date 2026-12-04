@@ -5,12 +5,13 @@
 //! symlink or junction is refused: deleting through one can follow it into the main repo.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use swarm_core::{TaskId, Timestamp};
-use swarm_platform::process::ProcessError;
+use swarm_platform::process::{ProcessError, Stream, pid_is_live};
 
 /// Where worktrees are created when the caller does not choose a folder.
 ///
@@ -41,10 +42,23 @@ pub struct Worktree {
 #[derive(Debug)]
 pub struct DetachedWorktree {
     repo: PathBuf,
+    gitfile: Option<Vec<u8>>,
     /// Folder containing the checkout.
     pub path: PathBuf,
-    /// Commit checked out when the worktree was created.
+    /// Commit last prepared for an orchestrator question.
     pub commit: String,
+}
+
+impl DetachedWorktree {
+    /// Verify that Git will use the same administrative directory as at creation.
+    pub fn validate(&self) -> Result<(), GitError> {
+        refuse_link(&self.path)?;
+        let gitfile = self.path.join(".git");
+        if self.gitfile.as_ref() != Some(&read_gitfile(&gitfile)?) {
+            return Err(GitError::ChangedGitfile(gitfile));
+        }
+        Ok(())
+    }
 }
 
 /// Creates, locks and removes worktrees under one root.
@@ -158,7 +172,143 @@ impl Worktrees {
         )
         .await?;
         refuse_link(&path)?;
-        Ok(DetachedWorktree { repo, path, commit })
+        let gitfile = Some(read_gitfile(&path.join(".git"))?);
+        Ok(DetachedWorktree {
+            repo,
+            path,
+            commit,
+            gitfile,
+        })
+    }
+
+    /// Move a detached checkout to the latest local target and discard any scratch files.
+    pub async fn refresh_detached(
+        &self,
+        wt: &mut DetachedWorktree,
+        target: &str,
+    ) -> Result<(), GitError> {
+        let commit = crate::rev_parse(&wt.repo, &format!("refs/heads/{target}")).await?;
+        self.reset_detached_to(wt, &commit).await?;
+        wt.commit = commit;
+        Ok(())
+    }
+
+    /// Discard tracked and untracked changes since the question began.
+    pub async fn reset_detached(&self, wt: &DetachedWorktree) -> Result<(), GitError> {
+        self.reset_detached_to(wt, &wt.commit).await
+    }
+
+    async fn reset_detached_to(&self, wt: &DetachedWorktree, commit: &str) -> Result<(), GitError> {
+        wt.validate()?;
+        // An explicit gitfile prevents discovery of an enclosing repo if it went missing.
+        let git_dir = [
+            "--git-dir".into(),
+            ".git".into(),
+            "--work-tree".into(),
+            ".".into(),
+        ];
+        self.git(
+            &wt.path,
+            &[
+                git_dir.as_slice(),
+                &[
+                    "checkout".into(),
+                    "--detach".into(),
+                    "--force".into(),
+                    commit.into(),
+                ],
+            ]
+            .concat(),
+        )
+        .await?;
+        self.git(
+            &wt.path,
+            &[git_dir.as_slice(), &["clean".into(), "-ffdx".into()]].concat(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Find registered orchestrator checkouts under this root whose owner process exited.
+    pub async fn abandoned_detached(&self, repo: &Path) -> Result<Vec<DetachedWorktree>, GitError> {
+        let root = match dunce::canonicalize(&self.root) {
+            Ok(root) => root,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(GitError::Io {
+                    path: self.root.clone(),
+                    source,
+                });
+            }
+        };
+        let repo = absolute_dir(repo)?;
+        if overlaps(&root, &repo) {
+            return Err(GitError::OverlapsRepo { root, repo });
+        }
+        let output = crate::run::run_git(
+            &repo,
+            &[
+                "worktree".into(),
+                "list".into(),
+                "--porcelain".into(),
+                "-z".into(),
+            ],
+            true,
+        )
+        .await?;
+        if !output.outcome.success() {
+            return Err(output.command_error());
+        }
+        if output.outcome.output_capped || output.lines.iter().any(|line| line.truncated) {
+            return Err(GitError::InvalidOutput("worktree list --porcelain"));
+        }
+        let mut abandoned = Vec::new();
+        let mut live = std::collections::HashMap::new();
+        let fields: Vec<_> = output
+            .lines
+            .iter()
+            .filter(|line| line.stream == Stream::Stdout)
+            .map(|line| line.text.as_str())
+            .collect();
+        for record in fields.split(|field| field.is_empty()) {
+            let Some(path) = record
+                .iter()
+                .find_map(|field| field.strip_prefix("worktree "))
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
+            if !path.parent().is_some_and(|parent| same_path(parent, &root)) {
+                continue;
+            }
+            let Some(pid) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(orchestrator_pid)
+            else {
+                continue;
+            };
+            if pid == std::process::id() {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = live.entry(pid) {
+                entry.insert(pid_is_live(pid).await);
+            }
+            if live.get(&pid) == Some(&Some(false)) {
+                let commit = record
+                    .iter()
+                    .find_map(|field| field.strip_prefix("HEAD "))
+                    .unwrap_or_default()
+                    .to_owned();
+                abandoned.push(DetachedWorktree {
+                    repo: repo.clone(),
+                    path,
+                    commit,
+                    gitfile: None,
+                });
+            }
+        }
+        Ok(abandoned)
     }
 
     fn prepare_path(&self, repo: &Path, name: &str) -> Result<(PathBuf, PathBuf), GitError> {
@@ -332,6 +482,9 @@ pub enum GitError {
     /// The path is a symlink or junction. Swarm will not follow it.
     #[error("refusing to touch {0:?}: it is a symlink or junction")]
     RefusingLink(PathBuf),
+    /// A checkout's administrative pointer changed after creation.
+    #[error("orchestrator worktree Git pointer changed: {0:?}")]
+    ChangedGitfile(PathBuf),
     /// `git` exited non-zero.
     #[error("git {command} exited {code:?}\n{stderr}{stdout}")]
     Command {
@@ -394,6 +547,31 @@ fn absolute_dir(path: &Path) -> Result<PathBuf, GitError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn orchestrator_pid(name: &str) -> Option<u32> {
+    let (pid, rest) = name.strip_prefix("orch-")?.split_once('-')?;
+    let (timestamp, sequence) = rest.split_once('-')?;
+    timestamp.parse::<u64>().ok()?;
+    sequence.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
+fn read_gitfile(path: &Path) -> Result<Vec<u8>, GitError> {
+    let io_error = |source| GitError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let metadata = std::fs::symlink_metadata(path).map_err(io_error)?;
+    if is_link(&metadata) || !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err(GitError::ChangedGitfile(path.to_path_buf()));
+    }
+    // A real gitfile contains a single path. Bound the read in case the file was replaced.
+    let mut contents = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(64 * 1024).read_to_end(&mut contents))
+        .map_err(io_error)?;
+    Ok(contents)
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {

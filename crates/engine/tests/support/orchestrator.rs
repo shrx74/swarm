@@ -1,8 +1,9 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_core::{AgentId, TaskId};
-use swarm_engine::orchestrator::OrchestratorCheckout;
+use swarm_engine::orchestrator::{OrchestratorCheckout, OrchestratorCheckouts};
 use swarm_git::Worktrees;
 use swarm_platform::process::{self, ProcessSpec};
 use swarm_platform::profiles::AppDirs;
@@ -14,8 +15,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Fixture {
     root: PathBuf,
     repo: PathBuf,
-    db: PathBuf,
-    worktrees: Worktrees,
+    checkouts: Option<OrchestratorCheckouts>,
     task: TaskId,
     id: AgentId,
     pub provider: FakeProvider,
@@ -61,12 +61,11 @@ impl Fixture {
         let app = AppDirs::new(root.join("Project Swarm"), &root.join("pretend temp")).unwrap();
         let profile = app.ensure_profile(&id, provider.kind).unwrap();
         let context = AgentContext::resolve(&provider, profile).unwrap();
-        let worktrees = Worktrees::new(root.join("wt")).unwrap();
+        let worktrees = Arc::new(Worktrees::new(root.join("wt")).unwrap());
         Self {
             root,
             repo,
-            db,
-            worktrees,
+            checkouts: Some(OrchestratorCheckouts::new(worktrees, db)),
             task,
             id,
             provider,
@@ -76,11 +75,10 @@ impl Fixture {
 
     pub fn checkout(&self) -> OrchestratorCheckout<'_> {
         OrchestratorCheckout {
-            worktrees: &self.worktrees,
+            pool: self.checkouts.as_ref().unwrap(),
             repo: &self.repo,
             target: "main",
             timeout: Duration::from_secs(30),
-            db: &self.db,
             task: self.task,
             agent: &self.id,
         }
@@ -89,6 +87,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        drop(self.checkouts.take());
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

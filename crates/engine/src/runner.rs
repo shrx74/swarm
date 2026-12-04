@@ -42,7 +42,8 @@ use crate::dispatch::{
 };
 use crate::merge::{MergeError, MergeQueue, check_failure};
 use crate::orchestrator::{
-    self, CliOrchestrator, OrchestratorCheckout, OrchestratorError, Triage, override_of,
+    self, CliOrchestrator, OrchestratorCheckout, OrchestratorCheckouts, OrchestratorError, Triage,
+    override_of,
 };
 use crate::prompts::{
     PlanInput, PromptError, RetryInput, ReviewInput, WorkerInput, render_retry, render_worker,
@@ -213,7 +214,7 @@ pub struct Runner {
     held: HashMap<TaskId, LockGuard>,
     running: HashMap<AgentId, u8>,
     work: JoinSet<Done>,
-    // Reviews finish cooperatively on shutdown so they can remove their disposable worktrees.
+    // Reviews finish cooperatively on shutdown before the checkout pool is removed.
     verifications: JoinSet<Done>,
     /// Tasks with a run, verification or merge in flight.
     active: HashSet<TaskId>,
@@ -231,6 +232,8 @@ pub struct Runner {
     conflict_scan_failed: bool,
     queue: Arc<MergeQueue>,
     worktrees: Arc<Worktrees>,
+    orchestrator_checkouts: Arc<OrchestratorCheckouts>,
+    recovered_orchestrator_checkouts: bool,
     cancel: CancellationToken,
 }
 
@@ -245,6 +248,10 @@ impl Runner {
     ) -> Result<Self, RunnerError> {
         let queue = Arc::new(MergeQueue::new(&cfg.repo, cfg.target.clone())?);
         let worktrees = Arc::new(Worktrees::new(cfg.worktree_root.clone())?);
+        let orchestrator_checkouts = Arc::new(OrchestratorCheckouts::new(
+            Arc::clone(&worktrees),
+            cfg.db.clone(),
+        ));
         Ok(Self {
             cfg,
             agents,
@@ -264,7 +271,9 @@ impl Runner {
             conflict_scan_failed: false,
             queue,
             worktrees,
-            cancel,
+            orchestrator_checkouts,
+            recovered_orchestrator_checkouts: false,
+            cancel: cancel.child_token(),
         })
     }
 
@@ -276,14 +285,24 @@ impl Runner {
     /// Step until nothing is left to do: no runs or merges in flight and a step that changed
     /// nothing. Waits for the next run or merge to finish between steps.
     pub async fn run_until_idle(&mut self, store: &mut Store) -> Result<(), RunnerError> {
+        let result = self.run_inbox(store).await;
+        if self.cancel.is_cancelled() || result.is_err() {
+            self.cancel.cancel();
+            self.work.shutdown().await;
+            while self.verifications.join_next().await.is_some() {}
+            self.active.clear();
+            self.running.clear();
+        }
+        let cleanup = self.orchestrator_checkouts.cleanup(store).await;
+        result?;
+        cleanup?;
+        Ok(())
+    }
+
+    async fn run_inbox(&mut self, store: &mut Store) -> Result<(), RunnerError> {
         loop {
             let report = self.step(store).await?;
             if self.cancel.is_cancelled() {
-                self.work.shutdown().await;
-                while self.verifications.join_next().await.is_some() {}
-                // Nothing remains in flight after both sets finish shutting down.
-                self.active.clear();
-                self.running.clear();
                 return Ok(());
             }
             if self.work.is_empty() && self.verifications.is_empty() && !report.did_something() {
@@ -321,6 +340,15 @@ impl Runner {
     /// One pass over the inbox. Never waits for a run to finish.
     pub async fn step(&mut self, store: &mut Store) -> Result<StepReport, RunnerError> {
         let mut report = StepReport::default();
+        if !self.recovered_orchestrator_checkouts {
+            self.orchestrator_checkouts
+                .recover(&self.cfg.repo, store)
+                .await?;
+            self.recovered_orchestrator_checkouts = true;
+        }
+        if self.cancel.is_cancelled() {
+            return Ok(report);
+        }
         while let Some(done) = self.work.try_join_next() {
             self.finish(store, done, &mut report)?;
         }
@@ -686,7 +714,7 @@ impl Runner {
                     let o = cli(
                         agent,
                         &self.cfg,
-                        &self.worktrees,
+                        &self.orchestrator_checkouts,
                         task.id,
                         self.cancel.clone(),
                     );
@@ -781,7 +809,7 @@ impl Runner {
             let o = cli(
                 &agent,
                 &self.cfg,
-                &self.worktrees,
+                &self.orchestrator_checkouts,
                 task.id,
                 self.cancel.clone(),
             );
@@ -1125,7 +1153,7 @@ impl Runner {
             let id = task.id;
             let job = VerifyJob {
                 cfg: self.cfg.clone(),
-                worktrees: Arc::clone(&self.worktrees),
+                orchestrator_checkouts: Arc::clone(&self.orchestrator_checkouts),
                 task: id,
                 worktree: run.worktree,
                 reviewer,
@@ -1230,10 +1258,18 @@ impl Runner {
     }
 }
 
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // Keep running reviews alive long enough to stop their provider and release the lease.
+        self.verifications.detach_all();
+    }
+}
+
 fn cli<'a>(
     agent: &'a RunnerAgent,
     cfg: &'a RunnerConfig,
-    worktrees: &'a Worktrees,
+    pool: &'a OrchestratorCheckouts,
     task: TaskId,
     cancel: CancellationToken,
 ) -> CliOrchestrator<'a> {
@@ -1241,11 +1277,10 @@ fn cli<'a>(
         agent.provider.as_ref(),
         &agent.context,
         OrchestratorCheckout {
-            worktrees,
+            pool,
             repo: &cfg.repo,
             target: &cfg.target,
             timeout: cfg.orchestrator_timeout,
-            db: &cfg.db,
             task,
             agent: &agent.id,
         },
@@ -1333,7 +1368,7 @@ struct Safety {
 /// Everything one verification needs, owned so it can run on its own tokio task.
 struct VerifyJob {
     cfg: RunnerConfig,
-    worktrees: Arc<Worktrees>,
+    orchestrator_checkouts: Arc<OrchestratorCheckouts>,
     task: TaskId,
     worktree: PathBuf,
     reviewer: Option<RunnerAgent>,
@@ -1347,7 +1382,7 @@ struct VerifyJob {
 async fn verify(job: VerifyJob) -> Verified {
     let VerifyJob {
         cfg,
-        worktrees,
+        orchestrator_checkouts,
         task,
         worktree,
         mut reviewer,
@@ -1427,7 +1462,7 @@ async fn verify(job: VerifyJob) -> Verified {
         Ok(diff) => diff,
         Err(err) => return Verified::Error(format!("diff for review: {err}")),
     };
-    let o = cli(&agent, &cfg, &worktrees, task, cancel);
+    let o = cli(&agent, &cfg, &orchestrator_checkouts, task, cancel);
     let input = ReviewInput {
         acceptance: &acceptance,
         diff: &diff,

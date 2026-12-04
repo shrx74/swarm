@@ -34,6 +34,7 @@
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
 //!   --usage-json <JSON>    print JSON and exit when followed by `usage --json` (agy status)
 //!   --echo-prompt          use the prompt as the result text
+//!   --result-from-file <PATH> use the file's initial contents as the result text
 //!   --crash                exit with code 3 right after the session/text events, no result
 //!   --login                create `$FAKE_AGENT_HOME/logged-in`, then exit
 //!   --login-interactive    print `tty=<bool>` and `Paste the code:`, read a line; `letmein`
@@ -92,6 +93,7 @@ fn main() -> ExitCode {
     let mut structured: Option<String> = None;
     let mut crash = false;
     let mut echo_prompt = false;
+    let mut result_from_file = None;
     let mut structured_if: Vec<(String, String)> = Vec::new();
     let mut write_if: Vec<(String, String, String)> = Vec::new();
     let mut remove_if: Vec<(String, String)> = Vec::new();
@@ -192,6 +194,11 @@ fn main() -> ExitCode {
             "--structured" => structured = args.next(),
             "--crash" => crash = true,
             "--echo-prompt" => echo_prompt = true,
+            "--result-from-file" => {
+                result_from_file = args
+                    .next()
+                    .and_then(|path| std::fs::read_to_string(path).ok());
+            }
             "--login-interactive" => return interactive_login(),
             "--login-status" => login_mode = Some("status"),
             "--login" => login_mode = Some("create"),
@@ -356,6 +363,8 @@ fn main() -> ExitCode {
 
     let result_text = if echo_prompt {
         json_escape(&prompt)
+    } else if let Some(text) = result_from_file {
+        json_escape(&text)
     } else {
         "done".to_owned()
     };

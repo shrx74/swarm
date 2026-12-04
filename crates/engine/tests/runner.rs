@@ -12,7 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_core::{AgentId, TaskId, TaskState};
-use swarm_engine::{MergeQueue, ProjectProfile, Runner, RunnerAgent, RunnerConfig};
+use swarm_engine::orchestrator::{OrchestratorCheckout, OrchestratorCheckouts, plan};
+use swarm_engine::{
+    CliOrchestrator, MergeQueue, PlanInput, ProjectProfile, Runner, RunnerAgent, RunnerConfig,
+};
+use swarm_git::Worktrees;
 use swarm_platform::process::{self, ProcessSpec, Stream};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
@@ -320,6 +324,249 @@ async fn one_agent_takes_queued_tasks_one_after_another() {
             kinds(&store, id)
         );
     }
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_reuses_a_clean_checkout_for_two_triage_questions() {
+    let s = setup("reuse-triage").await;
+    std::fs::write(s.repo.join("README"), "simple").unwrap();
+    git(&s.repo, &["commit", "-am", "set initial triage answer"]).await;
+    let mut store = Store::open(&s.db).unwrap();
+    let first = store.add_task("first triage").unwrap().id;
+    let orch = agent(
+        &s.app,
+        "zorch",
+        &[
+            "--result-from-file",
+            "README",
+            "--write-if",
+            "first triage::README=multi",
+            "--write-if",
+            "first triage::scratch.txt=dirty",
+        ],
+    );
+    let mut runner = Runner::new(
+        config(&s),
+        vec![orch, agent(&s.app, "w1", &["--say", "ok"])],
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+
+    runner.step(&mut store).await.unwrap();
+    let [path]: [PathBuf; 1] = orchestrator_creations(&store, first).try_into().unwrap();
+    assert!(path.is_dir());
+    assert!(!path.join("scratch.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(path.join("README")).unwrap(),
+        "simple"
+    );
+    assert!(
+        kinds(&store, first)
+            .iter()
+            .any(|(kind, message)| { kind == "warning" && message.contains("scratch.txt") })
+    );
+    assert_eq!(store.task_triage(first).unwrap(), Some(TriageKind::Simple));
+
+    // The second answer can only come from the latest target. The worker for the first
+    // task makes no changes, so it can still merge after this update.
+    std::fs::write(s.repo.join("README"), "SIMPLE").unwrap();
+    git(&s.repo, &["commit", "-am", "advance target"]).await;
+    let second = store.add_task("second triage").unwrap().id;
+    runner.step(&mut store).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path.join("README")).unwrap(),
+        "SIMPLE"
+    );
+    assert_eq!(store.task_triage(second).unwrap(), Some(TriageKind::Simple));
+    assert!(
+        kinds(&store, second)
+            .iter()
+            .any(|(kind, message)| { kind == "triage" && message == "simple (orchestrator)" })
+    );
+    assert!(orchestrator_creations(&store, second).is_empty());
+
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(&s.worktrees).unwrap().count(), 0);
+}
+
+fn orchestrator_creations(store: &Store, task: TaskId) -> Vec<PathBuf> {
+    kinds(store, task)
+        .into_iter()
+        .filter(|(kind, _)| kind == "worktree")
+        .filter_map(|(_, message)| {
+            message
+                .strip_prefix("created orchestrator worktree ")
+                .map(PathBuf::from)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_keeps_two_concurrent_plans_isolated() {
+    // The runner plans sequentially today. Exercise the shared pool with real planning
+    // calls concurrently, as the runner already does for review calls.
+    let s = setup("parallel-plans").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let first = store.add_task("first plan").unwrap().id;
+    let second = store.add_task("second plan").unwrap().id;
+    let pool = OrchestratorCheckouts::new(
+        Arc::new(Worktrees::new(s.worktrees.clone()).unwrap()),
+        s.db.clone(),
+    );
+    let orch = agent(
+        &s.app,
+        "orch",
+        &[
+            "--write-if",
+            "first plan::first.ready=yes",
+            "--write-if",
+            "second plan::second.ready=yes",
+            "--sleep-ms",
+            "120000",
+        ],
+    );
+    let cfg = config(&s);
+    let cancel = CancellationToken::new();
+    let cli = |task| {
+        CliOrchestrator::new(
+            orch.provider.as_ref(),
+            &orch.context,
+            OrchestratorCheckout {
+                pool: &pool,
+                repo: &s.repo,
+                target: &cfg.target,
+                timeout: Duration::from_secs(120),
+                task,
+                agent: &orch.id,
+            },
+            cancel.clone(),
+        )
+    };
+    let a = cli(first);
+    let b = cli(second);
+    let first_input = PlanInput {
+        task: "first plan",
+        profile_name: "test",
+        checks: vec![],
+    };
+    let second_input = PlanInput {
+        task: "second plan",
+        ..first_input.clone()
+    };
+    let observe = async {
+        let observer = Store::open(&s.db).unwrap();
+        let paths = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let ([a], [b]) = (
+                    orchestrator_creations(&observer, first).as_slice(),
+                    orchestrator_creations(&observer, second).as_slice(),
+                ) && a.join("first.ready").is_file()
+                    && b.join("second.ready").is_file()
+                {
+                    break (a.clone(), b.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        cancel.cancel();
+        paths.expect("both planning agents should be running")
+    };
+    let (first_result, second_result, (a, b)) =
+        tokio::join!(plan(&a, &first_input), plan(&b, &second_input), observe);
+    assert!(first_result.unwrap_err().to_string().contains("cancelled"));
+    assert!(second_result.unwrap_err().to_string().contains("cancelled"));
+    assert_ne!(a, b);
+    pool.cleanup(&mut store).await.unwrap();
+    assert!(!a.exists());
+    assert!(!b.exists());
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_replaces_a_broken_checkout_and_cleans_up_on_drop() {
+    let s = setup("replace-checkout").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let first = store.add_task("first triage").unwrap().id;
+    let mut runner = Runner::new(
+        config(&s),
+        vec![agent(&s.app, "orch", &["--result-from-file", "README"])],
+        Some(AgentId::new("orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    std::fs::write(s.repo.join("README"), "simple").unwrap();
+    git(&s.repo, &["commit", "-am", "set triage answer"]).await;
+    runner.step(&mut store).await.unwrap();
+    let [old]: [PathBuf; 1] = orchestrator_creations(&store, first).try_into().unwrap();
+    let git_dir = git(&old, &["rev-parse", "--absolute-git-dir"]).await;
+    std::fs::write(PathBuf::from(git_dir).join("index.lock"), "").unwrap();
+
+    let second = store.add_task("second triage").unwrap().id;
+    runner.step(&mut store).await.unwrap();
+    let [new]: [PathBuf; 1] = orchestrator_creations(&store, second).try_into().unwrap();
+    assert_ne!(old, new);
+    assert!(!old.exists());
+    assert!(new.exists());
+    assert!(kinds(&store, second).iter().any(|(kind, message)| {
+        kind == "warning" && message.starts_with("could not reset orchestrator worktree ")
+    }));
+    assert!(
+        kinds(&store, second)
+            .iter()
+            .any(|(kind, message)| { kind == "triage" && message == "simple (orchestrator)" })
+    );
+
+    drop(runner);
+    assert!(!new.exists());
+    assert!(kinds(&store, second).iter().any(|(kind, message)| {
+        kind == "worktree"
+            && message == &format!("orchestrator worktree removed: {}", new.display())
+    }));
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_recovers_only_abandoned_checkouts() {
+    let s = setup("recover-checkout").await;
+    let mut store = Store::open(&s.db).unwrap();
+    std::fs::create_dir(&s.worktrees).unwrap();
+    let abandoned = s.worktrees.join("orch-2147483647-123-0");
+    let live = s
+        .worktrees
+        .join(format!("orch-{}-123-1", std::process::id()));
+    let unrelated = s.worktrees.join("orch-unrelated");
+    for path in [&abandoned, &live, &unrelated] {
+        git(
+            &s.repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--lock",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await;
+    }
+    let mut runner = Runner::new(config(&s), vec![], None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    assert!(!abandoned.exists());
+    assert!(live.exists());
+    assert!(unrelated.exists());
+    assert!(
+        store
+            .board_snapshot(100)
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| {
+                event.kind == "worktree"
+                    && event.message.starts_with("orchestrator worktree removed: ")
+                    && event.message.ends_with("orch-2147483647-123-0")
+            })
+    );
 }
 
 #[tokio::test]
