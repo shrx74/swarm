@@ -38,8 +38,9 @@ pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_jso
 pub use runner::{Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport};
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 pub use service::{
-    AgentRow, Command, EngineHandle, EngineService, Event, EventRow, SHUTDOWN_TIMEOUT,
-    SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError, Snapshot, TaskRow,
+    AgentRow, Command, EngineHandle, EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT,
+    ProviderFactory, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError,
+    Snapshot, TaskRow,
 };
 
 /// Architectural layer of this crate (used by layering tests).

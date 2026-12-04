@@ -15,8 +15,13 @@ use std::path::PathBuf;
 use swarm_core::TaskId;
 use swarm_engine::{AgentRow, Command, EngineHandle, EngineService, Event, EventRow, TaskRow};
 
+pub use agents::{
+    ADD_CAP_MAX, ADD_CAP_MIN, AgentsPanelState, ValidAddAgent, format_agent_title, format_cost_usd,
+    format_load_line, format_usage_line, login_command, validate_add_form,
+};
 pub use board::{BOARD_STATES, CARD_PROMPT_CHARS, group_tasks_by_state};
 pub use events::{EVENT_MESSAGE_CHARS, event_kinds, filter_events, format_event_line};
+pub use swarm_engine::ProviderFactory;
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 4;
@@ -34,7 +39,7 @@ pub enum UiError {
 
 /// Open the Swarm window. Engine work runs on a background thread; this returns when the window
 /// closes (after a bounded engine shutdown).
-pub fn run(data_dir: PathBuf) -> Result<(), UiError> {
+pub fn run(data_dir: PathBuf, providers: ProviderFactory) -> Result<(), UiError> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -48,7 +53,7 @@ pub fn run(data_dir: PathBuf) -> Result<(), UiError> {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let waker = Box::new(move || ctx.request_repaint());
-            match EngineService::start(data_dir, waker) {
+            match EngineService::start(data_dir, waker, providers) {
                 Ok(engine) => Ok(Box::new(SwarmApp::new(engine)) as Box<dyn eframe::App>),
                 Err(e) => Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
             }
@@ -83,6 +88,7 @@ struct SwarmApp {
     event_kind_filter: Option<String>,
     event_filter_selected_task: bool,
     event_follow_top: bool,
+    agents_panel: AgentsPanelState,
 }
 
 impl SwarmApp {
@@ -99,6 +105,7 @@ impl SwarmApp {
             event_kind_filter: None,
             event_filter_selected_task: false,
             event_follow_top: true,
+            agents_panel: AgentsPanelState::default(),
         }
     }
 
@@ -112,6 +119,7 @@ impl SwarmApp {
                     self.agents = snapshot.agents;
                     self.tasks = snapshot.tasks;
                     self.events = snapshot.events;
+                    self.agents_panel.prune_login_status(&self.agents);
                     if let Some(id) = self.selected_task
                         && !self.tasks.iter().any(|t| t.id == id)
                     {
@@ -119,6 +127,9 @@ impl SwarmApp {
                     }
                 }
                 Event::TaskQueued(_) => {}
+                Event::LoginStatus { id, status } => {
+                    self.agents_panel.set_login_status(id, status);
+                }
                 Event::Error(message) => {
                     self.last_error = Some(message);
                 }
@@ -138,6 +149,18 @@ impl SwarmApp {
             && let Err(e) = engine.send(Command::SubmitTask(prompt))
         {
             self.last_error = Some(e.to_string());
+        }
+    }
+
+    fn send_commands(&mut self, commands: Vec<Command>) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        for command in commands {
+            if let Err(e) = engine.send(command) {
+                self.last_error = Some(e.to_string());
+                break;
+            }
         }
     }
 
@@ -173,7 +196,8 @@ impl eframe::App for SwarmApp {
         self.drain_events();
 
         self.show_error_banner(ui);
-        agents::show_agents(ui, &self.agents);
+        let agent_commands = agents::show_agents(ui, &self.agents, &mut self.agents_panel);
+        self.send_commands(agent_commands);
         events::show_event_log(
             ui,
             &self.events,
