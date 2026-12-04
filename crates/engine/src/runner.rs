@@ -446,6 +446,7 @@ impl Runner {
                 state,
                 running_count: self.running.get(&agent.id).copied().unwrap_or(0),
                 concurrency_cap: agent.concurrency_cap.max(1),
+                headroom: None,
             });
         }
         let picked = pick(&ready, &slots, &mut self.locks, now);

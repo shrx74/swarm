@@ -36,6 +36,13 @@ pub struct AgentSlot {
     pub running_count: u8,
     /// Most tasks this agent may run at once, including `running_count`.
     pub concurrency_cap: u8,
+    /// Remaining share of this agent's usage limit in permille (`0` = used up,
+    /// `1000` = untouched), or `None` when unknown.
+    ///
+    /// Used as a tie-breaker after `running_count`; known values (including `Some(0)`) beat
+    /// `None`. Headroom never makes an agent unassignable on its own — a live rate limit in
+    /// `state` handles exhaustion.
+    pub headroom: Option<u16>,
 }
 
 /// A task that started: the agent that took it, and the locks held for it.
@@ -101,9 +108,9 @@ pub struct Pick {
 /// set is offered only to that agent; if that agent is not assignable the task is
 /// skipped with [`SkipReason::PreferredAgentBusy`].
 ///
-/// When several agents are assignable, pick the fewest tasks already running, then the
-/// lowest [`AgentId`]. Usage headroom is intentionally not used; M3.4 will choose by
-/// headroom once cost is recorded.
+/// When several agents are assignable, pick the fewest tasks already running, then the most
+/// [`AgentSlot::headroom`] (any known value, including `Some(0)`, beats `None`), then the
+/// lowest [`AgentId`]. Headroom never makes an agent unassignable on its own.
 ///
 /// The lock is taken only after an agent is chosen. [`LockManager::try_acquire`] is the
 /// overlap check. On success the guard stays in the [`Assignment`] until the caller
@@ -169,8 +176,8 @@ pub fn pick(
 /// Assignable agent for `task`, if there is one.
 ///
 /// Selection when several qualify: fewest running tasks (already running, plus tasks
-/// assigned earlier in this call), then lowest [`AgentId`]. M3.4 replaces the running
-/// count with usage headroom; cost is not an input here.
+/// assigned earlier in this call), then the most [`AgentSlot::headroom`] (`Some(0)` beats
+/// `None`), then lowest [`AgentId`].
 fn choose_agent<'a>(
     task: &ReadyTask,
     agents: &'a [AgentSlot],
@@ -190,6 +197,7 @@ fn choose_agent<'a>(
         .min_by(|left, right| {
             load(left, slots_taken(taken, &left.id))
                 .cmp(&load(right, slots_taken(taken, &right.id)))
+                .then_with(|| right.headroom.cmp(&left.headroom))
                 .then_with(|| left.id.cmp(&right.id))
         })
 }
@@ -236,11 +244,19 @@ mod tests {
             state,
             running_count: running,
             concurrency_cap: cap,
+            headroom: None,
         }
     }
 
     fn idle(id: &str, running: u8, cap: u8) -> AgentSlot {
         agent(id, AgentState::Idle, running, cap)
+    }
+
+    fn idle_with_headroom(id: &str, running: u8, cap: u8, headroom: Option<u16>) -> AgentSlot {
+        AgentSlot {
+            headroom,
+            ..idle(id, running, cap)
+        }
     }
 
     fn task(id: u64, owns: &[&str], resources: &[&str], preferred: Option<&str>) -> ReadyTask {
@@ -684,5 +700,118 @@ mod tests {
         drop(held);
         drop(outcome);
         assert_eq!(locks.active_count(), 0);
+    }
+
+    #[test]
+    fn more_headroom_wins_between_idle_agents() {
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], None)],
+            &[
+                idle_with_headroom("a", 0, 1, Some(200)),
+                idle_with_headroom("b", 0, 1, Some(800)),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
+
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], None)],
+            &[
+                idle_with_headroom("b", 0, 1, Some(800)),
+                idle_with_headroom("a", 0, 1, Some(200)),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
+    }
+
+    #[test]
+    fn known_zero_headroom_beats_unknown_and_remains_assignable() {
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], None)],
+            &[
+                idle_with_headroom("a", 0, 1, None),
+                idle_with_headroom("b", 0, 1, Some(0)),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
+
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], None)],
+            &[idle_with_headroom("a", 0, 1, Some(0))],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "a");
+    }
+
+    #[test]
+    fn fewer_running_beats_more_headroom() {
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], None)],
+            &[
+                idle_with_headroom("a", 1, 2, Some(1000)),
+                idle_with_headroom("b", 0, 2, Some(100)),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
+    }
+
+    #[test]
+    fn equal_headroom_falls_back_to_lowest_agent_id() {
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], None)],
+            &[
+                idle_with_headroom("b", 0, 1, Some(500)),
+                idle_with_headroom("a", 0, 1, Some(500)),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert_eq!(outcome.assigned[0].agent.as_str(), "a");
+
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], None)],
+            &[
+                idle_with_headroom("b", 0, 1, None),
+                idle_with_headroom("a", 0, 1, None),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert_eq!(outcome.assigned[0].agent.as_str(), "a");
+    }
+
+    #[test]
+    fn preferred_agent_overrides_headroom() {
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], Some("b"))],
+            &[
+                idle_with_headroom("a", 0, 1, Some(1000)),
+                idle_with_headroom("b", 0, 1, Some(0)),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
     }
 }
