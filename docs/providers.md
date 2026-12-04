@@ -28,6 +28,13 @@ tested by running a login-status command against an empty profile folder (no tok
 - **Claude Code — `CLAUDE_CONFIG_DIR`.** Not listed in `--help`. Tested: with it pointed at an
   empty folder, `claude auth status --text` reports "Not logged in" while the default profile is
   logged in. The CLI created `.claude.json` and `backups/` inside that folder.
+  **Two real logins side by side (M1.15, 2.1.336, 2026-12-04):** two Swarm agents
+  (`swarm-cli agent add` + `agent login`) signed in to two different Claude Pro accounts.
+  `claude auth status --json` per profile reported different `email` and `orgId`, each
+  `configDirectory` its own profile folder, and the machine's own `~/.claude` login unchanged.
+  Both profiles then ran `claude -p` at the same time: both succeeded, and each session file
+  landed only in its own profile's `projects/`. On Windows the Claude login is not shared
+  through Credential Manager (unlike `agy`), so one Windows user can hold several Claude accounts.
 - **Codex — `CODEX_HOME`.** Named in `--help` (`$CODEX_HOME/config.toml`, "auth still uses
   `CODEX_HOME`"). Tested: empty folder → `codex login status` says "Not logged in". Codex prints a
   warning when `CODEX_HOME` is under the temp dir (it refuses to create helper binaries there), so
@@ -70,8 +77,10 @@ tested by running a login-status command against an empty profile folder (no tok
   changed.
 - **Codex:** `--sandbox read-only` for a new question and `-c sandbox_mode=read-only` on resume.
   Verified live for a new question (0.174.0, 2026-12-04): it read the file with a read-only shell
-  command and refused the write and the `echo > file`; no file changed. The resume form is not
-  yet verified live.
+  command and refused the write and the `echo > file`; no file changed. Resume verified live too:
+  `codex exec resume -c sandbox_mode=read-only` refused a write and a shell write, while the same
+  session resumed with `sandbox_mode=workspace-write` did write (so the flag, not the session,
+  decides).
 - **Codex strict schema:** `--output-schema` rejects a `$ref` with sibling keywords (400
   `invalid_json_schema`: "$ref cannot have sibling keyword description in strict schemas"; seen
   live with 0.174.0, 2026-12-04). `strict_schema` now drops a `$ref`'s siblings; after that fix

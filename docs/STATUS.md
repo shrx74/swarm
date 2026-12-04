@@ -12,7 +12,7 @@ provider, Rojo or Studio run.
 
 - Nothing needed your decision. Codex hit its usage limit at the very end of round 14 (its
   work was finished; Claude ran the final gate).
-- Needs you: M1.15 two real Claude logins side by side; M6.6 a first real week on the game.
+- Needs you: M6.6 a first real week on the game. (M1.15 two Claude logins verified 2026-12-04.)
   (M4.3c's live check was done 2026-12-04 and fixed the Codex plan schema.)
 - `swarm-cli task preview` refuses to start while an old `.swarm-preview.project.json` is in
   the worktree (e.g. after a crash); delete it by hand.
@@ -151,6 +151,9 @@ provider, Rojo or Studio run.
   flags where documented; anything it edits is logged as a warning and thrown away. Live check
   (Claude 2.1.336, Codex 0.174.0): both refused writes and shell writes; Codex rejected the
   plan schema (`$ref` with a sibling `description`), now fixed in `strict_schema`.
+- **M1.15** Two real Claude Pro accounts as two Swarm agents: different account per profile,
+  machine login untouched, both ran `claude -p` at once with sessions kept in their own profile
+  (details in docs/providers.md).
 - **M4.3d** Orchestrator checkouts are reused (reset + `git clean` between questions) and
   removed when the runner stops; a crashed run's leftovers are removed on the next start.
 - **M6.6 (packaging)** `scripts/package.ps1` (Windows zip) and `scripts/package.sh` (tar.gz)
@@ -162,8 +165,6 @@ provider, Rojo or Studio run.
 - **Docs** `docs/user-guide.md`: how to use Swarm today.
 
 ## In progress
-- **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
-  Needs two signed-in accounts, so it was not done here.
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
 
 ## Known gaps

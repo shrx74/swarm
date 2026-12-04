@@ -31,7 +31,7 @@ Legend: [x] done · [ ] open
   in a raw-mode terminal, Ctrl+] aborts; remove asks or needs `--yes`)
 - [x] M1.14 Login-status check for every provider through its own CLI (`claude auth status`,
   `codex login status`, `cursor-agent status`, `agy usage --json`)
-- [ ] M1.15 Prove isolation with two real Claude logins side by side; record in `providers.md`
+- [x] M1.15 Prove isolation with two real Claude logins side by side; record in `providers.md`
 - [x] M1.16 Block a second `agy` agent on the same OS user with a clear message (done in M1.13)
 
 ## M2 — One task end to end
@@ -92,7 +92,7 @@ Legend: [x] done · [ ] open
 - [x] M4.3c Read-only planning. Each triage/plan/review runs in a disposable detached checkout of
   the target (edits are logged and thrown away); Claude gets `dontAsk` + Read/Glob/Grep, Codex
   `--sandbox read-only`. Verified live 2026-12-04; the live run found and fixed the Codex strict
-  schema (`$ref` with siblings). Codex read-only on resume is still unverified live.
+  schema (`$ref` with siblings). Codex read-only on resume verified live too.
 - [x] M4.3d Reuse orchestrator checkouts (a small pool, reset and cleaned between questions;
   removed when the runner stops; leftovers of a crashed Swarm process removed on next start)
 - [x] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
