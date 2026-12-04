@@ -172,10 +172,34 @@ impl Store {
         usage: &UsageRecord,
         at: Timestamp,
     ) -> Result<(), StoreError> {
+        self.insert_run(task, agent, tier, usage, at, None)
+    }
+
+    /// Record usage for a specific provider attempt.
+    pub fn record_attempt_usage(
+        &self,
+        attempt: crate::AttemptId,
+        task: TaskId,
+        agent: &AgentId,
+        tier: EffortTier,
+        usage: &UsageRecord,
+    ) -> Result<(), StoreError> {
+        self.insert_run(task, agent, tier, usage, Timestamp::now(), Some(attempt))
+    }
+
+    fn insert_run(
+        &self,
+        task: TaskId,
+        agent: &AgentId,
+        tier: EffortTier,
+        usage: &UsageRecord,
+        at: Timestamp,
+        attempt: Option<crate::AttemptId>,
+    ) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO run_usage (task_id, agent_id, recorded_at_ms, input_tokens,
-                                    output_tokens, cache_read_tokens, cost_usd_micros, effort_tier)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                    output_tokens, cache_read_tokens, cost_usd_micros, effort_tier, attempt_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 to_sql("task id", task.0)?,
                 agent.as_str(),
@@ -197,6 +221,7 @@ impl Store {
                     .map(|v| to_sql("cost in USD micros", v))
                     .transpose()?,
                 tier.as_str(),
+                attempt.map(|id| id.0),
             ],
         )?;
         Ok(())

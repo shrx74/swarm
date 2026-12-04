@@ -85,8 +85,46 @@ impl Store {
                 agent.as_str()
             ],
         )?;
+        // A limit reported by an overlapping run replaces the previous deadline.
+        tx.execute(
+            "UPDATE rate_limit_pauses SET until_ms = ?2
+             WHERE agent_id = ?1 AND started_at_ms < ?2 AND until_ms > ?2",
+            params![agent.as_str(), ms_to_sql(now.0)],
+        )?;
+        tx.execute(
+            "INSERT INTO rate_limit_pauses (agent_id, started_at_ms, until_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (agent_id, started_at_ms) DO UPDATE SET until_ms = excluded.until_ms",
+            params![agent.as_str(), ms_to_sql(now.0), ms_to_sql(until.0)],
+        )?;
         tx.commit()?;
         Ok(RateLimit { until, streak })
+    }
+
+    /// Recorded pause intervals, including limits that have expired.
+    pub fn rate_limit_pauses(
+        &self,
+        agent: &AgentId,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<(Timestamp, Timestamp)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT started_at_ms, until_ms FROM rate_limit_pauses
+             WHERE agent_id = ?1 AND started_at_ms < ?3 AND until_ms > ?2
+             ORDER BY started_at_ms",
+        )?;
+        let rows = stmt.query_map(
+            params![agent.as_str(), ms_to_sql(since.0), ms_to_sql(until.0)],
+            |row| {
+                let start: i64 = row.get(0)?;
+                let end: i64 = row.get(1)?;
+                Ok((
+                    Timestamp(u64::try_from(start).unwrap_or(0)),
+                    Timestamp(u64::try_from(end).unwrap_or(0)),
+                ))
+            },
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The agent's limit, if one is recorded and not yet over at `now`.

@@ -16,7 +16,7 @@ use swarm_core::{AgentId, EffortTier, Plan, PlanError, SessionId, TaskId, Timest
 use swarm_git::{DetachedWorktree, GitError, Worktrees, changed_paths, committed_changed_paths};
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{Provider, ProviderError, RunRequest, RunStatus};
-use swarm_store::{Store, StoreError};
+use swarm_store::{RunOutcome, RunRole, Store, StoreError, task_type_of};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -97,6 +97,18 @@ pub trait Orchestrator {
         resume: Option<SessionId>,
         tier: EffortTier,
     ) -> impl Future<Output = Result<Answer, ProviderError>> + Send;
+
+    /// Ask as part of a typed operation. Scripted implementations can use the ordinary call.
+    fn ask_for_role(
+        &self,
+        _role: RunRole,
+        prompt: String,
+        schema: Option<serde_json::Value>,
+        resume: Option<SessionId>,
+        tier: EffortTier,
+    ) -> impl Future<Output = Result<Answer, ProviderError>> + Send {
+        self.ask(prompt, schema, resume, tier)
+    }
 }
 
 /// Why the orchestrator could not give a usable answer.
@@ -271,7 +283,7 @@ pub async fn triage(
     })?;
     let first = succeeded(
         orchestrator
-            .ask(prompt, None, None, EffortTier::Light)
+            .ask_for_role(RunRole::Triage, prompt, None, None, EffortTier::Light)
             .await?,
     )?;
     let first_text = first.text.clone().unwrap_or_default();
@@ -280,7 +292,8 @@ pub async fn triage(
         None => {
             let again = succeeded(
                 orchestrator
-                    .ask(
+                    .ask_for_role(
+                        RunRole::Triage,
                         TRIAGE_REASK.to_owned(),
                         None,
                         first.session_id.clone(),
@@ -311,7 +324,13 @@ pub async fn plan(
     let prompt = render_plan(input)?;
     let first = succeeded(
         orchestrator
-            .ask(prompt, Some(schema.clone()), None, EffortTier::Heavy)
+            .ask_for_role(
+                RunRole::Plan,
+                prompt,
+                Some(schema.clone()),
+                None,
+                EffortTier::Heavy,
+            )
             .await?,
     )?;
     let reason = match plan_from(&first) {
@@ -331,7 +350,13 @@ pub async fn plan(
     let session = first.session_id.clone();
     let second = succeeded(
         orchestrator
-            .ask(reask, Some(schema), session, EffortTier::Heavy)
+            .ask_for_role(
+                RunRole::Plan,
+                reask,
+                Some(schema),
+                session,
+                EffortTier::Heavy,
+            )
             .await?,
     )?;
     match plan_from(&second) {
@@ -374,6 +399,24 @@ pub(crate) fn strip_fence(text: &str) -> &str {
     match body.split_once('\n') {
         Some((info, rest)) if !info.trim_start().starts_with('{') => rest.trim(),
         _ => body.trim(),
+    }
+}
+
+fn answer_outcome(role: RunRole, answer: &Answer) -> RunOutcome {
+    if answer.status != RunStatus::Success {
+        return crate::dispatch::run_outcome(&answer.status);
+    }
+    let passed = match role {
+        RunRole::Triage => answer.text.as_deref().and_then(parse_triage).is_some(),
+        RunRole::Plan => plan_from(answer).is_ok(),
+        RunRole::Review => crate::review::review_from(answer)
+            .is_ok_and(|review| review.verdict == crate::review::Verdict::Pass),
+        RunRole::Worker => true,
+    };
+    if passed {
+        RunOutcome::Passed
+    } else {
+        RunOutcome::Rejected
     }
 }
 
@@ -768,6 +811,31 @@ impl Orchestrator for CliOrchestrator<'_> {
         resume: Option<SessionId>,
         tier: EffortTier,
     ) -> Result<Answer, ProviderError> {
+        self.run_question(None, prompt, schema, resume, tier).await
+    }
+
+    async fn ask_for_role(
+        &self,
+        role: RunRole,
+        prompt: String,
+        schema: Option<serde_json::Value>,
+        resume: Option<SessionId>,
+        tier: EffortTier,
+    ) -> Result<Answer, ProviderError> {
+        self.run_question(Some(role), prompt, schema, resume, tier)
+            .await
+    }
+}
+
+impl CliOrchestrator<'_> {
+    async fn run_question(
+        &self,
+        role: Option<RunRole>,
+        prompt: String,
+        schema: Option<serde_json::Value>,
+        resume: Option<SessionId>,
+        tier: EffortTier,
+    ) -> Result<Answer, ProviderError> {
         let checkout = &self.checkout;
         let mut store = Store::open(&checkout.pool.db).map_err(worktree_error)?;
         let mut lease = self.acquire(&mut store).await?;
@@ -788,14 +856,46 @@ impl Orchestrator for CliOrchestrator<'_> {
         let (events, _) = mpsc::channel(1);
         let cancel = self.cancel.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
+        let attempt = role
+            .map(|role| {
+                let spec = store.subtask_spec(checkout.task)?;
+                let task_type =
+                    task_type_of(spec.as_ref().map_or(&[], |spec| spec.owns.as_slice()));
+                store.start_attempt(
+                    checkout.task,
+                    checkout.agent,
+                    role,
+                    tier,
+                    &task_type,
+                    swarm_core::Timestamp::now(),
+                )
+            })
+            .transpose()
+            .map_err(worktree_error)?;
         let summary = driver::run(self.provider, self.ctx, request, events, cancel).await;
         crate::dispatch::record_run(
             &store,
             checkout.task,
             checkout.agent,
             tier,
+            attempt,
             summary.as_ref().ok().and_then(|run| run.usage.clone()),
         );
+        let answer = summary.map(|summary| Answer {
+            status: summary.status,
+            session_id: summary.session_id,
+            text: summary.final_text,
+            structured: summary.structured,
+        });
+        let recorded = match (attempt, role) {
+            (Some(id), Some(role)) => {
+                let outcome = answer
+                    .as_ref()
+                    .map_or(RunOutcome::RunFailed, |answer| answer_outcome(role, answer));
+                store.finish_attempt(id, outcome, swarm_core::Timestamp::now())
+            }
+            _ => Ok(()),
+        };
         // Finish both steps even when the provider fails, times out, or is cancelled.
         let inspection = self.inspect(&mut store, &entry.worktree).await;
         match checkout
@@ -811,17 +911,13 @@ impl Orchestrator for CliOrchestrator<'_> {
                 .map_err(worktree_error)?,
         }
         inspection.map_err(worktree_error)?;
-        let summary = summary?;
-        if summary.status == RunStatus::Success {
+        recorded.map_err(worktree_error)?;
+        let answer = answer?;
+        if answer.status == RunStatus::Success {
             self.had_success
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        Ok(Answer {
-            status: summary.status,
-            session_id: summary.session_id,
-            text: summary.final_text,
-            structured: summary.structured,
-        })
+        Ok(answer)
     }
 }
 

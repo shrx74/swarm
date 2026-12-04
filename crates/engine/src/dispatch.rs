@@ -21,7 +21,9 @@ use swarm_git::{
 };
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{AgentEvent, Provider, RunRequest, RunStatus, Usage};
-use swarm_store::{Backoff, Store, StoreError, TaskRun, UsageRecord};
+use swarm_store::{
+    AttemptId, Backoff, RunOutcome, RunRole, Store, StoreError, TaskRun, UsageRecord, task_type_of,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -338,6 +340,14 @@ async fn run_in_worktree(
     }
     store.add_event("lock", Some(id), Some(agent.id), "worktree locked")?;
 
+    let attempt = store.start_attempt(
+        id,
+        agent.id,
+        RunRole::Worker,
+        plan.tier,
+        &task_type_of(plan.owns),
+        Timestamp::now(),
+    )?;
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(64);
     let run_token = cancel.child_token();
     let run = driver::run(
@@ -377,7 +387,17 @@ async fn run_in_worktree(
         .last()
         .filter(|event| event.is_finished())
         .and_then(|event| agent.provider.usage(event));
-    record_run(store, id, agent.id, plan.tier, usage);
+    record_run(store, id, agent.id, plan.tier, Some(attempt), usage);
+    let outcome = run.as_ref().map_or(RunOutcome::RunFailed, |summary| {
+        if summary.status == RunStatus::Success {
+            RunOutcome::Running
+        } else {
+            run_outcome(&summary.status)
+        }
+    });
+    if outcome != RunOutcome::Running {
+        store.finish_attempt(attempt, outcome, Timestamp::now())?;
+    }
     if let Some(err) = record_error {
         return Err(err.into());
     }
@@ -460,7 +480,25 @@ async fn run_in_worktree(
         }));
     }
 
-    finish_success(store, agent.id, worktree, plan.owns).await
+    let result = finish_success(store, agent.id, worktree, plan.owns).await;
+    match &result {
+        Ok(Some(dispatched)) if matches!(dispatched.state, TaskState::Held { .. }) => {
+            store.finish_attempt(attempt, RunOutcome::Held, Timestamp::now())?;
+        }
+        Ok(Some(dispatched)) if dispatched.state == TaskState::Reviewing => {}
+        _ => store.finish_attempt(attempt, RunOutcome::RunFailed, Timestamp::now())?,
+    }
+    result
+}
+
+pub(crate) fn run_outcome(status: &RunStatus) -> RunOutcome {
+    match status {
+        RunStatus::Success => RunOutcome::Passed,
+        RunStatus::Failed { .. } => RunOutcome::RunFailed,
+        RunStatus::RateLimited { .. } => RunOutcome::RateLimited,
+        RunStatus::Cancelled => RunOutcome::Cancelled,
+        RunStatus::TimedOut => RunOutcome::TimedOut,
+    }
 }
 
 /// Keep a run in history even if the provider reported no token counts or cost.
@@ -469,6 +507,7 @@ pub(crate) fn record_run(
     task: TaskId,
     agent: &AgentId,
     tier: EffortTier,
+    attempt: Option<AttemptId>,
     usage: Option<Usage>,
 ) {
     let usage = usage.map_or_else(UsageRecord::default, |usage| UsageRecord {
@@ -477,11 +516,15 @@ pub(crate) fn record_run(
         cache_read_tokens: usage.cache_read_tokens,
         cost_usd_micros: usage.cost_usd_micros,
     });
-    let (kind, message) = match store.record_run(task, agent, tier, &usage) {
+    let record = |usage: &UsageRecord| match attempt {
+        Some(id) => store.record_attempt_usage(id, task, agent, tier, usage),
+        None => store.record_run(task, agent, tier, usage),
+    };
+    let (kind, message) = match record(&usage) {
         Ok(()) if usage == UsageRecord::default() => return,
         Ok(()) => ("usage", "usage was recorded".to_owned()),
         Err(err @ StoreError::InvalidValue(_)) => {
-            let warning = match store.record_run(task, agent, tier, &UsageRecord::default()) {
+            let warning = match record(&UsageRecord::default()) {
                 Ok(()) => format!("could not record usage: {err}"),
                 Err(record_err) => {
                     format!("could not record usage: {err}. Could not record tier: {record_err}")

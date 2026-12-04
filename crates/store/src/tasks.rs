@@ -185,7 +185,7 @@ fn task_id(id: i64) -> Result<TaskId, StoreError> {
         .map_err(|_| StoreError::Corrupt(format!("task id {id} is out of range")))
 }
 
-fn id_to_sql(id: TaskId) -> Result<i64, StoreError> {
+pub(crate) fn id_to_sql(id: TaskId) -> Result<i64, StoreError> {
     i64::try_from(id.0).map_err(|_| StoreError::Corrupt(format!("task {id} is out of range")))
 }
 

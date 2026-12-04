@@ -100,6 +100,13 @@ swarm-cli agent budget codex-1 --5h 200000 --7d 2000000
 swarm-cli agent budget codex-1 --clear
 ```
 
+Run `swarm-cli usage --by-tier` for attempts and reported tokens across all provider roles,
+plus the worker pass rate for Light, Standard, and Heavy. Add `--json` for a machine-readable report.
+Pass rates use completed worker attempts with a scored outcome. Running, rate-limited, and
+cancelled attempts are excluded from the rate. The report starts with attempts recorded after
+the run history upgrade.
+
+
 **Antigravity (`agy`) note:** on Windows, `agy` stores its credentials in Windows Credential Manager (`gemini:antigravity`), not in a folder. That means only one Antigravity account is supported per Windows user, and Swarm refuses to add a second `agy` agent. `agy` also has no login subcommand: `swarm-cli agent login agy-1` launches `agy` interactively — sign in, then exit it.
 
 ## 3. Pick the orchestrator
@@ -169,6 +176,22 @@ Other flags on `swarm-cli run`:
 - `--worktree-root <PATH>` — folder for task worktrees (default `C:\swarm-wt`).
 - `--timeout-mins <N>` — per-worker run deadline (default `30`).
 - `--orchestrator-timeout-mins <N>` — per-orchestrator question deadline (default `10`).
+
+Planned subtasks use cross-model review by default. Swarm picks an available signed-in agent
+from a different provider, preferring the one with the most known quota headroom. If none is
+eligible, Swarm logs the reason and uses the configured orchestrator if it is a different
+agent from the worker. When no eligible reviewer remains, the subtask is held.
+
+Use the optional profile settings below to change the default and override it for a task type.
+Swarm derives the task type from the first two literal path segments of the first owned glob.
+
+```toml
+[review]
+cross_model = false
+
+[review.by_type]
+"src/server" = true
+```
 
 Without `--profile`, Swarm merges without running project checks. `swarm-cli run` exits when nothing is queued, running, or waiting to merge; `Ctrl+C` cancels all active runs and kills their process trees.
 
@@ -257,7 +280,7 @@ swarm-cli task discard t7 --repo C:\path\to\my-game --yes
 Other task actions:
 
 - Cancel a `queued` or `running` task: `swarm-cli task cancel t7`
-- Merge a task in `reviewing` (for example after `swarm-cli task run`):
+- Merge a simple task in `reviewing` (for example after `swarm-cli task run`). Use the runner to review and merge planned subtasks.
   ```powershell
   swarm-cli task merge t7 --repo C:\path\to\my-game --profile profiles\roblox.toml
   ```

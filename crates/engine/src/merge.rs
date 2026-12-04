@@ -20,7 +20,7 @@ use swarm_git::{
     FastForwardOutcome, GitError, RebaseOutcome, Worktree, Worktrees, delete_merged_branch,
     fast_forward, rebase_onto, rev_parse,
 };
-use swarm_store::{Store, StoreError};
+use swarm_store::{RunOutcome, Store, StoreError};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +66,9 @@ pub enum MergeError {
     /// The task has no recorded worktree.
     #[error("task {0} has no worktree")]
     NoWorktree(TaskId),
+    /// Manual merge requires the runner to verify planned subtasks first.
+    #[error("subtask {0} needs review before merge; use the Swarm runner")]
+    SubtaskNeedsReview(TaskId),
     /// Checks passed at the verified commit but failed on the rebased branch.
     #[error("{reason}")]
     RebasedChecksFailed {
@@ -117,6 +120,11 @@ impl MergeQueue {
         worktrees: &Worktrees,
         cancel: CancellationToken,
     ) -> Result<MergeResult, MergeError> {
+        if store.subtask_spec(task)?.is_some()
+            && store.worker_outcome(task)? != Some(RunOutcome::Passed)
+        {
+            return Err(MergeError::SubtaskNeedsReview(task));
+        }
         self.merge_checked(store, task, profile, worktrees, None, cancel)
             .await
     }
@@ -204,15 +212,21 @@ impl MergeQueue {
                     Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
                 };
                 match report.status {
-                    GateStatus::Passed => log(
-                        store,
-                        "checks",
-                        &format!("{} check(s) passed", report.checks.len()),
-                    )?,
+                    GateStatus::Passed => {
+                        store.finish_worker_attempt(task, RunOutcome::Passed)?;
+                        log(
+                            store,
+                            "checks",
+                            &format!("{} check(s) passed", report.checks.len()),
+                        )?;
+                    }
                     GateStatus::Cancelled => {
+                        store.finish_worker_attempt(task, RunOutcome::Cancelled)?;
                         return finish(store, task, &agent, failed("cancelled during checks"));
                     }
                     GateStatus::Failed => {
+                        store.finish_worker_attempt(task, RunOutcome::FailedChecks)?;
+                        store.fail_rebased_attempt(task)?;
                         let (reason, output) = check_failure(&report);
                         store.set_task_output(task, &output)?;
                         if checked_head.is_some() {
@@ -302,6 +316,7 @@ fn finish(
         "error"
     };
     store.add_event(kind, Some(task), Some(agent), state.reason().unwrap_or(""))?;
+    store.finish_worker_attempt(task, RunOutcome::Held)?;
     store.transition_task(task, state.clone())?;
     Ok(MergeResult {
         task,
