@@ -11,6 +11,7 @@ pub mod merge;
 pub mod orchestrator;
 pub mod ownership;
 pub mod prompts;
+pub mod review;
 pub mod schedule;
 pub mod service;
 
@@ -31,6 +32,7 @@ pub use prompts::{
     WorkerInput, neutralize_closing_tag, render_plan, render_retry, render_review,
     render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
 };
+pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 pub use service::{
     AgentRow, Command, EngineHandle, EngineService, Event, EventRow, SHUTDOWN_TIMEOUT,
