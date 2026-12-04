@@ -117,13 +117,18 @@ Baseline invocations (researched 2026-12-04; confirm against `docs/providers.md`
   is gone. JSONL events include `turn.completed`, `turn.failed`, `error`. Retries: `codex exec resume`.
 - **Antigravity CLI (`agy`) — Google provider.** Gemini CLI stopped serving Google AI Pro/Ultra
   and free accounts on 2026-06-18; it only works with paid API keys (a non-goal), so the Google
-  agent uses `agy`. Headless: `agy -p --output-format stream-json` (+ `--json-schema` for plans,
-  `--mode accept-edits`, `--print-timeout`, `--add-dir`). Known issues: some versions drop stdout
-  or hang when stdout is not a TTY, and unapproved tool calls are denied on stderr while still
-  exiting 0. So: check the JSON `status` field, not only the exit code; capture stderr; enforce a
-  deadline; keep a PTY fallback in the adapter. Profile isolation: no documented variable yet
-  (state lives in `~/.gemini/antigravity-cli/`) — try a per-profile `USERPROFILE`/`HOME` override
-  and verify with two logins. Headless reuses cached credentials from one interactive login.
+  agent uses `agy`. Headless: `agy --input-format stream-json --output-format stream-json
+  --mode accept-edits --print-timeout <n>s` with the prompt on stdin as one
+  `{"event":"user","message":{"role":"user","content":"..."}}` line (no BOM). `-p` takes the
+  prompt only as its argument (`-p -` sends a literal "-"). Plans: `--json-schema <file>` →
+  `result.structured_output`; resume: `--conversation <id>`. Headless mode denies shell commands
+  and still reports `SUCCESS` with exit 0 (empty `response`, `denied_actions`, note on stderr), so
+  check `status`, `response` and `denied_actions`, never only the exit code; capture stderr;
+  enforce a deadline (some versions reportedly hang when stdout is not a TTY). Login check:
+  `agy usage --json` (also gives quota headroom); no login subcommand — run `agy` once to sign
+  in. **One account per OS user:** on Windows the login is in Credential Manager
+  (`gemini:antigravity`), which no folder override isolates (verified 2026-12-04). A per-profile
+  `USERPROFILE`/`HOME` only moves conversations and state.
 - **Cursor Agent CLI:** `cursor-agent -p --force --trust --output-format stream-json
   --workspace <worktree>` (binary also named `agent`), profile via `USERPROFILE` + `HOME` +
   `APPDATA` override (the login lives under `%APPDATA%`; without it a profile still sees the
