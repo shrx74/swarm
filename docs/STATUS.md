@@ -11,8 +11,7 @@ All four passed `cargo fmt`, `cargo clippy -D warnings` (Windows and Linux targe
 provider, Rojo or Studio run.
 
 - Nothing needed your decision. No agent ran out of usage.
-- Still open: M6.3c (Preview button in the app), M4.3c (read-only planning), checks that fail
-  only after the merge-queue rebase are not retried.
+- Still open: M6.3c (Preview button in the app), M4.3c (read-only planning).
 - `swarm-cli task preview` refuses to start while an old `.swarm-preview.project.json` is in
   the worktree (e.g. after a crash); delete it by hand.
 
@@ -137,6 +136,8 @@ provider, Rojo or Studio run.
   panel with coloured lines.
 - **M5.2** Agents panel: add / remove / make orchestrator / check login from the app (login
   itself still `swarm-cli agent login <id>`).
+- **M4.6c** Checks that fail only after the merge-queue rebase send the task back to its worker
+  (resumed session, rebased worktree, capped check output); with no retries left it is held.
 - **M5.2b** The app's login Check runs off the engine thread, so other commands keep working
   while a CLI answers slowly.
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.

@@ -83,8 +83,9 @@ Legend: [x] done · [ ] open
 - [x] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
 - [x] M4.6b Retry a worker run that itself failed (error exit, timeout) with its output, and one
   that changed files it does not own ("revert X"); the merge skips the checks when `main` did not
-  move since verification. Left: checks that fail only after the merge-queue rebase still end
-  `failed` (no retry)
+  move since verification
+- [x] M4.6c Checks that fail only after the merge-queue rebase go back to the worker (same retry
+  budget); with no retries left the task is held, not failed
 - [x] M4.9 agy adapter runs with `--mode accept-edits` (default mode denies even reads) and the
   agy worker prompt forbids shell commands: a denied command ends the turn
 - [ ] M4.3c Read-only planning: run orchestrator questions where they cannot edit the game
