@@ -48,6 +48,7 @@ Legend: [x] done · [ ] open
 - [ ] M2.10 Recover held/failed tasks: `task requeue <id>` (back to the queue, worktree and branch
   discarded), `task accept <id>` (a held result goes on to verification and merge), `task discard
   <id>` (remove worktree and branch, keep the record); same buttons in the app
+  CLI done (task requeue/accept/discard); app buttons in progress
 
 ## M3 — Parallel
 - [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)

@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent, preview, run as run_inbox, task, watch};
+use swarm_cli::{Cli, agent, preview, recover, run as run_inbox, task, watch};
 use swarm_core::{AgentId, ProviderKind};
 use swarm_platform::process::EndReason;
 use swarm_platform::profiles::AppDirs;
@@ -128,6 +128,16 @@ enum TaskCommand {
         #[arg(value_parser = task::parse_task_id)]
         id: swarm_core::TaskId,
     },
+    /// Queue a held task again or resubmit a failed top-level task.
+    Requeue(recover::AttemptArgs),
+    /// Send a held result on to verification and merge.
+    Accept {
+        /// Task id, e.g. t7.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+    },
+    /// Delete the attempt's worktree and branch and leave the task failed.
+    Discard(recover::DiscardArgs),
     /// Serve a task's worktree to the Rojo Studio plugin until Ctrl+C.
     Preview {
         /// Task id, e.g. t7.
@@ -354,6 +364,9 @@ async fn task_command(
         TaskCommand::Cancel { id } => {
             task::cancel(cli, id, out)?;
         }
+        TaskCommand::Requeue(args) => recover::requeue(cli, &args, out).await?,
+        TaskCommand::Accept { id } => recover::accept(cli, id, out)?,
+        TaskCommand::Discard(args) => recover::discard(cli, &args, out).await?,
         TaskCommand::Preview { id, options } => {
             preview::run(cli, id, &options, cancel_on_ctrl_c(), out).await?;
         }
