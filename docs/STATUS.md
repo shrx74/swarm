@@ -5,12 +5,13 @@ _Last updated: 2026-12-04_
 ## Overnight report (2026-12-04)
 
 Merge in this order, retargeting each to `main` after the one below it merges:
-#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8–13).
+#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8–14).
 All four passed `cargo fmt`, `cargo clippy -D warnings` (Windows and Linux target) and
-`cargo test --workspace` (last: 55 suites, 499 passed, 0 failed). Fake agents only: no live
+`cargo test --workspace` (last: 55 suites, 503 passed, 0 failed). Fake agents only: no live
 provider, Rojo or Studio run.
 
-- Nothing needed your decision. No agent ran out of usage.
+- Nothing needed your decision. Codex hit its usage limit at the very end of round 14 (its
+  work was finished; Claude ran the final gate).
 - Needs you: M4.3c live check of the orchestrator's read-only flags (docs/providers.md,
   "Orchestrator permissions"); M1.15 two real Claude logins side by side; M6.6 a first real
   week on the game.
@@ -149,6 +150,8 @@ provider, Rojo or Studio run.
   each lift is an event. A subtask whose preferred agent is limited may run on another agent.
 - **M4.3c (code)** Orchestrator questions run in a disposable detached checkout with read-only
   flags where documented; anything it edits is logged as a warning and thrown away.
+- **M4.3d** Orchestrator checkouts are reused (reset + `git clean` between questions) and
+  removed when the runner stops; a crashed run's leftovers are removed on the next start.
 - **M6.6 (packaging)** `scripts/package.ps1` (Windows zip) and `scripts/package.sh` (tar.gz)
   build release binaries and bundle them with `profiles/`, the user guide and the README.
 - **M6.3c** Preview button in the app: starts/stops `rojo serve` for the selected task on its
