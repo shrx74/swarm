@@ -40,6 +40,10 @@ const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// Upper bound used when a caller asks for an effectively unlimited timeout.
 const MAX_TIMEOUT: Duration = Duration::from_secs(60 * 60 * 24 * 365);
 
+/// Longest command line Swarm will start: Windows allows 32,767 UTF-16 units including quoting,
+/// so keep a safety margin. Enforced on every platform so behaviour is the same everywhere.
+pub const MAX_COMMAND_LINE: usize = 30_000;
+
 /// Windows `CREATE_NO_WINDOW`: do not flash a console window for each child of the GUI app.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -106,6 +110,15 @@ impl ProcessSpec {
             timeout,
             output_limit: OutputLimit::default(),
         }
+    }
+
+    /// A spec for a resolved [`Launch`](crate::program::Launch): its interpreter and script
+    /// arguments come first and its environment is applied. Add the caller's arguments after.
+    pub fn from_launch(launch: crate::program::Launch, timeout: Duration) -> Self {
+        let mut spec = Self::new(launch.program, timeout);
+        spec.args = launch.prefix_args;
+        spec.env_set = launch.env;
+        spec
     }
 
     /// Add one argument.
@@ -222,6 +235,17 @@ pub enum ProcessError {
         #[source]
         source: std::io::Error,
     },
+    /// The arguments would not fit on a Windows command line. Send large text (prompts) on
+    /// stdin or in a file instead.
+    #[error("arguments for {program:?} are {chars} characters; the limit is {limit}")]
+    CommandLineTooLong {
+        /// Program that was not started.
+        program: PathBuf,
+        /// Estimated command-line length.
+        chars: usize,
+        /// Swarm's limit (below the Windows maximum of 32,767).
+        limit: usize,
+    },
     /// Waiting for or killing the process failed.
     #[error("error supervising {program:?}: {source}")]
     Supervise {
@@ -241,6 +265,14 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> Result<ProcessOutcome, ProcessError> {
     let program = spec.program.clone();
+    let chars = command_line_len(&spec);
+    if chars > MAX_COMMAND_LINE {
+        return Err(ProcessError::CommandLineTooLong {
+            program,
+            chars,
+            limit: MAX_COMMAND_LINE,
+        });
+    }
     let mut child = spawn(&spec).map_err(|source| ProcessError::Spawn {
         program: program.clone(),
         source,
@@ -346,6 +378,22 @@ pub async fn run_collect(
     let outcome = run(spec, tx, cancel).await?;
     let lines = collector.await.unwrap_or_default();
     Ok((outcome, lines))
+}
+
+/// Upper estimate of the command-line length in UTF-16 units: each argument may need two quotes,
+/// a separating space, and a backslash before every embedded quote.
+fn command_line_len(spec: &ProcessSpec) -> usize {
+    std::iter::once(spec.program.as_os_str())
+        .chain(spec.args.iter().map(OsString::as_os_str))
+        .map(|a| {
+            let s = a.to_string_lossy();
+            let quotes = s.matches('"').count();
+            s.encode_utf16()
+                .count()
+                .saturating_add(quotes)
+                .saturating_add(3)
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 fn spawn(spec: &ProcessSpec) -> std::io::Result<Box<dyn ChildWrapper>> {
@@ -539,6 +587,24 @@ mod tests {
     #[test]
     fn invalid_utf8_is_replaced_not_rejected() {
         assert_eq!(decode_line(b"a\xffb"), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn command_line_length_counts_quotes_and_utf16() {
+        let spec = ProcessSpec::new("p", Duration::from_secs(1)).args(["ab", "a\"b", "ü"]);
+        // "p" 1+3, "ab" 2+3, a"b 3+1+3, ü 1+3
+        assert_eq!(command_line_len(&spec), 4 + 5 + 7 + 4);
+    }
+
+    #[tokio::test]
+    async fn refuses_command_lines_that_are_too_long() {
+        let spec = ProcessSpec::new("p", Duration::from_secs(1)).arg("x".repeat(MAX_COMMAND_LINE));
+        let (tx, _rx) = mpsc::channel(1);
+        let err = run(spec, tx, CancellationToken::new()).await.unwrap_err();
+        assert!(
+            matches!(err, ProcessError::CommandLineTooLong { .. }),
+            "{err}"
+        );
     }
 
     #[test]

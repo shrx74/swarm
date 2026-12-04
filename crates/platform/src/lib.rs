@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 pub mod process;
+pub mod program;
+pub mod prompt_file;
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 1;
