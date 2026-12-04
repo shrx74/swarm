@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod merge;
 pub mod orchestrator;
 pub mod ownership;
+pub mod preview;
 pub mod prompts;
 pub mod review;
 pub mod runner;
