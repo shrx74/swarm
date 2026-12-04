@@ -171,7 +171,7 @@ impl AppDirs {
                 provider,
             };
             let json = serde_json::to_vec_pretty(&marker).unwrap_or_default();
-            std::fs::write(&marker_path, json).map_err(|source| ProfileError::Io {
+            crate::fs::write_atomic(&marker_path, &json).map_err(|source| ProfileError::Io {
                 action: "write",
                 path: marker_path,
                 source,

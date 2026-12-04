@@ -3,6 +3,7 @@
 //! Layer: L1. May depend only on lower layers (see `CLAUDE.md`).
 #![forbid(unsafe_code)]
 
+pub mod fs;
 pub mod process;
 pub mod profiles;
 pub mod program;
