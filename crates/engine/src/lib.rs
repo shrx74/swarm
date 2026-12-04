@@ -22,7 +22,9 @@ pub use checks::{
     CheckCommand, CheckError, CheckReport, CheckResult, GateStatus, ProjectProfile, run_checks,
 };
 pub use conflicts::{ConflictScanError, ConflictWarning, ConflictWatch, scan};
-pub use dispatch::{Dispatched, EngineError, IdleAgent, Job, dispatch_one, dispatch_task};
+pub use dispatch::{
+    Dispatched, EngineError, IdleAgent, Job, RetryJob, dispatch_one, dispatch_task, retry_task,
+};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use orchestrator::{
     Answer, CliOrchestrator, Orchestrator, OrchestratorError, PLAN_PREFIX, PlanOutcome,
@@ -35,7 +37,7 @@ pub use prompts::{
     render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
 };
 pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
-pub use runner::{Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport};
+pub use runner::{DEFAULT_MAX_RETRIES, Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport};
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 pub use service::{
     AgentRow, Command, EngineHandle, EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT,

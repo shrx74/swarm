@@ -270,7 +270,7 @@ fn conflict_reason(target: &str, paths: &[String]) -> String {
 }
 
 /// A one-line reason naming the failing check, and its output (capped).
-fn check_failure(report: &CheckReport) -> (String, String) {
+pub(crate) fn check_failure(report: &CheckReport) -> (String, String) {
     let Some(last) = report.checks.last() else {
         return ("checks failed".to_owned(), String::new());
     };

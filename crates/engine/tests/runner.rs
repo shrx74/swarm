@@ -111,7 +111,22 @@ fn config(s: &Setup) -> RunnerConfig {
         profile: ProjectProfile::without_checks("test"),
         run_timeout: Duration::from_secs(60),
         orchestrator_timeout: Duration::from_secs(30),
+        max_retries: 2,
     }
+}
+
+/// The fake orchestrator's answer to a review: pass.
+const PASS: &str = r#"reviewing a completed subtask={"verdict":"pass","reasons":[]}"#;
+
+fn one_subtask_plan() -> String {
+    serde_json::json!({
+        "kind": "multi",
+        "subtasks": [
+            {"id": "one", "title": "One", "prompt": "Write a.txt", "owns": ["a.txt"],
+             "preferred_agent": "w1", "acceptance": ["a.txt says right"]}
+        ]
+    })
+    .to_string()
 }
 
 fn kinds(store: &Store, task: swarm_core::TaskId) -> Vec<(String, String)> {
@@ -209,7 +224,11 @@ async fn a_planned_task_runs_its_subtasks_in_dependency_order_then_closes() {
     })
     .to_string();
     let agents = vec![
-        agent(&s.app, "orch", &["--structured", &plan]),
+        agent(
+            &s.app,
+            "orch",
+            &["--structured", &plan, "--structured-if", PASS],
+        ),
         agent(&s.app, "w1", &["--write", "a.txt=types"]),
         agent(&s.app, "w2", &["--write", "b.txt=server"]),
     ];
@@ -297,4 +316,198 @@ async fn a_failed_subtask_holds_the_planned_task() {
         matches!(&state, TaskState::Held { reason } if reason.contains("failed")),
         "{state:?}"
     );
+}
+
+#[tokio::test]
+async fn a_rejected_review_goes_back_to_the_same_session_and_the_fix_merges() {
+    let s = setup("retry").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan one file").unwrap().id;
+    let plan = one_subtask_plan();
+    let agents = vec![
+        agent(
+            &s.app,
+            "orch",
+            &[
+                "--structured",
+                &plan,
+                // The fixed diff passes; anything else fails with a reason.
+                "--structured-if",
+                r#"+right={"verdict":"pass","reasons":[]}"#,
+                "--structured-if",
+                r#"reviewing a completed subtask={"verdict":"fail","reasons":["a.txt must say right"]}"#,
+            ],
+        ),
+        agent(
+            &s.app,
+            "w1",
+            &[
+                "--write",
+                "a.txt=wrong",
+                "--write-if",
+                "did not pass::a.txt=right",
+            ],
+        ),
+    ];
+    let mut runner = Runner::new(
+        config(&s),
+        agents,
+        Some(AgentId::new("orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let child = store.children(parent).unwrap()[0];
+    let log = kinds(&store, child);
+    assert_eq!(
+        store.task(child).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("a.txt")).unwrap(),
+        "right"
+    );
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "review" && m.contains("a.txt must say right")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "retry" && m.contains("resuming session fake-session-1")),
+        "{log:?}"
+    );
+    assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "review" && m.contains("review passed")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn retries_used_up_hold_the_subtask_and_its_plan() {
+    let s = setup("retrycap").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan one file").unwrap().id;
+    let plan = one_subtask_plan();
+    let agents = vec![
+        agent(
+            &s.app,
+            "orch",
+            &[
+                "--structured",
+                &plan,
+                "--structured-if",
+                r#"reviewing a completed subtask={"verdict":"fail","reasons":["never good enough"]}"#,
+            ],
+        ),
+        agent(&s.app, "w1", &["--write", "a.txt=wrong"]),
+    ];
+    let mut cfg = config(&s);
+    cfg.max_retries = 1;
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let child = store.children(parent).unwrap()[0];
+    let log = kinds(&store, child);
+    let state = store.task(child).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason }
+            if reason.contains("after 1 retry") && reason.contains("never good enough")),
+        "{state:?} {log:?}"
+    );
+    assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+    assert!(matches!(
+        store.task(parent).unwrap().unwrap().state(),
+        TaskState::Held { .. }
+    ));
+    assert!(!s.repo.join("a.txt").exists(), "nothing merged");
+    // The worktree stays for the person to look at.
+    let run = store.task_run(child).unwrap().unwrap();
+    assert!(run.worktree.join("a.txt").is_file());
+}
+
+#[tokio::test]
+async fn a_simple_task_that_fails_its_checks_is_retried_with_the_check_output() {
+    let s = setup("checkretry").await;
+    let profile = s.repo.parent().unwrap().join("profile.toml");
+    std::fs::write(
+        &profile,
+        "version = 1\nname = \"test\"\n\n[[checks]]\nprogram = \"git\"\nargs = [\"cat-file\", \"-e\", \"HEAD:ok.txt\"]\n",
+    )
+    .unwrap();
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick add a").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &["--write", "a.txt=x", "--write-if", "ok.txt::ok.txt=fine"],
+    )];
+    let mut cfg = config(&s);
+    cfg.profile = ProjectProfile::load(&profile).unwrap();
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let log = kinds(&store, t);
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert!(s.repo.join("ok.txt").is_file() && s.repo.join("a.txt").is_file());
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "review" && m.contains("check failed: git cat-file")),
+        "{log:?}"
+    );
+    assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+}
+
+#[tokio::test]
+async fn agent_output_is_in_the_log_while_the_run_is_still_going() {
+    let s = setup("live").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick slow").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &["--say", "working on it", "--sleep-ms", "8000"],
+    )];
+    let mut runner = Runner::new(config(&s), agents, None, CancellationToken::new()).unwrap();
+    let first = runner.step(&mut store).await.unwrap();
+    assert_eq!(first.started, [t]);
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(7000);
+    let mut seen = false;
+    while std::time::Instant::now() < deadline {
+        if kinds(&store, t)
+            .iter()
+            .any(|(k, m)| k == "text" && m == "working on it")
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen, "{:?}", kinds(&store, t));
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Running,
+        "the run has not finished yet"
+    );
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert_eq!(store.task(t).unwrap().unwrap().state(), &TaskState::Merged);
 }

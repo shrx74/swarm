@@ -44,6 +44,27 @@ pub async fn changed_paths(worktree: &Path) -> Result<Vec<String>, GitError> {
     Ok(parse_porcelain(&text))
 }
 
+/// Unified diff of everything committed on the worktree's branch since it left `base`
+/// (`git diff base...HEAD`), without Swarm's scratch files. Used for the orchestrator review.
+pub async fn branch_diff(worktree: &Path, base: &str) -> Result<String, GitError> {
+    if !worktree.is_absolute() {
+        return Err(GitError::NotAbsolute(worktree.to_path_buf()));
+    }
+    git(
+        worktree,
+        &[
+            "diff".into(),
+            "--no-color".into(),
+            "--no-ext-diff".into(),
+            format!("{base}...HEAD").into(),
+        ]
+        .into_iter()
+        .chain(pathspec_without_scratch())
+        .collect::<Vec<_>>(),
+    )
+    .await
+}
+
 /// Paths relative to `worktree` as [`PathBuf`]s (still relative; callers join if needed).
 pub async fn changed_path_bufs(worktree: &Path) -> Result<Vec<PathBuf>, GitError> {
     Ok(changed_paths(worktree)

@@ -10,7 +10,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use swarm_git::{CommitOutcome, GitError, MergePreview, changed_paths, commit_all, preview_merge};
+use swarm_git::{
+    CommitOutcome, GitError, MergePreview, branch_diff, changed_paths, commit_all, preview_merge,
+};
 use swarm_platform::process::{self, ProcessSpec};
 use tokio_util::sync::CancellationToken;
 
@@ -156,4 +158,56 @@ async fn swarm_scratch_files_are_never_listed_or_committed() {
     for file in swarm_git::SWARM_SCRATCH_FILES {
         assert!(repo.join(file).is_file(), "scratch file kept on disk");
     }
+}
+
+#[tokio::test]
+async fn branch_diff_shows_only_the_branch_work_since_it_left_main() {
+    let tmp = Temp::new("branchdiff");
+    let repo = tmp.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]).await;
+    git(&repo, &["config", "user.email", "test@example.com"]).await;
+    git(&repo, &["config", "user.name", "Test"]).await;
+    std::fs::write(
+        repo.join("README"),
+        "one
+",
+    )
+    .unwrap();
+    git(&repo, &["add", "README"]).await;
+    git(&repo, &["commit", "-m", "init"]).await;
+    git(&repo, &["checkout", "-b", "work"]).await;
+    std::fs::write(
+        repo.join("shop.luau"),
+        "return 1
+",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".swarm-check.rbxl"), "scratch").unwrap();
+    commit_all(&repo, "work").await.unwrap();
+    // main moving on its own is not part of the branch's diff.
+    git(&repo, &["checkout", "main"]).await;
+    std::fs::write(
+        repo.join("other.txt"),
+        "main only
+",
+    )
+    .unwrap();
+    git(&repo, &["add", "other.txt"]).await;
+    git(&repo, &["commit", "-m", "main"]).await;
+    git(&repo, &["checkout", "work"]).await;
+
+    let repo = dunce::canonicalize(&repo).unwrap();
+    let diff = branch_diff(&repo, "main").await.unwrap();
+    assert!(
+        diff.contains("shop.luau") && diff.contains("+return 1"),
+        "{diff}"
+    );
+    assert!(!diff.contains("other.txt"), "{diff}");
+    assert!(!diff.contains(".swarm-check.rbxl"), "{diff}");
+    assert!(
+        branch_diff(std::path::Path::new("relative"), "main")
+            .await
+            .is_err()
+    );
 }

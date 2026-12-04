@@ -20,6 +20,11 @@
 //!   --cat <PATH>           emit a `text` event with the file's contents (`<unreadable>` if not)
 //!   --usage <IN>,<OUT>     emit a `usage` event before the result
 //!   --structured <JSON>    put this raw JSON value in the result as `structured`
+//!   --structured-if <NEEDLE>=<JSON>
+//!                          like `--structured` when the prompt contains NEEDLE; the first
+//!                          match wins over `--structured` (repeatable)
+//!   --write-if <NEEDLE>::<PATH>=<TEXT>
+//!                          like `--write` when the prompt contains NEEDLE (repeatable)
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
 //!   --echo-prompt          use the prompt as the result text
 //!   --crash                exit with code 3 right after the session/text events, no result
@@ -75,6 +80,8 @@ fn main() -> ExitCode {
     let mut structured: Option<String> = None;
     let mut crash = false;
     let mut echo_prompt = false;
+    let mut structured_if: Vec<(String, String)> = Vec::new();
+    let mut write_if: Vec<(String, String, String)> = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -82,6 +89,20 @@ fn main() -> ExitCode {
             "--write" => {
                 if let Some((path, text)) = args.next().as_deref().and_then(|s| s.split_once('=')) {
                     writes.push((path.to_owned(), text.to_owned()));
+                }
+            }
+            "--structured-if" => {
+                if let Some((needle, json)) = args.next().as_deref().and_then(|s| s.split_once('='))
+                {
+                    structured_if.push((needle.to_owned(), json.to_owned()));
+                }
+            }
+            "--write-if" => {
+                if let Some((needle, write)) =
+                    args.next().as_deref().and_then(|s| s.split_once("::"))
+                    && let Some((path, text)) = write.split_once('=')
+                {
+                    write_if.push((needle.to_owned(), path.to_owned(), text.to_owned()));
                 }
             }
             "--sleep-ms" => sleep_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -135,6 +156,18 @@ fn main() -> ExitCode {
 
     if prompt_stdin {
         let _ = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut prompt);
+    }
+
+    for (needle, path, text) in &write_if {
+        if prompt.contains(needle.as_str()) {
+            writes.push((path.clone(), text.clone()));
+        }
+    }
+    if let Some((_, json)) = structured_if
+        .iter()
+        .find(|(needle, _)| prompt.contains(needle.as_str()))
+    {
+        structured = Some(json.clone());
     }
 
     if garbage {
