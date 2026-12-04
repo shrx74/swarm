@@ -5,9 +5,9 @@ _Last updated: 2026-12-04_
 ## Overnight report (2026-12-04)
 
 Merge in this order, retargeting each to `main` after the one below it merges:
-#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8–12).
+#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8–13).
 All four passed `cargo fmt`, `cargo clippy -D warnings` (Windows and Linux target) and
-`cargo test --workspace` (last: 55 suites, 494 passed, 0 failed). Fake agents only: no live
+`cargo test --workspace` (last: 55 suites, 499 passed, 0 failed). Fake agents only: no live
 provider, Rojo or Studio run.
 
 - Nothing needed your decision. No agent ran out of usage.
