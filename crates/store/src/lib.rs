@@ -14,6 +14,7 @@ pub mod migrate;
 pub mod output;
 pub mod runs;
 pub mod tasks;
+mod usage;
 
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,7 @@ pub use events::{EventRecord, MAX_EVENT_MESSAGE_CHARS};
 pub use output::MAX_TASK_OUTPUT_CHARS;
 pub use runs::TaskRun;
 pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};
+pub use usage::{AgentUsageTotals, UsageRecord};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 2;

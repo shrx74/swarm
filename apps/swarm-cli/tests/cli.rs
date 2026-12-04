@@ -38,6 +38,51 @@ struct Output {
     stderr: String,
 }
 
+#[tokio::test]
+async fn agent_usage_shows_totals_and_estimated_dollars() {
+    use swarm_core::AgentId;
+    use swarm_store::{DB_FILE, Store, UsageRecord};
+
+    let data = DataDir::new("usage");
+    let out = swarm(&data, &["agent", "add", "codex", "worker"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let store = Store::open(&data.0.join(DB_FILE)).unwrap();
+    let task = store.add_task("record usage").unwrap();
+    store
+        .record_usage(
+            task.id,
+            &AgentId::new("worker").unwrap(),
+            &UsageRecord {
+                input_tokens: Some(25),
+                cost_usd_micros: Some(12_350),
+                ..UsageRecord::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let out = swarm(&data, &["agent", "usage"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("estimate"), "{}", out.stdout);
+    assert!(out.stdout.contains("$0.0124"), "{}", out.stdout);
+
+    let out = swarm(&data, &["agent", "usage", "--json"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let rows: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([{
+            "id": "worker",
+            "runs": 1,
+            "input_tokens": 25,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cost_usd_micros": 12_350,
+            "cost_usd_estimate": "0.0124"
+        }])
+    );
+}
+
 async fn swarm(data: &DataDir, args: &[&str]) -> Output {
     let spec = ProcessSpec::new(env!("CARGO_BIN_EXE_swarm-cli"), Duration::from_secs(60))
         .arg("--data-dir")

@@ -1,4 +1,4 @@
-//! `swarm-cli agent ...`: add, list, check and remove agents. (`login` needs a terminal; its
+//! `swarm-cli agent ...`: add, list, check, show usage and remove agents. (`login` needs a terminal; its
 //! loop is in [`crate::login`] and its keyboard handling in `main.rs`.)
 
 use std::io::Write;
@@ -163,6 +163,63 @@ pub fn list(cli: &Cli, as_json: bool, out: &mut dyn Write) -> anyhow::Result<()>
         &["ID", "NAME", "PROVIDER", "ROLE", "CAP", "MODEL"],
         &rows,
     )
+}
+
+/// `agent usage`: show reported run totals and the CLI's estimated cost.
+pub fn usage(cli: &Cli, as_json: bool, out: &mut dyn Write) -> anyhow::Result<()> {
+    let totals = cli.store.usage_totals_all()?;
+    if as_json {
+        let rows: Vec<_> = totals
+            .iter()
+            .map(|(id, usage)| {
+                json!({
+                    "id": id.as_str(),
+                    "runs": usage.runs,
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cost_usd_micros": usage.cost_usd_micros,
+                    "cost_usd_estimate": dollars(usage.cost_usd_micros),
+                })
+            })
+            .collect();
+        writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
+        return Ok(());
+    }
+    if totals.is_empty() {
+        writeln!(out, "No agent usage yet.")?;
+        return Ok(());
+    }
+    let rows: Vec<_> = totals
+        .into_iter()
+        .map(|(id, usage)| {
+            vec![
+                id.as_str().to_owned(),
+                usage.runs.to_string(),
+                usage.input_tokens.to_string(),
+                usage.output_tokens.to_string(),
+                usage.cache_read_tokens.to_string(),
+                format!("${}", dollars(usage.cost_usd_micros)),
+            ]
+        })
+        .collect();
+    table(
+        out,
+        &[
+            "ID",
+            "RUNS",
+            "INPUT TOKENS",
+            "OUTPUT TOKENS",
+            "CACHE READ TOKENS",
+            "COST (USD estimate)",
+        ],
+        &rows,
+    )
+}
+
+fn dollars(micros: u64) -> String {
+    let units = micros / 100 + u64::from(micros % 100 >= 50);
+    format!("{}.{:04}", units / 10_000, units % 10_000)
 }
 
 /// One agent's login state, as `agent status` reports it.

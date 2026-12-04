@@ -42,6 +42,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "task_output",
         sql: include_str!("../migrations/0004_task_output.sql"),
     },
+    Migration {
+        version: 5,
+        name: "usage",
+        sql: include_str!("../migrations/0005_usage.sql"),
+    },
 ];
 
 /// Schema version this build writes.
@@ -210,7 +215,41 @@ mod tests {
     #[test]
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
-        assert_eq!(latest_version(), 4);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("task_output"));
+        assert_eq!(latest_version(), 5);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("usage"));
+    }
+
+    #[test]
+    fn usage_migration_preserves_v4_rows() {
+        use swarm_core::{AgentId, ProviderKind};
+
+        use crate::{NewAgent, Store, UsageRecord};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::configure(&conn).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..4], 1).unwrap();
+        let mut store = Store { conn };
+        let agent = AgentId::new("worker").unwrap();
+        let task = store.add_task("existing task").unwrap();
+        let worker = store
+            .add_agent(NewAgent::new(agent.clone(), ProviderKind::Codex))
+            .unwrap();
+        let event = store
+            .add_event("dispatch", Some(task.id), Some(&agent), "existing event")
+            .unwrap();
+        assert_eq!(store.schema_version().unwrap(), 4);
+
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [5]);
+        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
+        assert_eq!(store.agent(&agent).unwrap(), Some(worker));
+        assert_eq!(store.events_for_task(task.id).unwrap(), [event]);
+        assert!(store.usage_for_task(task.id).unwrap().is_empty());
+        let usage = UsageRecord {
+            input_tokens: Some(42),
+            ..UsageRecord::default()
+        };
+        store.record_usage(task.id, &agent, &usage).unwrap();
+        assert_eq!(store.usage_for_task(task.id).unwrap(), [usage]);
     }
 }
