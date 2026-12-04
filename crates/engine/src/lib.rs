@@ -40,8 +40,8 @@ pub use prompts::{
 pub use recover::{RecoverError, Recovered, accept, discard, requeue};
 pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
 pub use runner::{
-    DEFAULT_CONFLICT_SCAN_EVERY, DEFAULT_MAX_RETRIES, DEFAULT_SIMPLE_FILE_LIMIT, Runner,
-    RunnerAgent, RunnerConfig, RunnerError, StepReport,
+    DEFAULT_CONFLICT_SCAN_EVERY, DEFAULT_MAX_RETRIES, DEFAULT_RATE_LIMIT_BACKOFF,
+    DEFAULT_SIMPLE_FILE_LIMIT, Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport,
 };
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 pub use service::{

@@ -76,7 +76,7 @@ pub enum SkipReason {
     /// `owns` or `resources` overlap a lock the manager already holds.
     #[error(transparent)]
     LockConflict(Conflict),
-    /// `preferred_agent` is missing or not assignable. No other agent is tried.
+    /// `preferred_agent` is missing or not assignable, and no agent was picked.
     #[error("preferred agent is not assignable")]
     PreferredAgentBusy,
     /// The lock manager rejected the request (invalid glob, empty resource, or empty owner).
@@ -105,8 +105,8 @@ pub struct Pick {
 /// ([`AgentState::rate_limit_expired`]), and `running_count` plus tasks already given to it
 /// in this call is below `concurrency_cap`. One agent may
 /// take several tasks in one call, up to that cap. A task with [`ReadyTask::preferred_agent`]
-/// set is offered only to that agent; if that agent is not assignable the task is
-/// skipped with [`SkipReason::PreferredAgentBusy`].
+/// set is offered only to that agent unless a rate limit is active, when other
+/// assignable agents may take it.
 ///
 /// When several agents are assignable, pick the fewest tasks already running, then the most
 /// [`AgentSlot::headroom`] (any known value, including `Some(0)`, beats `None`), then the
@@ -185,10 +185,10 @@ fn choose_agent<'a>(
     now: Timestamp,
 ) -> Option<&'a AgentSlot> {
     if let Some(preferred) = &task.preferred_agent {
-        return agents
-            .iter()
-            .find(|agent| &agent.id == preferred)
-            .filter(|agent| assignable(agent, slots_taken(taken, &agent.id), now));
+        let agent = agents.iter().find(|agent| &agent.id == preferred)?;
+        if !matches!(agent.state, AgentState::RateLimited { until } if until > now) {
+            return assignable(agent, slots_taken(taken, &agent.id), now).then_some(agent);
+        }
     }
 
     agents

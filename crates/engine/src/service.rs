@@ -1043,6 +1043,7 @@ fn start_runner(
         profile,
         run_timeout: DEFAULT_RUN_TIMEOUT,
         orchestrator_timeout: DEFAULT_ORCHESTRATOR_TIMEOUT,
+        rate_limit_backoff: crate::runner::DEFAULT_RATE_LIMIT_BACKOFF,
         max_retries: crate::runner::DEFAULT_MAX_RETRIES,
         simple_file_limit: crate::runner::DEFAULT_SIMPLE_FILE_LIMIT,
         conflict_scan_every: crate::runner::DEFAULT_CONFLICT_SCAN_EVERY,
