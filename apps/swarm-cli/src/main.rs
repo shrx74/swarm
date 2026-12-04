@@ -105,6 +105,18 @@ enum TaskCommand {
         #[arg(value_parser = task::parse_task_id)]
         id: swarm_core::TaskId,
     },
+    /// Preview conflicts between active task branches and the target.
+    Conflicts {
+        /// Game repository.
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Branch to preview merges into.
+        #[arg(long, default_value = "main")]
+        target: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -281,6 +293,9 @@ async fn task_command(
         TaskCommand::List { json } => task::list(cli, json, out)?,
         TaskCommand::Cancel { id } => {
             task::cancel(cli, id, out)?;
+        }
+        TaskCommand::Conflicts { repo, target, json } => {
+            task::conflicts(cli, &repo, &target, json, out).await?;
         }
         TaskCommand::Merge {
             id,

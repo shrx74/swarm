@@ -159,3 +159,88 @@ async fn cancel_asks_the_owner_of_a_running_task() {
     let store = swarm_store::Store::open(&data.0.join(swarm_store::DB_FILE)).unwrap();
     assert!(store.cancel_requested(swarm_core::TaskId(1)).unwrap());
 }
+
+#[tokio::test]
+async fn conflicts_prints_warnings_and_records_events() {
+    use swarm_core::{AgentId, ProviderKind, TaskState};
+    use swarm_store::{DB_FILE, NewAgent, Store, TaskRun};
+
+    async fn git(repo: &std::path::Path, args: &[&str]) {
+        let spec = ProcessSpec::new("git", Duration::from_secs(30))
+            .cwd(repo)
+            .args(args);
+        let (outcome, lines) = process::run_collect(spec, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(outcome.success(), "git {args:?}: {lines:?}");
+    }
+
+    let data = DataDir::new("conflicts");
+    let repo = data.0.join("game repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]).await;
+    git(&repo, &["config", "user.email", "test@example.com"]).await;
+    git(&repo, &["config", "user.name", "Test"]).await;
+    git(&repo, &["config", "commit.gpgsign", "false"]).await;
+    let asset = repo.join("a.luau");
+    std::fs::write(&asset, "base\n").unwrap();
+    git(&repo, &["add", "a.luau"]).await;
+    git(&repo, &["commit", "-m", "base"]).await;
+    git(&repo, &["switch", "-c", "task-branch"]).await;
+    std::fs::write(&asset, "task edit\n").unwrap();
+    git(&repo, &["commit", "-am", "task edit"]).await;
+    git(&repo, &["switch", "main"]).await;
+    std::fs::write(&asset, "main edit\n").unwrap();
+    git(&repo, &["commit", "-am", "main edit"]).await;
+    git(&repo, &["branch", "preview-target", "task-branch"]).await;
+
+    let id = {
+        let mut store = Store::open(&data.0.join(DB_FILE)).unwrap();
+        let agent = AgentId::new("worker").unwrap();
+        store
+            .add_agent(NewAgent::new(agent.clone(), ProviderKind::Codex))
+            .unwrap();
+        let id = store.add_task("edit a.luau").unwrap().id;
+        store.transition_task(id, TaskState::Running).unwrap();
+        store
+            .set_task_run(&TaskRun {
+                task: id,
+                agent,
+                worktree: repo.clone(),
+                branch: "task-branch".into(),
+                session_id: None,
+            })
+            .unwrap();
+        id
+    };
+
+    let repo = repo.to_str().unwrap();
+    let out = swarm(&data, &["task", "conflicts", "--repo", repo]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, format!("{id} conflicts with main in: a.luau"));
+    let out = swarm(&data, &["task", "conflicts", "--repo", repo, "--json"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!([{ "a": id.0, "b": null, "paths": ["a.luau"] }])
+    );
+    let out = swarm(
+        &data,
+        &[
+            "task",
+            "conflicts",
+            "--repo",
+            repo,
+            "--target",
+            "preview-target",
+        ],
+    )
+    .await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "no conflicts");
+
+    let store = Store::open(&data.0.join(DB_FILE)).unwrap();
+    let events = store.events_for_task(id).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event.kind == "conflict_warning"));
+}

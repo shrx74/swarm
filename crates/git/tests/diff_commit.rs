@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use swarm_git::{CommitOutcome, changed_paths, commit_all};
+use swarm_git::{CommitOutcome, GitError, MergePreview, changed_paths, commit_all, preview_merge};
 use swarm_platform::process::{self, ProcessSpec};
 use tokio_util::sync::CancellationToken;
 
@@ -69,5 +69,56 @@ async fn lists_modified_and_untracked_then_commits() {
     assert!(matches!(
         commit_all(&repo, "swarm: again").await.unwrap(),
         CommitOutcome::Empty
+    ));
+}
+
+#[tokio::test]
+async fn previews_clean_and_conflicting_branches_without_touching_checkout() {
+    let tmp = Temp::new("preview");
+    let repo = &tmp.0;
+    let file = if cfg!(windows) {
+        "shared asset.luau"
+    } else {
+        "shared asset\r\n.luau"
+    };
+    git(repo, &["init", "-b", "main"]).await;
+    git(repo, &["config", "user.email", "test@example.com"]).await;
+    git(repo, &["config", "user.name", "Test"]).await;
+    git(repo, &["config", "commit.gpgsign", "false"]).await;
+    std::fs::write(repo.join(file), "original\n").unwrap();
+    git(repo, &["add", "--", file]).await;
+    git(repo, &["commit", "-m", "base"]).await;
+    git(repo, &["switch", "-c", "other"]).await;
+    std::fs::write(repo.join(file), "from other\n").unwrap();
+    git(repo, &["commit", "-am", "other side"]).await;
+    git(repo, &["switch", "main"]).await;
+
+    let clean = preview_merge(repo, "main", "other").await.unwrap();
+    assert_eq!(clean, preview_merge(repo, "other", "other").await.unwrap());
+    assert!(matches!(clean, MergePreview::Clean { .. }));
+
+    std::fs::write(repo.join(file), "from main\n").unwrap();
+    git(repo, &["commit", "-am", "main side"]).await;
+    std::fs::write(repo.join(file), "staged\n").unwrap();
+    git(repo, &["add", "--", file]).await;
+    std::fs::write(repo.join(file), "unstaged\n").unwrap();
+    let index_path = repo.join(".git").join("index");
+    let index_before = std::fs::read(&index_path).unwrap();
+    assert_eq!(
+        preview_merge(repo, "main", "other").await.unwrap(),
+        MergePreview::Conflicts {
+            paths: vec![file.into()]
+        }
+    );
+    assert_eq!(std::fs::read(&index_path).unwrap(), index_before);
+    assert_eq!(
+        std::fs::read_to_string(repo.join(file)).unwrap(),
+        "unstaged\n"
+    );
+
+    git(repo, &["branch", "-D", "other"]).await;
+    assert!(matches!(
+        preview_merge(repo, "main", "other").await,
+        Err(GitError::Command { .. })
     ));
 }

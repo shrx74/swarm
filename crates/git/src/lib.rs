@@ -7,6 +7,7 @@
 mod commit;
 mod diff;
 mod merge;
+mod merge_tree;
 mod run;
 mod worktree;
 
@@ -16,6 +17,7 @@ pub use merge::{
     FastForwardOutcome, RebaseOutcome, delete_merged_branch, discard_task_branch, fast_forward,
     rebase_onto, rev_parse,
 };
+pub use merge_tree::{MergePreview, local_branch_tips, preview_merge};
 pub use worktree::{GitError, Worktree, Worktrees, default_root};
 
 /// Architectural layer of this crate (used by layering tests).
