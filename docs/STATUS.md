@@ -163,6 +163,26 @@ provider, Rojo or Studio run.
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
   Swarm's scratch files (`SWARM_SCRATCH_FILES`) are never listed as changes nor committed.
 - **Docs** `docs/user-guide.md`: how to use Swarm today.
+- **Rounds 15–17 (2026-12-04), branches `feature/round-15/16/17`, fake agents only.**
+  - **M7** `swarm-cli doctor` (M7.3); store upgrade test with a backup first (M7.6); first-run
+    wizard in the app (M7.4); release workflow with `dist` on version tags: MSI, PowerShell and
+    shell installers (M7.1); data folder is now `%LOCALAPPDATA%\Swarm` — an existing
+    `Project Swarm` folder is **renamed** on first start (never copied or deleted; if the rename
+    fails Swarm keeps using the old folder and says so), Start Menu shortcut (M7.2); update
+    check against GitHub Releases, app only, no self-update (M7.5).
+  - **M6.7** log in from the app; stale preview file detected and removed.
+  - **M8** `rojo sourcemap` prepare step for `luau-lsp analyze`, Lune spec runner, Jest Lua
+    runner, Roblox check docs (M8.1–M8.3, M8.6).
+  - **M9** effort tier from the single triage call, `!light` / `!heavy`, always-Heavy rules,
+    per-provider tier table, Light → Standard → Heavy escalation, tier recorded per run with
+    pass rate and tokens by tier (M9.1–M9.6).
+  - **M10** usage model per agent, usage dashboard, live map, timeline, `swarm-cli usage`
+    (M10.1–M10.5).
+  - **M11.1** Studio MCP client (`swarm-studio`) and `swarm-cli studio list`.
+  - **M12** typed `run_attempts` history (migration 0010) behind routing by results (M12.3) and
+    the timeline; cross-model review by a different provider, falling back to the orchestrator
+    with a logged event (M12.1). A planned subtask with no eligible reviewer is held.
+  - Gate for round 17: fmt, clippy (Windows + Linux target) clean, 631 passed, 0 failed.
 
 ## In progress
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
