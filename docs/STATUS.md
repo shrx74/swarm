@@ -110,6 +110,10 @@ _Last updated: 2026-12-04_
   agent, overlapping globs and `studio` serialised, rate-limit failover, cancel stops all runs.
 - **M5.4** App run bar (start/stop the runner on its own thread) and a live output panel per
   agent.
+- **M5.4b** Runner keepalive: after Start, the runner thread loops `run_until_idle` + ~1 s idle
+  poll (cancel-aware) so tasks typed after the inbox empties start without pressing Start again.
+  Run bar shows `running — idle, waiting for tasks` / `running — N in flight` (deduped).
+  StartRunner login checks run on the runner thread (CheckLogin still blocks the engine thread).
 - **M5.5** Diff viewer: `Command::LoadDiff` → `Event::Diff` (`DiffBody::Text` /
   `Unavailable`, capped at 2 MB); board selection / Diff button loads it; virtualised monospace
   panel with coloured lines.

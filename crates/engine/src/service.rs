@@ -6,12 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use swarm_core::{AgentId, ProviderKind, TaskId};
+use swarm_core::{AgentId, ProviderKind, TaskId, TaskState};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{LoginIsolation, LoginStatus, Provider};
@@ -38,6 +39,9 @@ pub const AGENT_OUTPUT_KINDS: &[&str] = &["text", "tool", "warning", "error", "r
 
 /// How long a login-status check may take.
 pub const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Idle poll interval while the runner is alive and waiting for new tasks (M5.4b).
+pub const RUNNER_IDLE_POLL: Duration = Duration::from_secs(1);
 
 /// Default deadline for one worker run started from the app.
 pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -381,6 +385,16 @@ fn engine_thread(
     waker: Box<dyn Fn() + Send>,
     providers: ProviderFactory,
 ) {
+    // Shareable waker so the runner thread can emit RunnerState without blocking the engine.
+    let waker: Arc<dyn Fn() + Send + Sync> = {
+        let inner = Mutex::new(waker);
+        Arc::new(move || {
+            if let Ok(guard) = inner.lock() {
+                (guard)();
+            }
+        })
+    };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("swarm-engine-tokio")
@@ -514,7 +528,6 @@ fn engine_thread(
                             store,
                             app: &app,
                             providers: &providers,
-                            runtime: &runtime,
                             data_dir: &data_dir,
                             event_tx: &event_tx,
                             waker: &waker,
@@ -589,16 +602,15 @@ struct StartRunnerCtx<'a> {
     store: &'a Store,
     app: &'a AppDirs,
     providers: &'a ProviderFactory,
-    runtime: &'a tokio::runtime::Runtime,
     data_dir: &'a Path,
     event_tx: &'a Sender<Event>,
-    waker: &'a dyn Fn(),
+    waker: &'a Arc<dyn Fn() + Send + Sync>,
 }
 
 fn reap_runner_if_finished(
     active: &mut Option<ActiveRunner>,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let finished = active.as_ref().is_some_and(|r| r.join.is_finished());
     if !finished {
@@ -622,7 +634,11 @@ fn reap_runner_if_finished(
     );
 }
 
-fn stop_runner(active: &mut Option<ActiveRunner>, event_tx: &Sender<Event>, waker: &dyn Fn()) {
+fn stop_runner(
+    active: &mut Option<ActiveRunner>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
     let Some(runner) = active.as_ref() else {
         emit(
             event_tx,
@@ -693,43 +709,36 @@ fn start_runner(
         None => ProjectProfile::without_checks("none"),
     };
 
-    let agents = match build_runner_agents(
-        ctx.store,
-        ctx.app,
-        ctx.providers,
-        ctx.runtime,
-        ctx.event_tx,
-        ctx.waker,
-    ) {
-        Ok(agents) => agents,
-        Err(err) => {
-            emit(
-                ctx.event_tx,
-                ctx.waker,
-                Event::RunnerState {
-                    running: false,
-                    message: err,
-                },
-            );
-            return false;
-        }
-    };
+    // Fast path only: build agent handles without login checks (those run on the runner thread).
+    let agents =
+        match build_runner_agents(ctx.store, ctx.app, ctx.providers, ctx.event_tx, ctx.waker) {
+            Ok(agents) => agents,
+            Err(err) => {
+                emit(
+                    ctx.event_tx,
+                    ctx.waker,
+                    Event::RunnerState {
+                        running: false,
+                        message: err,
+                    },
+                );
+                return false;
+            }
+        };
     if agents.is_empty() {
         emit(
             ctx.event_tx,
             ctx.waker,
             Event::RunnerState {
                 running: false,
-                message: "no logged-in agents; log one in before starting".into(),
+                message: "no agents configured; add one before starting".into(),
             },
         );
         return false;
     }
 
     let orchestrator = match ctx.store.orchestrator() {
-        Ok(orch) => orch
-            .map(|a| a.id)
-            .filter(|id| agents.iter().any(|a| &a.id == id)),
+        Ok(orch) => orch.map(|a| a.id),
         Err(err) => {
             emit(
                 ctx.event_tx,
@@ -745,20 +754,6 @@ fn start_runner(
 
     let worktree_root = args.worktree_root.unwrap_or_else(swarm_git::default_root);
     let db = ctx.data_dir.join(DB_FILE);
-    let names: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
-    let message = match &orchestrator {
-        Some(id) => format!(
-            "running with {} ({}); orchestrator {id}",
-            names.join(", "),
-            agents.len()
-        ),
-        None => format!(
-            "running with {} ({}); no orchestrator",
-            names.join(", "),
-            agents.len()
-        ),
-    };
-
     let cfg = RunnerConfig {
         db,
         repo: args.repo,
@@ -772,9 +767,11 @@ fn start_runner(
     };
     let cancel = CancellationToken::new();
     let child = cancel.child_token();
+    let event_tx = ctx.event_tx.clone();
+    let waker = Arc::clone(ctx.waker);
     let join = match thread::Builder::new()
         .name("swarm-runner".into())
-        .spawn(move || run_inbox_on_thread(cfg, agents, orchestrator, child))
+        .spawn(move || run_inbox_on_thread(cfg, agents, orchestrator, child, event_tx, waker))
     {
         Ok(join) => join,
         Err(err) => {
@@ -796,7 +793,7 @@ fn start_runner(
         ctx.waker,
         Event::RunnerState {
             running: true,
-            message,
+            message: "starting runner…".into(),
         },
     );
     true
@@ -808,7 +805,7 @@ fn load_diff(
     task: TaskId,
     merge_target: &str,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let body = match store.task_run(task) {
         Ok(None) => DiffBody::Unavailable("no run recorded for this task".into()),
@@ -855,6 +852,8 @@ fn run_inbox_on_thread(
     agents: Vec<RunnerAgent>,
     orchestrator: Option<AgentId>,
     cancel: CancellationToken,
+    event_tx: Sender<Event>,
+    waker: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), String> {
     let mut store = Store::open(&cfg.db).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -862,22 +861,167 @@ fn run_inbox_on_thread(
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
     runtime.block_on(async move {
+        let agents = filter_logged_in_agents(agents, &cancel, &event_tx, &waker).await?;
+        if agents.is_empty() {
+            return Err("no logged-in agents; log one in before starting".into());
+        }
+        let orchestrator = orchestrator.filter(|id| agents.iter().any(|a| &a.id == id));
+        let names: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+        let started_message = match &orchestrator {
+            Some(id) => format!(
+                "running with {} ({}); orchestrator {id}",
+                names.join(", "),
+                agents.len()
+            ),
+            None => format!(
+                "running with {} ({}); no orchestrator",
+                names.join(", "),
+                agents.len()
+            ),
+        };
+        emit(
+            &event_tx,
+            &waker,
+            Event::RunnerState {
+                running: true,
+                message: started_message,
+            },
+        );
+
         let mut runner =
-            Runner::new(cfg, agents, orchestrator, cancel).map_err(|e| e.to_string())?;
-        runner
-            .run_until_idle(&mut store)
-            .await
-            .map_err(|e| e.to_string())
+            Runner::new(cfg, agents, orchestrator, cancel.clone()).map_err(|e| e.to_string())?;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut last_status: Option<String> = None;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            // Prefer Runner::in_flight; fall back to store pending so the bar shows work
+            // about to start (run_until_idle holds the runner mutably, so we cannot poll mid-run).
+            let count = runner.in_flight().max(pending_work_count(&store));
+            publish_runner_status(count, &in_flight, &mut last_status, &event_tx, &waker);
+
+            runner
+                .run_until_idle(&mut store)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            publish_runner_status(0, &in_flight, &mut last_status, &event_tx, &waker);
+
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                () = tokio::time::sleep(RUNNER_IDLE_POLL) => {}
+            }
+        }
     })
 }
 
+/// Status text for the run bar while the runner thread is alive.
+fn runner_status_message(in_flight: usize) -> String {
+    if in_flight == 0 {
+        "running — idle, waiting for tasks".into()
+    } else {
+        format!("running — {in_flight} in flight")
+    }
+}
+
+/// Queued / running / reviewing tasks still waiting on the runner.
+fn pending_work_count(store: &Store) -> usize {
+    match store.tasks() {
+        Ok(tasks) => tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.state(),
+                    TaskState::Queued | TaskState::Running | TaskState::Reviewing
+                )
+            })
+            .count(),
+        Err(_) => 0,
+    }
+}
+
+/// Emit [`Event::RunnerState`] only when the status text changes.
+fn publish_runner_status(
+    count: usize,
+    in_flight: &AtomicUsize,
+    last_status: &mut Option<String>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    in_flight.store(count, Ordering::Relaxed);
+    let message = runner_status_message(count);
+    if last_status.as_ref() == Some(&message) {
+        return;
+    }
+    *last_status = Some(message.clone());
+    emit(
+        event_tx,
+        waker,
+        Event::RunnerState {
+            running: true,
+            message,
+        },
+    );
+}
+
+/// Drop agents that are not logged in. Reports each skip through [`Event::Error`].
+async fn filter_logged_in_agents(
+    agents: Vec<RunnerAgent>,
+    cancel: &CancellationToken,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<Vec<RunnerAgent>, String> {
+    let mut kept = Vec::new();
+    for agent in agents {
+        if cancel.is_cancelled() {
+            return Err("runner stopped while checking logins".into());
+        }
+        let status = driver::check_login(
+            agent.provider.as_ref(),
+            &agent.context,
+            LOGIN_CHECK_TIMEOUT,
+            cancel.child_token(),
+        )
+        .await;
+        match status {
+            Ok(LoginStatus::LoggedIn) => kept.push(agent),
+            Ok(LoginStatus::LoggedOut) => emit(
+                event_tx,
+                waker,
+                Event::Error(format!(
+                    "Skipping {}: logged out (check login from the agents panel)",
+                    agent.id
+                )),
+            ),
+            Ok(LoginStatus::Unknown { reason }) => emit(
+                event_tx,
+                waker,
+                Event::Error(format!("Skipping {}: login unknown ({reason})", agent.id)),
+            ),
+            Err(err) => emit(
+                event_tx,
+                waker,
+                Event::Error(format!("Skipping {}: {err}", agent.id)),
+            ),
+        }
+    }
+    Ok(kept)
+}
+
+/// Build runner agents from the store without blocking on login checks (M5.2b).
 fn build_runner_agents(
     store: &Store,
     app: &AppDirs,
     providers: &ProviderFactory,
-    runtime: &tokio::runtime::Runtime,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Vec<RunnerAgent>, String> {
     let records = store.agents().map_err(|e| e.to_string())?;
     let mut agents = Vec::new();
@@ -908,45 +1052,6 @@ fn build_runner_agents(
                 continue;
             }
         };
-        let status = runtime.block_on(async {
-            driver::check_login(
-                provider.as_ref(),
-                &context,
-                LOGIN_CHECK_TIMEOUT,
-                CancellationToken::new(),
-            )
-            .await
-        });
-        match status {
-            Ok(LoginStatus::LoggedIn) => {}
-            Ok(LoginStatus::LoggedOut) => {
-                emit(
-                    event_tx,
-                    waker,
-                    Event::Error(format!(
-                        "Skipping {}: logged out (check login from the agents panel)",
-                        record.id
-                    )),
-                );
-                continue;
-            }
-            Ok(LoginStatus::Unknown { reason }) => {
-                emit(
-                    event_tx,
-                    waker,
-                    Event::Error(format!("Skipping {}: login unknown ({reason})", record.id)),
-                );
-                continue;
-            }
-            Err(err) => {
-                emit(
-                    event_tx,
-                    waker,
-                    Event::Error(format!("Skipping {}: {err}", record.id)),
-                );
-                continue;
-            }
-        }
         agents.push(RunnerAgent {
             id: record.id.clone(),
             provider,
@@ -982,7 +1087,7 @@ fn submit_task(
     prompt: &str,
     last_snapshot: &mut Option<Snapshot>,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     match store.add_task(prompt) {
         Ok(record) => {
@@ -1000,7 +1105,7 @@ fn add_agent(
     args: AddAgentArgs,
     last_snapshot: &mut Option<Snapshot>,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let id = match AgentId::new(args.id.clone()) {
         Ok(id) => id,
@@ -1101,7 +1206,7 @@ fn remove_agent(
     id_raw: &str,
     last_snapshot: &mut Option<Snapshot>,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let id = match AgentId::new(id_raw.to_owned()) {
         Ok(id) => id,
@@ -1146,7 +1251,7 @@ fn set_orchestrator(
     id_raw: Option<&str>,
     last_snapshot: &mut Option<Snapshot>,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let id = match id_raw {
         None => None,
@@ -1172,7 +1277,7 @@ fn check_login(
     runtime: &tokio::runtime::Runtime,
     id_raw: &str,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let id = match AgentId::new(id_raw.to_owned()) {
         Ok(id) => id,
@@ -1263,7 +1368,7 @@ fn push_snapshot_if_changed(
     store: &Store,
     last_snapshot: &mut Option<Snapshot>,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let snapshot = match build_snapshot(store) {
         Ok(snapshot) => snapshot,
@@ -1329,9 +1434,9 @@ fn agent_output_from_store(store: &Store) -> Result<BTreeMap<String, Vec<EventRo
     Ok(by_agent)
 }
 
-fn emit(event_tx: &Sender<Event>, waker: &dyn Fn(), event: Event) {
+fn emit(event_tx: &Sender<Event>, waker: &Arc<dyn Fn() + Send + Sync>, event: Event) {
     if event_tx.send(event).is_ok() {
-        waker();
+        (waker.as_ref())();
     }
 }
 
@@ -2006,10 +2111,10 @@ mod tests {
             .unwrap();
 
         let mut saw_running = false;
-        let mut saw_stopped = false;
+        let mut saw_idle = false;
         let mut merged: Option<Snapshot> = None;
         let deadline = Instant::now() + Duration::from_secs(90);
-        while Instant::now() < deadline && !(saw_running && saw_stopped) {
+        while Instant::now() < deadline && !(saw_running && merged.is_some() && saw_idle) {
             while let Some(event) = handle.try_recv() {
                 match event {
                     Event::RunnerState {
@@ -2017,14 +2122,20 @@ mod tests {
                         message,
                     } => {
                         assert!(
-                            message.contains("worker") || message.contains("running"),
+                            message.contains("worker")
+                                || message.contains("running")
+                                || message.contains("starting"),
                             "{message}"
                         );
                         saw_running = true;
+                        if message.contains("idle, waiting for tasks") {
+                            saw_idle = true;
+                        }
                     }
-                    Event::RunnerState { running: false, .. } => {
-                        saw_stopped = true;
-                    }
+                    Event::RunnerState {
+                        running: false,
+                        message,
+                    } => panic!("runner stopped early: {message}"),
                     Event::Snapshot(snapshot) => {
                         if snapshot.tasks.iter().any(|t| t.state == "merged") {
                             merged = Some(snapshot);
@@ -2037,8 +2148,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(saw_running, "expected RunnerState running=true");
-        assert!(saw_stopped, "expected RunnerState running=false");
-        // Catch a late Snapshot that raced the stop event.
+        assert!(saw_idle, "expected idle keepalive status after merge");
         while let Some(event) = handle.try_recv() {
             if let Event::Snapshot(snapshot) = event
                 && snapshot.tasks.iter().any(|t| t.state == "merged")
@@ -2047,7 +2157,6 @@ mod tests {
             }
         }
 
-        // The merged snapshot may have been emitted before the runner finished; refresh if needed.
         let snapshot = if let Some(snapshot) = merged {
             snapshot
         } else {
@@ -2087,6 +2196,11 @@ mod tests {
                 .trim(),
             "ok"
         );
+
+        handle.send(Command::StopRunner).unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+            matches!(e, Event::RunnerState { running: false, .. })
+        });
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2226,6 +2340,237 @@ mod tests {
             "task left running after StopRunner: {task:?}"
         );
 
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keepalive_picks_up_task_submitted_after_idle() {
+        let dir = temp_data_dir("keepalive");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--say", "keepalive-ok", "--write", "kept.txt=yes"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "keeper".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "keeper");
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo: repo.clone(),
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+
+        let _ = wait_for_timeout(&handle, Duration::from_secs(30), |e| {
+            matches!(
+                e,
+                Event::RunnerState {
+                    running: true,
+                    message,
+                } if message.contains("idle, waiting for tasks")
+            )
+        });
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::SubmitTask("!quick write kept.txt".into()))
+            .unwrap();
+        let _ = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)));
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut merged = false;
+        while Instant::now() < deadline && !merged {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::Snapshot(snapshot)
+                        if snapshot.tasks.iter().any(|t| t.state == "merged") =>
+                    {
+                        merged = true;
+                    }
+                    Event::RunnerState {
+                        running: false,
+                        message,
+                    } => panic!("runner stopped before merge: {message}"),
+                    Event::Error(msg) => panic!("unexpected error: {msg}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(merged, "expected late task to merge without a second Start");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("kept.txt"))
+                .unwrap()
+                .trim(),
+            "yes"
+        );
+
+        handle.send(Command::StopRunner).unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+            matches!(e, Event::RunnerState { running: false, .. })
+        });
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_runner_while_idle_ends_within_three_seconds() {
+        let dir = temp_data_dir("stop-idle");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "idle-agent".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "idle-agent");
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(30), |e| {
+            matches!(
+                e,
+                Event::RunnerState {
+                    running: true,
+                    message,
+                } if message.contains("idle, waiting for tasks")
+            )
+        });
+        let _ = drain(&handle);
+
+        let stop_started = Instant::now();
+        handle.send(Command::StopRunner).unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(3), |e| {
+            matches!(e, Event::RunnerState { running: false, .. })
+        });
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(3),
+            "StopRunner while idle took {:?}",
+            stop_started.elapsed()
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runner_state_idle_message_is_not_repeated() {
+        let dir = temp_data_dir("no-spam");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "quiet".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "quiet");
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+
+        let idle_msg = "running — idle, waiting for tasks";
+        let _ = wait_for_timeout(&handle, Duration::from_secs(30), |e| {
+            matches!(
+                e,
+                Event::RunnerState {
+                    running: true,
+                    message,
+                } if message == idle_msg
+            )
+        });
+
+        // Watch several idle poll intervals: the same idle text must not be re-emitted.
+        let mut idle_events = 0usize;
+        let deadline = Instant::now() + RUNNER_IDLE_POLL * 3 + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::RunnerState {
+                        running: true,
+                        message,
+                    } if message == idle_msg => {
+                        idle_events += 1;
+                    }
+                    Event::RunnerState {
+                        running: false,
+                        message,
+                    } => panic!("runner stopped: {message}"),
+                    Event::Error(msg) => panic!("unexpected error: {msg}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            idle_events, 0,
+            "idle RunnerState must not repeat when nothing changes"
+        );
+
+        handle.send(Command::StopRunner).unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+            matches!(e, Event::RunnerState { running: false, .. })
+        });
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

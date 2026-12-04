@@ -76,7 +76,8 @@ Legend: [x] done · [ ] open
 - [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
 - [x] M4.5 Review step for planned tasks: diff vs acceptance list
 - [x] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
-- [ ] M5.2b Login check off the engine thread (today it blocks other app commands up to 60 s)
+- [ ] M5.2b Login check off the engine thread (StartRunner login checks moved to the runner
+  thread in M5.4b; `CheckLogin` still `block_on`s on the engine thread up to 60 s)
 - [ ] M6.3b Start/stop `rojo serve` for a task's preview port from the CLI and the app (engine
   `PreviewServer` done; CLI/app commands left)
 - [x] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
@@ -100,7 +101,7 @@ Legend: [x] done · [ ] open
 - [x] M5.3 Task input + board
 - [x] M5.4 Live output per agent (run bar: start/stop the runner; output panel per agent; agent
   events are written as they arrive)
-- [ ] M5.4b Keep the runner alive while the app is open: it stops when the inbox is empty, so
+- [x] M5.4b Keep the runner alive while the app is open: it stops when the inbox is empty, so
   tasks typed after that wait for the next Start
 - [x] M5.5 Diff viewer
 - [x] M5.6 Event log (every dispatch, lock, merge, retry)
