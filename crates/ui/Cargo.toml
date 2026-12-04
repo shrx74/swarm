@@ -10,3 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+eframe = { version = "0.38.0", default-features = true }
+egui = { version = "0.38.0" }
+swarm-engine.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+swarm-core.workspace = true
