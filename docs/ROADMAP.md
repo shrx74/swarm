@@ -89,10 +89,10 @@ Legend: [x] done · [ ] open
   budget); with no retries left the task is held, not failed
 - [x] M4.9 agy adapter runs with `--mode accept-edits` (default mode denies even reads) and the
   agy worker prompt forbids shell commands: a denied command ends the turn
-- [ ] M4.3c Read-only planning. Done: each triage/plan/review runs in a disposable detached
-  checkout of the target (edits are logged and thrown away); Claude gets `dontAsk` + Read/Glob/Grep,
-  Codex `--sandbox read-only`. Left (needs you): one live run per provider to verify those flags
-  and the Codex strict schema (`$ref` with siblings); see docs/providers.md
+- [x] M4.3c Read-only planning. Each triage/plan/review runs in a disposable detached checkout of
+  the target (edits are logged and thrown away); Claude gets `dontAsk` + Read/Glob/Grep, Codex
+  `--sandbox read-only`. Verified live 2026-12-04; the live run found and fixed the Codex strict
+  schema (`$ref` with siblings). Codex read-only on resume is still unverified live.
 - [x] M4.3d Reuse orchestrator checkouts (a small pool, reset and cleaned between questions;
   removed when the runner stops; leftovers of a crashed Swarm process removed on next start)
 - [x] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
