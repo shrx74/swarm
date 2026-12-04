@@ -6,6 +6,15 @@ use swarm_engine::{EventRow, TaskRow};
 use crate::events;
 use crate::truncate_chars;
 
+/// User action from the board that the app shell should handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardAction {
+    /// Selection changed (or was cleared).
+    Select(Option<TaskId>),
+    /// Explicit Diff button for a task (also selects it).
+    LoadDiff(TaskId),
+}
+
 /// Board columns in display order.
 pub const BOARD_STATES: &[&str] = &["queued", "running", "reviewing", "held", "failed", "merged"];
 
@@ -31,8 +40,13 @@ pub fn group_tasks_by_state(tasks: &[TaskRow]) -> Vec<(String, Vec<TaskRow>)> {
     groups
 }
 
-/// Draw the horizontal board of state columns.
-pub fn show_board(ui: &mut egui::Ui, tasks: &[TaskRow], selected: &mut Option<TaskId>) {
+/// Draw the horizontal board of state columns. Returns the last action this frame, if any.
+pub fn show_board(
+    ui: &mut egui::Ui,
+    tasks: &[TaskRow],
+    selected: &mut Option<TaskId>,
+) -> Option<BoardAction> {
+    let mut action = None;
     let groups = group_tasks_by_state(tasks);
     let n = groups.len().max(1);
     ui.columns(n, |cols| {
@@ -46,15 +60,22 @@ pub fn show_board(ui: &mut egui::Ui, tasks: &[TaskRow], selected: &mut Option<Ta
                         ui.weak("—");
                     }
                     for task in column_tasks {
-                        show_card(ui, task, selected);
+                        if let Some(next) = show_card(ui, task, selected) {
+                            action = Some(next);
+                        }
                         ui.add_space(6.0);
                     }
                 });
         }
     });
+    action
 }
 
-fn show_card(ui: &mut egui::Ui, task: &TaskRow, selected: &mut Option<TaskId>) {
+fn show_card(
+    ui: &mut egui::Ui,
+    task: &TaskRow,
+    selected: &mut Option<TaskId>,
+) -> Option<BoardAction> {
     let is_selected = selected.as_ref() == Some(&task.id);
     let prompt = truncate_chars(&task.prompt, CARD_PROMPT_CHARS);
     let mut text = format!("#{}  {prompt}", task.id.0);
@@ -67,13 +88,26 @@ fn show_card(ui: &mut egui::Ui, task: &TaskRow, selected: &mut Option<TaskId>) {
         text.push_str(&format!("\n{}", truncate_chars(reason, CARD_PROMPT_CHARS)));
     }
 
+    let mut action = None;
     let response = ui.add_sized(
         [ui.available_width(), 0.0],
         egui::Button::selectable(is_selected, text).wrap(),
     );
     if response.clicked() {
-        *selected = if is_selected { None } else { Some(task.id) };
+        if is_selected {
+            *selected = None;
+            action = Some(BoardAction::Select(None));
+        } else {
+            *selected = Some(task.id);
+            action = Some(BoardAction::Select(Some(task.id)));
+        }
     }
+    let diff_clicked = ui.horizontal(|ui| ui.small_button("Diff").clicked()).inner;
+    if diff_clicked {
+        *selected = Some(task.id);
+        action = Some(BoardAction::LoadDiff(task.id));
+    }
+    action
 }
 
 /// Side panel: selected task details and that task's events.

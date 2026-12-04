@@ -1,4 +1,4 @@
-//! M1.6: the provider driver, end to end with `fake-agent` through `FakeProvider`.
+//! The provider driver, end to end with `fake-agent`.
 
 // Test-only file: helpers may panic on unexpected results.
 #![allow(
@@ -15,7 +15,9 @@ use swarm_core::{AgentId, SessionId, Timestamp};
 use swarm_platform::process::ProcessSpec;
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::{self, AgentContext, ProviderError};
-use swarm_providers::{AgentEvent, LoginStatus, Provider, RunRequest, RunStatus, Usage};
+use swarm_providers::{
+    AgentEvent, AntigravityProvider, LoginStatus, Provider, RunRequest, RunStatus, Usage,
+};
 use swarm_testkit::FakeProvider;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -272,6 +274,27 @@ async fn login_check_follows_the_profile() {
     assert!(outcome.success());
 
     assert_eq!(check().await.unwrap(), LoginStatus::LoggedIn);
+}
+
+#[tokio::test]
+async fn headroom_check_uses_the_antigravity_status_command() {
+    let s = setup("headroom", &[]);
+    let mut ctx = s.ctx;
+    ctx.launch.prefix_args.extend([
+        "--usage-json".into(),
+        r#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"remaining_fraction":0.25}]}]}}}"#
+            .into(),
+    ]);
+
+    let headroom = driver::check_headroom(
+        &AntigravityProvider::default(),
+        &ctx,
+        Duration::from_secs(30),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(headroom, Some(250));
 }
 
 async fn login_of(s: &Setup) -> LoginStatus {

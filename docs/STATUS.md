@@ -96,12 +96,23 @@ _Last updated: 2026-12-04_
   review reasons (`max_retries`, default 2; counted from `retry` events, so a restart keeps the
   count), then the task is held. A task keeps its locks until it merges, fails, is held or
   re-queued. Agent output is written to the event log as it arrives.
-- **M3.4b** `pick` breaks ties by usage headroom (known beats unknown). No provider fills it in
-  yet (M3.4c).
+- **M3.4b** `pick` breaks ties by usage headroom (known beats unknown).
+- **M3.4c** `driver::check_headroom` reads Antigravity's tightest quota bucket from
+  `agy usage --json` (permille); the runner refreshes it per agent every 10 minutes in the
+  background and `pick` prefers the agent with the most left. Other providers report unknown.
+- **M4.7** Safety net for simple tasks: a branch that changes a file another running task owns
+  is held; more than `simple_file_limit` (20) changed files → the orchestrator reviews it against
+  the task text, or it is held when no orchestrator is free.
+- **M6.3b (engine)** `preview::PreviewServer` starts `rojo serve` for a task's preview port
+  through `platform::process`, keeps its last 50 output lines, and stops it (also on drop).
+  CLI/app commands are still to do.
 - **M3.7** `crates/engine/tests/parallel.rs`: several tasks on several fake agents, cap 2 on one
   agent, overlapping globs and `studio` serialised, rate-limit failover, cancel stops all runs.
 - **M5.4** App run bar (start/stop the runner on its own thread) and a live output panel per
   agent.
+- **M5.5** Diff viewer: `Command::LoadDiff` → `Event::Diff` (`DiffBody::Text` /
+  `Unavailable`, capped at 2 MB); board selection / Diff button loads it; virtualised monospace
+  panel with coloured lines.
 - **M5.2** Agents panel: add / remove / make orchestrator / check login from the app (login
   itself still `swarm-cli agent login <id>`).
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.

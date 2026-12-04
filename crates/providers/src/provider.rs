@@ -126,6 +126,12 @@ pub trait Provider: Send + Sync {
     /// Interpret the login check's result.
     fn is_logged_in(&self, outcome: &ProcessOutcome, lines: &[OutputLine]) -> LoginStatus;
 
+    /// Remaining quota from login-check output in permille (0 = used up, 1000 = untouched),
+    /// or `None` when the provider does not report usable quota.
+    fn headroom(&self, _status_output: &[OutputLine]) -> Option<u16> {
+        None
+    }
+
     /// How to invoke the CLI for `request` (new run or resume).
     fn run(&self, request: &RunRequest) -> Invocation;
 

@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use swarm_git::{
-    CommitOutcome, GitError, MergePreview, branch_diff, changed_paths, commit_all, preview_merge,
+    CommitOutcome, GitError, MergePreview, branch_changed_paths, branch_diff, changed_paths,
+    commit_all, preview_merge,
 };
 use swarm_platform::process::{self, ProcessSpec};
 use tokio_util::sync::CancellationToken;
@@ -209,5 +210,9 @@ async fn branch_diff_shows_only_the_branch_work_since_it_left_main() {
         branch_diff(std::path::Path::new("relative"), "main")
             .await
             .is_err()
+    );
+    assert_eq!(
+        branch_changed_paths(&repo, "main").await.unwrap(),
+        ["shop.luau"]
     );
 }

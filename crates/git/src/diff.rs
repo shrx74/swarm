@@ -65,6 +65,35 @@ pub async fn branch_diff(worktree: &Path, base: &str) -> Result<String, GitError
     .await
 }
 
+/// Paths changed on the worktree's branch since it left `base` (`git diff --name-only
+/// base...HEAD`), forward slashes, without Swarm's scratch files.
+pub async fn branch_changed_paths(worktree: &Path, base: &str) -> Result<Vec<String>, GitError> {
+    if !worktree.is_absolute() {
+        return Err(GitError::NotAbsolute(worktree.to_path_buf()));
+    }
+    let text = git(
+        worktree,
+        &[
+            "-c".into(),
+            "core.quotePath=false".into(),
+            "diff".into(),
+            "--name-only".into(),
+            "--no-renames".into(),
+            format!("{base}...HEAD").into(),
+        ]
+        .into_iter()
+        .chain(pathspec_without_scratch())
+        .collect::<Vec<_>>(),
+    )
+    .await?;
+    Ok(text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Paths relative to `worktree` as [`PathBuf`]s (still relative; callers join if needed).
 pub async fn changed_path_bufs(worktree: &Path) -> Result<Vec<PathBuf>, GitError> {
     Ok(changed_paths(worktree)

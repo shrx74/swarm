@@ -116,6 +116,7 @@ fn config(s: &Setup) -> RunnerConfig {
         run_timeout: Duration::from_secs(60),
         orchestrator_timeout: Duration::from_secs(30),
         max_retries: 2,
+        simple_file_limit: 20,
     }
 }
 

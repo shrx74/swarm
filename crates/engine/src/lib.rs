@@ -37,13 +37,16 @@ pub use prompts::{
     render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
 };
 pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
-pub use runner::{DEFAULT_MAX_RETRIES, Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport};
+pub use runner::{
+    DEFAULT_MAX_RETRIES, DEFAULT_SIMPLE_FILE_LIMIT, Runner, RunnerAgent, RunnerConfig, RunnerError,
+    StepReport,
+};
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 pub use service::{
-    AGENT_OUTPUT_KINDS, AGENT_OUTPUT_LIMIT, AgentRow, Command, DEFAULT_ORCHESTRATOR_TIMEOUT,
-    DEFAULT_RUN_TIMEOUT, EngineHandle, EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT,
-    ProviderFactory, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError,
-    Snapshot, TaskRow,
+    AGENT_OUTPUT_KINDS, AGENT_OUTPUT_LIMIT, AgentRow, Command, DEFAULT_DIFF_TARGET,
+    DEFAULT_ORCHESTRATOR_TIMEOUT, DEFAULT_RUN_TIMEOUT, DIFF_TEXT_CAP, DiffBody, EngineHandle,
+    EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT, ProviderFactory, SHUTDOWN_TIMEOUT,
+    SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError, Snapshot, TaskRow,
 };
 
 /// Architectural layer of this crate (used by layering tests).

@@ -12,7 +12,9 @@ mod run;
 mod worktree;
 
 pub use commit::{CommitOutcome, commit_all};
-pub use diff::{SWARM_SCRATCH_FILES, branch_diff, changed_path_bufs, changed_paths};
+pub use diff::{
+    SWARM_SCRATCH_FILES, branch_changed_paths, branch_diff, changed_path_bufs, changed_paths,
+};
 pub use merge::{
     FastForwardOutcome, RebaseOutcome, delete_merged_branch, discard_task_branch, fast_forward,
     rebase_onto, rev_parse,

@@ -55,8 +55,8 @@ Legend: [x] done · [ ] open
 - [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
 - [x] M3.4b Prefer the agent with the most headroom in `pick` (`AgentSlot.headroom`, permille;
   known beats unknown; tie-break after running count)
-- [ ] M3.4c Fill in headroom: `agy usage --json` quota, and an estimate from M3.4 totals for the
-  others (today every agent's headroom is unknown, so the tie-break never fires)
+- [x] M3.4c Read headroom from `agy usage --json`. Other providers report unknown quota.
+  The runner reads it in the background every 10 minutes per agent (`HEADROOM_REFRESH`).
 - [x] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent (attempt is
   discarded; resuming it on the same agent after reset is M6.5 / M4.6)
 - [x] M3.6 `swarm-cli watch`: live board of all tasks and agents (`--once` for plain output)
@@ -74,7 +74,8 @@ Legend: [x] done · [ ] open
 - [x] M4.5 Review step for planned tasks: diff vs acceptance list
 - [x] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
 - [ ] M5.2b Login check off the engine thread (today it blocks other app commands up to 60 s)
-- [ ] M6.3b Start/stop `rojo serve` for a task's preview port from the CLI and the app
+- [ ] M6.3b Start/stop `rojo serve` for a task's preview port from the CLI and the app (engine
+  `PreviewServer` done; CLI/app commands left)
 - [x] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
 - [ ] M4.6b Retry a worker run that itself failed (non-zero exit, timeout) and checks that fail
   only after the merge-queue rebase (today both end `failed`); skip the second check run when
@@ -85,7 +86,8 @@ Legend: [x] done · [ ] open
   (today `CliOrchestrator` runs in the folder it is given, with the worker permissions). Verify the
   Codex strict schema (`$ref` with siblings) in one live run
 - [x] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
-- [ ] M4.7 Safety net for "simple" tasks that touch too many files or locked files
+- [x] M4.7 Safety net for "simple" tasks that touch too many files or locked files (files another
+  running task owns → held; more than `simple_file_limit` (20) → orchestrator review, else held)
 - [x] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
 
 ## M5 — Desktop app (egui)
@@ -96,7 +98,7 @@ Legend: [x] done · [ ] open
   events are written as they arrive)
 - [ ] M5.4b Keep the runner alive while the app is open: it stops when the inbox is empty, so
   tasks typed after that wait for the next Start
-- [ ] M5.5 Diff viewer
+- [x] M5.5 Diff viewer
 - [x] M5.6 Event log (every dispatch, lock, merge, retry)
 
 ## M6 — Roblox and polish

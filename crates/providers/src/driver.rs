@@ -96,9 +96,7 @@ pub async fn check_login(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<LoginStatus, ProviderError> {
-    let spec = base_spec(provider, ctx, provider.login_check_command(), timeout)
-        .cwd(ctx.profile.dir.clone());
-    let (outcome, lines) = process::run_collect(spec, cancel).await?;
+    let (outcome, lines) = run_status_check(provider, ctx, timeout, cancel).await?;
     Ok(match outcome.end {
         EndReason::TimedOut => LoginStatus::Unknown {
             reason: "login check timed out".into(),
@@ -108,6 +106,33 @@ pub async fn check_login(
         },
         EndReason::Exited => provider.is_logged_in(&outcome, &lines),
     })
+}
+
+/// Read remaining quota in permille using the provider's login-status command.
+/// Returns `None` when the command does not complete successfully or quota is unknown.
+pub async fn check_headroom(
+    provider: &dyn Provider,
+    ctx: &AgentContext,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Option<u16>, ProviderError> {
+    let (outcome, lines) = run_status_check(provider, ctx, timeout, cancel).await?;
+    Ok(if outcome.success() {
+        provider.headroom(&lines)
+    } else {
+        None
+    })
+}
+
+async fn run_status_check(
+    provider: &dyn Provider,
+    ctx: &AgentContext,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(ProcessOutcome, Vec<OutputLine>), ProcessError> {
+    let spec = base_spec(provider, ctx, provider.login_check_command(), timeout)
+        .cwd(ctx.profile.dir.clone());
+    process::run_collect(spec, cancel).await
 }
 
 /// A provider login running in a pseudo-terminal: show `output` in a terminal view, send the
