@@ -127,7 +127,7 @@ Without `--profile`, Swarm merges without running project checks. `swarm-cli run
 
 ### From the desktop app
 
-Fill in the **Run** bar at the top of the window (`repo`, `target`, optional `profile`, optional `worktrees`) and click **Start**. Click **Stop** to cancel. Note that the runner stops once the inbox is empty, so tasks submitted afterwards wait until you click **Start** again.
+Fill in the **Run** bar at the top of the window (`repo`, `target`, optional `profile`, optional `worktrees`) and click **Start**. The runner stays alive while started — showing `running — idle, waiting for tasks` when the inbox is empty and `running — N in flight` while work is active — so tasks submitted later start automatically without clicking **Start** again. Click **Stop** to cancel.
 
 ### Task states
 
@@ -139,35 +139,38 @@ Every task moves through six states:
 | `running` | An agent is working in its worktree, or a planned parent task has subtasks in flight. |
 | `reviewing` | Worker finished and Swarm committed its changes; waiting on checks, orchestrator review, or the merge queue. |
 | `merged` | Rebased onto `target`, checks passed, fast-forwarded into `target`, worktree and branch removed. |
-| `held` | Paused for human review or intervention; worktree and branch are kept. |
-| `failed` | Stopped because of an error, timeout, cancellation, or failed merge-queue checks; worktree is kept if created. |
+| `held` | Paused for human review or intervention (or briefly held while a retry is queued); worktree and branch are kept. |
+| `failed` | Stopped because of an error, cancellation, failed merge-queue checks, or being discarded; worktree is kept unless discarded. |
 
 ### Event log kinds
 
 Every decision and side effect is recorded in the event log:
 
 - `triage` — task classified as `simple` or `multi` (by override or orchestrator).
-- `plan` — orchestrator created subtasks for a `multi` task, or closed the parent once all subtasks merged.
+- `plan` — orchestrator created subtasks for a `multi` task, reopened a held parent, or closed it once all subtasks merged.
 - `wait` — a ready task or retry is waiting (lock held, no free agent, or rate-limited agent/orchestrator).
 - `dispatch` — task started on an agent.
-- `worktree` — worktree created (shows branch and path) or removed after merge.
+- `worktree` — worktree created (shows branch and path) or removed after merge or recovery.
 - `lock` / `unlock` — `git worktree lock` acquired before a run and released after.
 - `text`, `tool`, `warning`, `error` — live agent output, tool calls, stderr/warnings, and errors.
 - `usage` — token counts and estimated cost recorded from the run's final event.
 - `finished` — agent process ended (success, failed, timed out, cancelled, or rate limited).
+- `run_failed` — worker exited non-zero or timed out during `run`; held so the runner can send it back while retries remain.
 - `diff` — number of changed paths in the worktree after a run.
-- `ownership` — stray files detected outside `owns` (or `.git` / lock files); task held.
+- `ownership` — stray files detected outside `owns` (or `.git` / lock files); held and sent back if retries remain.
 - `commit` — Swarm committed the worktree changes onto the task branch.
 - `review` — verification verdict (project checks and, for subtasks, orchestrator review): approved or rejected for retry.
-- `retry` — rejected task sent back to the same agent, resuming its session when recorded.
+- `retry` — rejected, failed, timed-out, or stray-edit task sent back to the same agent, resuming its session when recorded (default `2` retries).
 - `safety` — simple-task safety net held the task.
-- `hold` — task moved to `held` (retries exhausted, rebase conflict, dirty main checkout, or a failed/held subtask).
+- `hold` — task held (`sending it back` when a retry is queued, `no retries left` when retries are exhausted, rebase conflict, dirty main checkout, or a failed/held subtask).
 - `merge` — merge queue started, retried after `target` moved, or finished fast-forwarding.
 - `rebase` — task branch rebased onto the latest `target`.
-- `checks` — project checks passed in the merge queue.
-- `branch` — task branch deleted after merge.
-- `rate_limit` / `requeue` — agent hit a usage limit; attempt discarded and task returned to `queued`.
+- `checks` — project checks passed in the merge queue, or were skipped (`checks already passed`) when `target` did not move since verification.
+- `branch` — task branch deleted after merge or cleanup.
+- `rate_limit` / `requeue` — agent hit a usage limit (attempt discarded and task returned to `queued`), or you requeued a held/failed task.
+- `accept` / `discard` — you accepted a held result for verification and merge, or discarded a held/failed attempt.
 - `cancel` — task cancelled before starting or running process tree killed.
+- `preview` — `task preview` started or stopped serving a worktree.
 - `conflict_warning` / `conflict_cleared` — merge-preview conflict found or cleared by `task conflicts`.
 
 ## 6. When a task is held or failed
@@ -180,24 +183,37 @@ swarm-cli task list --json
 
 Common reasons:
 
-- **Stray files (`ownership`):** the agent edited a path outside its subtask's `owns` globs, or touched `.git` or a lock file (`Cargo.lock`, `package-lock.json`, etc.).
+- **Stray files (`ownership`):** the agent edited a path outside its subtask's `owns` globs, or touched `.git` or a lock file (`Cargo.lock`, `package-lock.json`, etc.). The runner asks the agent to revert those files (up to 2 retries) before leaving the task held.
+- **Worker crash or timeout (`run_failed`):** the agent exited non-zero or hit `--timeout-mins`. The runner sends the failure output back to the same agent (up to 2 retries) before leaving the task held; one-shot `task run` moves straight to `failed`.
 - **Safety net (`safety`):** a simple task changed a file owned by another running task, or changed more than 20 files and either no orchestrator was free or the orchestrator rejected the diff.
-- **Retries used up (`hold`):** project checks or orchestrator review still failed after 2 retries.
+- **Retries used up (`hold`):** project checks, orchestrator review, stray-file cleanup, or worker crashes/timeouts still failed after 2 retries (`no retries left`).
 - **Conflicts or dirty main checkout (`hold`):** rebasing onto `main` conflicted, the main checkout was on the wrong branch or had tracked changes, or `main` kept moving past 3 rebases.
-- **Checks failed (`failed`):** project checks failed during the merge queue; the tail of the check output is saved in `last_output`.
-- **Worker error / timeout / cancel (`failed`):** the agent exited non-zero, hit `--timeout-mins`, or was cancelled.
+- **Checks failed after rebase (`failed`):** project checks failed in the merge queue after rebasing onto a moved `target`; the tail of the check output is saved in `last_output`.
+- **Cancelled or discarded (`failed`):** the task was cancelled, or you discarded its attempt.
 
-### What you can do today
+### Recovering or cancelling a task
 
-- Cancel a `queued` or `running` task:
-  ```powershell
-  swarm-cli task cancel t7
-  ```
-- Merge a task that is in `reviewing` (for example after `swarm-cli task run`):
+<!-- verify against main.rs once M2.10 CLI lands -->
+For a `held` or `failed` task, you can recover or clean it up from the CLI or with the **Requeue**, **Accept**, and **Discard** buttons in the desktop app (for a planned task with subtasks, act on the subtasks — requeuing or accepting a held subtask puts its held parent back to `running`):
+
+```powershell
+swarm-cli task requeue t7 --repo C:\path\to\my-game
+swarm-cli task accept t7
+swarm-cli task discard t7 --repo C:\path\to\my-game --yes
+```
+
+- **Requeue:** removes the worktree and branch and puts a `held` task back in `queued`. Because a `failed` task keeps its record as it ended, requeuing a failed top-level task submits it again as a new task with the same prompt.
+- **Accept:** moves a `held` task's result on to verification and merge as it is. The simple-task safety net is skipped for an accepted result, while project checks (and orchestrator review for subtasks) still run.
+- **Discard:** removes the worktree and branch and leaves the task `failed`.
+
+Other task actions:
+
+- Cancel a `queued` or `running` task: `swarm-cli task cancel t7`
+- Merge a task in `reviewing` (for example after `swarm-cli task run`):
   ```powershell
   swarm-cli task merge t7 --repo C:\path\to\my-game --profile profiles\roblox.toml
   ```
-- Inspect or finish a `held` or `failed` task by hand: there is no CLI or UI command yet to unhold, re-queue, or discard a held/failed task (`task merge` only accepts `reviewing`). Open its worktree under `C:\swarm-wt\<task-id>` (check the `worktree` event for the exact path and branch), inspect with `git status` / `git diff`, fix or merge manually if you want the changes, then clean up with `git worktree remove` and `git branch -D`.
+- Inspect a kept worktree directly under `C:\swarm-wt\<task-id>` (check the `worktree` event for the exact path and branch) with `git status` / `git diff` if you want to look before accepting or discarding.
 
 ## 7. Watching progress
 
@@ -226,7 +242,21 @@ Pass `--json` for machine-readable output.
 - **Output panel:** per-agent live stream (`text`, `tool`, `warning`, `error`, `rate_limit`), with one tab per agent.
 - **Event log:** newest-first log with filters by event kind and by the selected task.
 
-## 8. Limits and gotchas
+## 8. Preview a task in Studio before it merges
+
+While a task's worktree is still on disk (for example while it is `reviewing` or `held`), you can serve it to a separate Roblox Studio place on its own localhost port (see [docs/roblox.md](roblox.md)):
+
+```powershell
+swarm-cli task preview t7
+```
+
+Connect the Rojo plugin in a separate Studio place to the printed `localhost` port, then press `Ctrl+C` to stop the server and remove the temporary `.swarm-preview.project.json`. Optional flags:
+
+- `--port <PORT>` — localhost port (defaults to a free port from the preview pool).
+- `--project <FILE>` — project file relative to the task worktree (default `default.project.json`).
+- `--rojo <PROGRAM>` — Rojo executable name or path (default `rojo`).
+
+## 9. Limits and gotchas
 
 - **Per-account concurrency cap:** default is `1`. Running two tasks at once on the same subscription login shares one usage limit and hits rate limits sooner.
 - **Rate limits:** if a worker hits its provider's usage limit, Swarm marks the agent `RateLimited` (using the provider's reset time, or exponential backoff from 1 minute up to 1 hour), discards the attempt's worktree and branch, and re-queues the task for another agent. If the orchestrator hits its limit, triage, planning, and review wait.
@@ -234,8 +264,7 @@ Pass `--json` for machine-readable output.
 - **Codex sandbox:** Codex runs with `workspace-write`, which cannot write to the main repo's `.git/worktrees/` index, so Codex workers cannot run `git add` or `git commit`. Swarm makes the commit itself.
 - **Windows worktrees and antivirus:** worktrees live on a short path (`C:\swarm-wt\<task-id>`). **Never create junctions or symlinks to shared folders between worktrees** — removing a worktree on Windows can follow a junction and delete files in the main repo. Antivirus and search indexers can briefly lock files during cleanup; Swarm retries deletes with backoff and logs any failure.
 - **Known current rough edges:**
-  - The app's runner stops when the inbox drains (re-click **Start** for later tasks).
-  - Clicking **Check** on an agent's login in the app can block other app commands for up to 60 seconds.
-  - Conflict previews (`task conflicts`) are one-shot today rather than running periodically in the background.
-  - Simple tasks with a profile run project checks twice (once during verification, once in the merge queue), and worker process failures are not automatically retried yet.
-  - Per-task Rojo preview ports are implemented in the engine but not wired into CLI/app commands yet.
+  - Clicking **Check** on an agent's login in the app (`CheckLogin`) can block other app commands for up to 60 seconds.
+  - Conflict previews (`task conflicts`) are one-shot rather than running periodically in the background.
+  - Project checks that fail only after the merge-queue rebase are not automatically retried (the task ends `failed`).
+  - Task previews are CLI-only (`swarm-cli task preview`); an app button is not wired yet.
