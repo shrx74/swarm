@@ -63,6 +63,19 @@ _Last updated: 2026-12-04_
   thread that owns the store; the UI only sends commands and drains events. Shows agents, the
   task board and a task box. Not yet checked with a live window in CI.
 
+- **M4.2 / M4.3b** `engine::orchestrator`: `!quick` / `!plan` skip triage; otherwise one call
+  answered with exactly `simple` or `multi` (re-asked once). Plans: JSON per
+  `plan_json_schema`, validated by `parse_plan`, re-asked once in the same conversation with the
+  problems, then `InvalidPlan`. Structured output first, else a JSON final message (Cursor).
+  Codex gets a strict schema (`codex::strict_schema`). Not yet called from the task loop (M4.2b).
+- **M4.9** `Provider::allows_shell_commands` (false for agy); worker prompts then forbid commands.
+- **M6.1** `profiles/roblox.toml`: `selene src`, `stylua --check src`,
+  `rojo build default.project.json --output .swarm-check.rbxl` (ignore that file in the game
+  repo); guide in `docs/roblox.md`.
+- **M5.3 / M5.6** Desktop app: board with six state columns, task details, task input
+  (Enter submits, Shift+Enter new line), event log with filters, error banner. The engine thread
+  refreshes every second and only sends changed snapshots. No live window checked yet.
+
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
