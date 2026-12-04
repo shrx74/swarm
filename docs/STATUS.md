@@ -12,7 +12,7 @@ provider, Rojo or Studio run.
 
 - Nothing needed your decision. No agent ran out of usage.
 - Still open: M5.2b (the app's login Check blocks other commands up to 60 s), M6.3c (Preview
-  button in the app), M6.4b (conflict scan on a timer), M4.3c (read-only planning), checks that
+  button in the app), M4.3c (read-only planning), checks that
   fail only after the merge-queue rebase are not retried.
 - `swarm-cli task preview` refuses to start while an old `.swarm-preview.project.json` is in
   the worktree (e.g. after a crash); delete it by hand.
@@ -96,7 +96,9 @@ provider, Rojo or Studio run.
 - **M6.4** `swarm-cli task conflicts --repo <path> [--target main] [--json]`: previews each
   running/reviewing task branch against the target and against each other with
   `git merge-tree --write-tree` (Git 2.38+; nothing checked out is touched). `ConflictWatch`
-  logs `conflict_warning` / `conflict_cleared` once per change. One-shot for now (M6.4b).
+  logs `conflict_warning` / `conflict_cleared` once per change.
+- **M6.4b** The runner scans active task branch tips in the background every two minutes and
+  records warnings and clearances in the event log.
 
 - **M4.2b** Run loop (`engine::runner`, `swarm-cli run --repo <path> [--profile <toml>]`):
   triage → simple tasks straight to a free agent, multi tasks planned into child tasks

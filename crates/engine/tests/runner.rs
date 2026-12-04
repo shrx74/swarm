@@ -113,6 +113,7 @@ fn config(s: &Setup) -> RunnerConfig {
         orchestrator_timeout: Duration::from_secs(30),
         max_retries: 2,
         simple_file_limit: 20,
+        conflict_scan_every: swarm_engine::DEFAULT_CONFLICT_SCAN_EVERY,
     }
 }
 
@@ -137,6 +138,117 @@ fn kinds(store: &Store, task: swarm_core::TaskId) -> Vec<(String, String)> {
         .into_iter()
         .map(|e| (e.kind, e.message))
         .collect()
+}
+
+#[tokio::test]
+async fn conflict_timer_warns_while_both_tasks_are_running() {
+    let s = setup("conflict-timer").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let a = store.add_task("!quick first edit").unwrap().id;
+    let b = store.add_task("!quick second edit").unwrap().id;
+    let agents = vec![
+        agent(
+            &s.app,
+            "w1",
+            &["--write", "shared.txt=first", "--sleep-ms", "120000"],
+        ),
+        agent(
+            &s.app,
+            "w2",
+            &["--write", "shared.txt=second", "--sleep-ms", "120000"],
+        ),
+    ];
+    let mut cfg = config(&s);
+    cfg.conflict_scan_every = Duration::from_millis(200);
+    cfg.run_timeout = Duration::from_secs(150);
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    let pair = format!("{a} and {b} conflict in: shared.txt");
+
+    let observe = async {
+        let observer = Store::open(&s.db).unwrap();
+        let paths = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let (Some(first), Some(second)) =
+                    (observer.task_run(a).unwrap(), observer.task_run(b).unwrap())
+                    && std::fs::read_to_string(first.worktree.join("shared.txt"))
+                        .as_deref()
+                        .ok()
+                        == Some("first")
+                    && std::fs::read_to_string(second.worktree.join("shared.txt"))
+                        .as_deref()
+                        .ok()
+                        == Some("second")
+                {
+                    break [first.worktree, second.worktree];
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("both fake agents should write their files");
+        // Merge previews use committed tips. Publish the fixture edits while the workers sleep.
+        for path in paths {
+            git(&path, &["add", "shared.txt"]).await;
+            git(&path, &["commit", "-m", "publish fixture edit"]).await;
+        }
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let board = observer.board_snapshot(100).unwrap();
+                if board.events.iter().any(|event| {
+                    event.kind == "conflict_warning"
+                        && event.task_id == Some(a)
+                        && event.message == pair
+                }) {
+                    for task in [a, b] {
+                        assert_eq!(
+                            board.tasks.iter().find(|row| row.id == task).unwrap().state,
+                            "running"
+                        );
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the timer should report the pair while both workers are still running");
+        // Release the sleeping workers via the normal per-task cancellation path.
+        for task in [a, b] {
+            assert!(observer.request_cancel(task).unwrap());
+        }
+    };
+    let (result, ()) = tokio::join!(runner.run_until_idle(&mut store), observe);
+    result.unwrap();
+
+    let log = kinds(&store, a);
+    assert_eq!(
+        log.iter()
+            .filter(|(kind, message)| kind == "conflict_warning" && message == &pair)
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|(kind, message)| kind == "conflict_cleared"
+                && message == &format!("Cleared: {pair}"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn conflict_timer_does_not_keep_an_empty_runner_alive() {
+    let s = setup("conflict-idle").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let mut cfg = config(&s);
+    // Always due, so an accidental idle scan would keep the join set busy.
+    cfg.conflict_scan_every = Duration::ZERO;
+    let mut runner = Runner::new(cfg, Vec::new(), None, CancellationToken::new()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), runner.run_until_idle(&mut store))
+        .await
+        .expect("an empty runner should return without spawning a scan")
+        .unwrap();
+    assert!(store.board_snapshot(100).unwrap().events.is_empty());
 }
 
 #[tokio::test]

@@ -112,6 +112,6 @@ Legend: [x] done · [ ] open
 - [x] M6.3b Start/stop `rojo serve` for a task's preview port (CLI; app button left as M6.3c)
 - [ ] M6.3c App button to start/stop a task's preview
 - [x] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
-- [ ] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
+- [x] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
 - [ ] M6.5 Rate-limit failover polish (reset times, backoff)
 - [ ] M6.6 Packaging and first real week of use on the game; collect pain points here

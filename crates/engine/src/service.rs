@@ -848,6 +848,7 @@ fn start_runner(
         orchestrator_timeout: DEFAULT_ORCHESTRATOR_TIMEOUT,
         max_retries: crate::runner::DEFAULT_MAX_RETRIES,
         simple_file_limit: crate::runner::DEFAULT_SIMPLE_FILE_LIMIT,
+        conflict_scan_every: crate::runner::DEFAULT_CONFLICT_SCAN_EVERY,
     };
     let cancel = CancellationToken::new();
     let child = cancel.child_token();
