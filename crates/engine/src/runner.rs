@@ -146,7 +146,17 @@ enum Done {
         task: TaskId,
         result: Verified,
     },
+    Headroom {
+        agent: AgentId,
+        headroom: Option<u16>,
+    },
 }
+
+/// How often each agent's usage headroom is read again (M3.4c).
+pub const HEADROOM_REFRESH: Duration = Duration::from_secs(10 * 60);
+
+/// Deadline for one headroom read.
+const HEADROOM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What verifying one finished run found.
 enum Verified {
@@ -181,6 +191,8 @@ pub struct Runner {
     approved: HashSet<TaskId>,
     /// Reviewing tasks waiting to go back to their agent, with the feedback.
     retries: HashMap<TaskId, String>,
+    /// Last known usage headroom per agent, and when it was asked for.
+    headroom: HashMap<AgentId, (Option<u16>, std::time::Instant)>,
     queue: Arc<MergeQueue>,
     worktrees: Arc<Worktrees>,
     cancel: CancellationToken,
@@ -208,15 +220,16 @@ impl Runner {
             active: HashSet::new(),
             approved: HashSet::new(),
             retries: HashMap::new(),
+            headroom: HashMap::new(),
             queue,
             worktrees,
             cancel,
         })
     }
 
-    /// Runs and merges still going.
+    /// Tasks with a run, verification or merge still going.
     pub fn in_flight(&self) -> usize {
-        self.work.len()
+        self.active.len()
     }
 
     /// Step until nothing is left to do: no runs or merges in flight and a step that changed
@@ -226,6 +239,9 @@ impl Runner {
             let report = self.step(store).await?;
             if self.cancel.is_cancelled() {
                 self.work.shutdown().await;
+                // Whatever was in flight was cancelled with the work set.
+                self.active.clear();
+                self.running.clear();
                 return Ok(());
             }
             if self.work.is_empty() && !report.did_something() {
@@ -254,6 +270,7 @@ impl Runner {
             self.finish(store, done, &mut report)?;
         }
         self.release_locks(store)?;
+        self.refresh_headroom();
         self.triage_new(store, &mut report).await?;
         self.plan_multi(store, &mut report).await?;
         self.start_ready(store, &mut report)?;
@@ -301,6 +318,11 @@ impl Runner {
                     fail_if_open(store, task, &format!("merge could not be recorded: {err}"))?;
                 }
                 report.finished.push(task);
+            }
+            Done::Headroom { agent, headroom } => {
+                if let Some(entry) = self.headroom.get_mut(&agent) {
+                    entry.0 = headroom;
+                }
             }
             Done::Verify { task, result } => {
                 self.active.remove(&task);
@@ -377,6 +399,40 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    /// Ask each agent's CLI for its usage headroom when the last answer is older than
+    /// [`HEADROOM_REFRESH`]. Runs in the background; the scheduler uses the last answer.
+    fn refresh_headroom(&mut self) {
+        let now = std::time::Instant::now();
+        for agent in &self.agents {
+            let due = self
+                .headroom
+                .get(&agent.id)
+                .is_none_or(|(_, asked)| now.duration_since(*asked) >= HEADROOM_REFRESH);
+            if !due {
+                continue;
+            }
+            let known = self.headroom.get(&agent.id).and_then(|(h, _)| *h);
+            self.headroom.insert(agent.id.clone(), (known, now));
+            let agent = agent.clone();
+            let cancel = self.cancel.clone();
+            self.work.spawn(async move {
+                let headroom = swarm_providers::driver::check_headroom(
+                    agent.provider.as_ref(),
+                    &agent.context,
+                    HEADROOM_TIMEOUT,
+                    cancel,
+                )
+                .await
+                .ok()
+                .flatten();
+                Done::Headroom {
+                    agent: agent.id,
+                    headroom,
+                }
+            });
+        }
     }
 
     /// Drop the locks of tasks that no longer run or wait to merge.
@@ -601,7 +657,7 @@ impl Runner {
                 state,
                 running_count: self.running.get(&agent.id).copied().unwrap_or(0),
                 concurrency_cap: agent.concurrency_cap.max(1),
-                headroom: headroom_of(store, &agent.id)?,
+                headroom: self.headroom.get(&agent.id).and_then(|(h, _)| *h),
             });
         }
         let picked = pick(&ready, &slots, &mut self.locks, now);
@@ -1160,12 +1216,6 @@ fn retries_used(store: &Store, task: TaskId) -> Result<u32, StoreError> {
         .filter(|e| e.kind == "retry")
         .count();
     Ok(u32::try_from(n).unwrap_or(u32::MAX))
-}
-
-/// Usage headroom for scheduling. Providers do not report quota headroom yet, so this is
-/// unknown for every agent (see `docs/ROADMAP.md`, M3.4c).
-fn headroom_of(_store: &Store, _agent: &AgentId) -> Result<Option<u16>, StoreError> {
-    Ok(None)
 }
 
 fn state_of(tasks: &[TaskRecord], id: TaskId) -> Option<&TaskState> {

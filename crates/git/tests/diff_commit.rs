@@ -211,4 +211,8 @@ async fn branch_diff_shows_only_the_branch_work_since_it_left_main() {
             .await
             .is_err()
     );
+    assert_eq!(
+        branch_changed_paths(&repo, "main").await.unwrap(),
+        ["shop.luau"]
+    );
 }
