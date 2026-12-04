@@ -74,7 +74,8 @@ Legend: [x] done · [ ] open
 - [x] M4.3b Structured-output call per provider + re-ask once on invalid. Check the generated
   schema against each CLI's rules (Codex `--output-schema` strict mode wants every property
   required and `additionalProperties: false`; optional fields may need `null` unions).
-- [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
+- [x] M4.4 Dependencies: shared contract subtask first, others wait for its merge (runner test
+  `a_planned_task_runs_its_subtasks_in_dependency_order_then_closes`)
 - [x] M4.5 Review step for planned tasks: diff vs acceptance list
 - [x] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
 - [x] M5.2b Login check off the engine thread (StartRunner login checks moved to the runner
@@ -109,7 +110,8 @@ Legend: [x] done · [ ] open
 
 ## M6 — Roblox and polish
 - [x] M6.1 Roblox profile: `selene`, `stylua --check`, `rojo build`
-- [ ] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time)
+- [x] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time): plan `resources`
+  go through the lock manager (parallel test `planned_tasks_serialize_overlapping_paths_and_shared_studio`)
 - [x] M6.3 Optional per-task Rojo preview port
 - [x] M6.3b Start/stop `rojo serve` for a task's preview port (CLI; app button left as M6.3c)
 - [x] M6.3c App button to start/stop a task's preview (engine reports whether the profile runs
