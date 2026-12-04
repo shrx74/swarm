@@ -286,7 +286,9 @@ impl Tracker {
             AgentEvent::SessionStarted { session_id } => {
                 self.session_id = Some(session_id.clone());
             }
-            AgentEvent::RateLimited { reset_at } => self.rate_limit = Some(*reset_at),
+            AgentEvent::RateLimited { reset_at } => {
+                self.rate_limit = Some(reset_at.or(self.rate_limit.flatten()));
+            }
             AgentEvent::Error { message } => self.last_error = Some(message.clone()),
             _ => {}
         }
@@ -308,7 +310,21 @@ impl Tracker {
         match process.end {
             EndReason::TimedOut => status = RunStatus::TimedOut,
             EndReason::Cancelled => status = RunStatus::Cancelled,
-            EndReason::Exited => {}
+            EndReason::Exited => {
+                if let Some(signaled_reset) = self.rate_limit {
+                    match &mut status {
+                        RunStatus::RateLimited { reset_at } => {
+                            *reset_at = reset_at.or(signaled_reset);
+                        }
+                        RunStatus::Failed { .. } => {
+                            status = RunStatus::RateLimited {
+                                reset_at: signaled_reset,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         let session_id = session_id.or_else(|| self.session_id.clone());
         let summary = RunSummary {

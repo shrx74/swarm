@@ -7,6 +7,8 @@
 //!   --write <PATH>=<TEXT>  write TEXT to PATH (relative to cwd); repeatable
 //!   --sleep-ms <N>         sleep N ms before finishing
 //!   --rate-limit           emit a rate-limit error event and exit 2
+//!   --rate-limit-at-ms <N> emit a rate limit with an absolute Unix millisecond reset time
+//!   --rate-limit-if <TEXT> emit a rate limit without a reset time if the prompt contains TEXT
 //!   --exit-code <N>        exit with code N (default 0)
 //!   --garbage              emit a non-JSON line first (parsers must cope)
 //!   --stdin-echo           read all of stdin and emit it as a `stdin` event
@@ -73,6 +75,8 @@ fn main() -> ExitCode {
     let mut writes: Vec<(String, String)> = Vec::new();
     let mut sleep_ms: u64 = 0;
     let mut rate_limit = false;
+    let mut rate_limit_at = None::<u64>;
+    let mut rate_limit_if = None;
     let mut exit_code: u8 = 0;
     let mut garbage = false;
     let mut stdin_echo = false;
@@ -135,6 +139,8 @@ fn main() -> ExitCode {
             }
             "--sleep-ms" => sleep_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--rate-limit" => rate_limit = true,
+            "--rate-limit-at-ms" => rate_limit_at = args.next().and_then(|v| v.parse().ok()),
+            "--rate-limit-if" => rate_limit_if = args.next(),
             "--exit-code" => exit_code = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--garbage" => garbage = true,
             "--stdin-echo" => stdin_echo = true,
@@ -312,6 +318,17 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     }
 
+    if let Some(at) = rate_limit_at {
+        emit(&format!(
+            "{{\"type\":\"error\",\"kind\":\"rate_limit\",\"reset_at_ms\":{at}}}"
+        ));
+        emit("{\"type\":\"result\",\"is_error\":true}");
+        return ExitCode::from(2);
+    }
+    if rate_limit_if.is_some_and(|needle| prompt.contains(&needle)) {
+        emit("{\"type\":\"error\",\"kind\":\"rate_limit\"}");
+        return ExitCode::from(2);
+    }
     if rate_limit {
         emit("{\"type\":\"error\",\"kind\":\"rate_limit\",\"retry_after_s\":60}");
         return ExitCode::from(2);

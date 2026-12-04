@@ -291,6 +291,7 @@ pub struct CliOrchestrator<'a> {
     cwd: PathBuf,
     timeout: Duration,
     cancel: CancellationToken,
+    had_success: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> CliOrchestrator<'a> {
@@ -309,7 +310,13 @@ impl<'a> CliOrchestrator<'a> {
             cwd,
             timeout,
             cancel,
+            had_success: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether the provider completed a call, even if its answer failed validation.
+    pub(crate) fn had_success(&self) -> bool {
+        self.had_success.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -337,6 +344,10 @@ impl Orchestrator for CliOrchestrator<'_> {
             self.cancel.clone(),
         )
         .await?;
+        if summary.status == RunStatus::Success {
+            self.had_success
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(Answer {
             status: summary.status,
             session_id: summary.session_id,

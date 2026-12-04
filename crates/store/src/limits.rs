@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use swarm_core::{AgentId, Timestamp};
 
 use crate::migrate::ms_to_sql;
@@ -19,14 +19,17 @@ pub struct Backoff {
 
 impl Default for Backoff {
     fn default() -> Self {
-        Self {
-            base: Duration::from_secs(60),
-            max: Duration::from_secs(60 * 60),
-        }
+        Self::DEFAULT
     }
 }
 
 impl Backoff {
+    /// Standard fallback delays for providers that give no reset time.
+    pub const DEFAULT: Self = Self {
+        base: Duration::from_secs(60),
+        max: Duration::from_secs(30 * 60),
+    };
+
     /// Wait for the `streak`-th limit in a row (1 = first): `base * 2^(streak-1)`, capped.
     pub fn wait(&self, streak: u32) -> Duration {
         let doublings = streak.saturating_sub(1).min(30);
@@ -46,8 +49,8 @@ pub struct RateLimit {
 }
 
 impl Store {
-    /// Record that `agent` hit a usage limit at `now`. Uses `reset_at` when the provider gave
-    /// one (and it is in the future), otherwise `backoff` grown by the streak.
+    /// Record that `agent` hit a usage limit at `now`. Uses the provider's `reset_at` when
+    /// supplied, otherwise `backoff` grown by the streak.
     pub fn record_rate_limit(
         &self,
         agent: &AgentId,
@@ -55,8 +58,9 @@ impl Store {
         now: Timestamp,
         backoff: Backoff,
     ) -> Result<RateLimit, StoreError> {
-        let streak: i64 = self
-            .conn
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        expire(&tx, now)?;
+        let streak: i64 = tx
             .query_row(
                 "SELECT rate_limit_streak FROM agents WHERE id = ?1",
                 [agent.as_str()],
@@ -65,11 +69,8 @@ impl Store {
             .optional()?
             .ok_or_else(|| StoreError::InvalidValue(format!("no agent {agent}")))?;
         let streak = u32::try_from(streak).unwrap_or(u32::MAX).saturating_add(1);
-        let until = match reset_at {
-            Some(at) if at > now => at,
-            _ => now.saturating_add(backoff.wait(streak)),
-        };
-        self.conn.execute(
+        let until = reset_at.unwrap_or_else(|| now.saturating_add(backoff.wait(streak)));
+        tx.execute(
             "UPDATE agents SET rate_limited_until_ms = ?1, rate_limit_streak = ?2,
                                updated_at_ms = ?3
              WHERE id = ?4",
@@ -80,6 +81,7 @@ impl Store {
                 agent.as_str()
             ],
         )?;
+        tx.commit()?;
         Ok(RateLimit { until, streak })
     }
 
@@ -110,15 +112,39 @@ impl Store {
         }))
     }
 
-    /// A run on `agent` worked: forget its limit and streak.
-    pub fn clear_rate_limit(&self, agent: &AgentId) -> Result<(), StoreError> {
+    /// A run worked: restart the fallback streak. A deadline stays in place so an
+    /// overlapping run cannot bypass it and expiry can still be logged.
+    pub fn reset_rate_limit_streak(&self, agent: &AgentId) -> Result<(), StoreError> {
         self.conn.execute(
-            "UPDATE agents SET rate_limited_until_ms = NULL, rate_limit_streak = 0
-             WHERE id = ?1 AND (rate_limited_until_ms IS NOT NULL OR rate_limit_streak <> 0)",
+            "UPDATE agents SET rate_limit_streak = 0 WHERE id = ?1 AND rate_limit_streak <> 0",
             [agent.as_str()],
         )?;
         Ok(())
     }
+
+    /// Log each elapsed deadline once and clear it, keeping its streak for the next run.
+    pub fn expire_rate_limits(&self, now: Timestamp) -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        expire(&tx, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn expire(tx: &Transaction<'_>, now: Timestamp) -> Result<(), StoreError> {
+    let now = ms_to_sql(now.0);
+    tx.execute(
+        "INSERT INTO events (at_ms, kind, agent_id, message)
+         SELECT ?1, 'rate_limit_over', id,
+                'rate limit over for ' || id || ' (lifted at ' || rate_limited_until_ms || 'ms)'
+         FROM agents WHERE rate_limited_until_ms <= ?1",
+        [now],
+    )?;
+    tx.execute(
+        "UPDATE agents SET rate_limited_until_ms = NULL WHERE rate_limited_until_ms <= ?1",
+        [now],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -150,10 +176,11 @@ mod tests {
         assert_eq!(b.wait(4), Duration::from_secs(480));
         assert_eq!(b.wait(5), Duration::from_secs(600));
         assert_eq!(b.wait(u32::MAX), Duration::from_secs(600));
+        assert_eq!(Backoff::DEFAULT.wait(6), Duration::from_secs(30 * 60));
     }
 
     #[test]
-    fn provider_reset_time_wins_when_in_the_future() {
+    fn provider_reset_time_wins_even_if_it_already_passed() {
         let (store, id) = store_with("a");
         let now = Timestamp(1_000_000);
         let got = store
@@ -167,12 +194,13 @@ mod tests {
             }
         );
         assert_eq!(store.rate_limit(&id, now).unwrap(), Some(got));
-        // A reset time in the past falls back to the backoff.
+        // A provider deadline that already passed does not impose a new delay.
         let got = store
             .record_rate_limit(&id, Some(Timestamp(1)), now, Backoff::default())
             .unwrap();
         assert_eq!(got.streak, 2);
-        assert_eq!(got.until, Timestamp(1_000_000 + 120_000));
+        assert_eq!(got.until, Timestamp(1));
+        assert_eq!(store.rate_limit(&id, now).unwrap(), None);
     }
 
     #[test]
@@ -185,7 +213,7 @@ mod tests {
         assert_eq!(first.until, Timestamp(61_000));
         assert!(store.rate_limit(&id, Timestamp(60_999)).unwrap().is_some());
         assert!(store.rate_limit(&id, Timestamp(61_000)).unwrap().is_none());
-        store.clear_rate_limit(&id).unwrap();
+        store.reset_rate_limit_streak(&id).unwrap();
         let again = store
             .record_rate_limit(&id, None, now, Backoff::default())
             .unwrap();
@@ -202,6 +230,6 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.rate_limit(&ghost, Timestamp(0)).unwrap(), None);
-        store.clear_rate_limit(&ghost).unwrap();
+        store.reset_rate_limit_streak(&ghost).unwrap();
     }
 }

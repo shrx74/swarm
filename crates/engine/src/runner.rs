@@ -29,14 +29,17 @@ use swarm_git::{GitError, Worktrees, branch_changed_paths, branch_diff, rev_pars
 use swarm_locks::{LockGuard, LockManager};
 use swarm_providers::Provider;
 use swarm_providers::driver::AgentContext;
-use swarm_store::{Store, StoreError, SubtaskSpec, TaskRecord, TriageKind};
+use swarm_store::{Backoff, Store, StoreError, SubtaskSpec, TaskRecord, TriageKind};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::checks::{GateStatus, ProjectProfile, run_checks};
 use crate::conflicts::{self, ConflictScanError, ConflictWarning, ConflictWatch};
-use crate::dispatch::{EngineError, IdleAgent, Job, RetryJob, dispatch_task, retry_task};
+use crate::dispatch::{
+    EngineError, IdleAgent, Job, RetryJob, RunSettings, dispatch_with_settings, log_rate_limit,
+    retry_with_settings,
+};
 use crate::merge::{MergeError, MergeQueue, check_failure};
 use crate::orchestrator::{self, CliOrchestrator, OrchestratorError, Triage, override_of};
 use crate::prompts::{
@@ -75,6 +78,8 @@ pub struct RunnerConfig {
     pub run_timeout: Duration,
     /// Deadline for one orchestrator question.
     pub orchestrator_timeout: Duration,
+    /// Fallback delays when a provider reports a limit without a reset time.
+    pub rate_limit_backoff: Backoff,
     /// How many times a run that fails its checks or review goes back to its agent before
     /// the task is held for the person.
     pub max_retries: u32,
@@ -90,6 +95,9 @@ pub const DEFAULT_SIMPLE_FILE_LIMIT: usize = 20;
 
 /// Default for [`RunnerConfig::max_retries`].
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
+
+/// Default for [`RunnerConfig::rate_limit_backoff`].
+pub const DEFAULT_RATE_LIMIT_BACKOFF: Backoff = Backoff::DEFAULT;
 
 /// Default for [`RunnerConfig::conflict_scan_every`].
 pub const DEFAULT_CONFLICT_SCAN_EVERY: Duration = Duration::from_secs(2 * 60);
@@ -304,6 +312,7 @@ impl Runner {
         while let Some(done) = self.work.try_join_next() {
             self.finish(store, done, &mut report)?;
         }
+        store.expire_rate_limits(Timestamp::now())?;
         self.release_locks(store)?;
         self.refresh_headroom();
         self.triage_new(store, &mut report).await?;
@@ -394,7 +403,9 @@ impl Runner {
         report: &mut StepReport,
     ) -> Result<(), RunnerError> {
         // The person may have moved the task while it was being verified.
-        if store.task(task)?.map(|t| t.state().clone()) != Some(TaskState::Reviewing) {
+        if !matches!(result, Verified::OrchestratorLimited { .. })
+            && store.task(task)?.map(|t| t.state().clone()) != Some(TaskState::Reviewing)
+        {
             return Ok(());
         }
         match result {
@@ -433,20 +444,14 @@ impl Runner {
                     store.transition_task(task, held(&reason))?;
                 }
             }
-            Verified::OrchestratorLimited { agent, reset_at } => {
-                let message = match store.record_rate_limit(
-                    &agent,
-                    reset_at,
-                    Timestamp::now(),
-                    swarm_store::Backoff::default(),
-                ) {
-                    Ok(_) => "orchestrator hit its usage limit; review waits".to_owned(),
-                    Err(err) => format!(
-                        "orchestrator hit its usage limit (not recorded: {err}); review waits"
-                    ),
-                };
-                store.add_event("review", Some(task), Some(&agent), &message)?;
-            }
+            Verified::OrchestratorLimited { agent, reset_at } => log_rate_limit(
+                store,
+                task,
+                &agent,
+                reset_at,
+                self.cfg.rate_limit_backoff,
+                "review",
+            )?,
             Verified::Hold(reason) => {
                 store.add_event("safety", Some(task), None, &reason)?;
                 store.transition_task(task, held(&reason))?;
@@ -659,17 +664,27 @@ impl Runner {
                 (Some((triage, _)), _) => (triage, "user override"),
                 (None, None) => (Triage::Simple, "no orchestrator, so simple"),
                 (None, Some(agent)) => {
+                    if store.rate_limit(&agent.id, Timestamp::now())?.is_some() {
+                        tracing_skip(store, task.id, "triage waits for the orchestrator")?;
+                        continue;
+                    }
                     let o = cli(agent, &self.cfg, self.cancel.clone());
-                    match orchestrator::triage(&o, &task.prompt).await {
+                    let outcome = orchestrator::triage(&o, &task.prompt).await;
+                    if o.had_success() {
+                        store.reset_rate_limit_streak(&agent.id)?;
+                    }
+                    match outcome {
                         Ok(decision) => (decision.triage, "orchestrator"),
-                        Err(OrchestratorError::RateLimited { .. }) => {
-                            store.add_event(
+                        Err(OrchestratorError::RateLimited { reset_at }) => {
+                            log_rate_limit(
+                                store,
+                                task.id,
+                                &agent.id,
+                                reset_at,
+                                self.cfg.rate_limit_backoff,
                                 "triage",
-                                Some(task.id),
-                                Some(&agent.id),
-                                "orchestrator hit its usage limit; triage waits",
                             )?;
-                            return Ok(());
+                            continue;
                         }
                         Err(err) => {
                             store.add_event(
@@ -718,6 +733,10 @@ impl Runner {
                 )?;
                 continue;
             };
+            if store.rate_limit(&agent.id, Timestamp::now())?.is_some() {
+                tracing_skip(store, task.id, "planning waits for the orchestrator")?;
+                continue;
+            }
             let text = override_of(&task.prompt)
                 .map(|(_, rest)| rest.to_owned())
                 .unwrap_or_else(|| task.prompt.clone());
@@ -739,7 +758,11 @@ impl Runner {
                 checks,
             };
             let o = cli(&agent, &self.cfg, self.cancel.clone());
-            match orchestrator::plan(&o, &input).await {
+            let outcome = orchestrator::plan(&o, &input).await;
+            if o.had_success() {
+                store.reset_rate_limit_streak(&agent.id)?;
+            }
+            match outcome {
                 Ok(outcome) => {
                     let ids = store.add_subtasks(task.id, &outcome.plan)?;
                     store.transition_task(task.id, TaskState::Running)?;
@@ -757,14 +780,15 @@ impl Runner {
                     )?;
                     report.planned.push(task.id);
                 }
-                Err(OrchestratorError::RateLimited { .. }) => {
-                    store.add_event(
-                        "plan",
-                        Some(task.id),
-                        Some(&agent.id),
-                        "orchestrator hit its usage limit; planning waits",
+                Err(OrchestratorError::RateLimited { reset_at }) => {
+                    log_rate_limit(
+                        store,
+                        task.id,
+                        &agent.id,
+                        reset_at,
+                        self.cfg.rate_limit_backoff,
+                        "planning",
                     )?;
-                    return Ok(());
                 }
                 Err(err) => {
                     store.add_event("plan", Some(task.id), Some(&agent.id), &err.to_string())?;
@@ -864,7 +888,7 @@ impl Runner {
             report.started.push(task.id);
             let db = self.cfg.db.clone();
             let repo = self.cfg.repo.clone();
-            let timeout = self.cfg.run_timeout;
+            let settings = self.worker_settings();
             let worktrees = Arc::clone(&self.worktrees);
             let cancel = self.cancel.clone();
             // A run holds its own database connection across awaits, which is not `Send`, so
@@ -875,7 +899,7 @@ impl Runner {
                     .build()
                 {
                     Ok(rt) => rt.block_on(run_job(
-                        &db, &agent, &worktrees, &repo, &job, timeout, cancel,
+                        &db, &agent, &worktrees, &repo, &job, settings, cancel,
                     )),
                     Err(err) => Err(format!("could not start a runtime for the run: {err}")),
                 };
@@ -961,7 +985,7 @@ impl Runner {
             report.retried.push(id);
             let db = self.cfg.db.clone();
             let repo = self.cfg.repo.clone();
-            let timeout = self.cfg.run_timeout;
+            let settings = self.worker_settings();
             let worktrees = Arc::clone(&self.worktrees);
             let cancel = self.cancel.clone();
             self.work.spawn_blocking(move || {
@@ -976,10 +1000,12 @@ impl Runner {
                             provider: agent.provider.as_ref(),
                             context: &agent.context,
                         };
-                        retry_task(&mut store, &idle, &worktrees, &repo, &job, timeout, cancel)
-                            .await
-                            .map(drop)
-                            .map_err(|e: EngineError| e.to_string())
+                        retry_with_settings(
+                            &mut store, &idle, &worktrees, &repo, &job, settings, cancel,
+                        )
+                        .await
+                        .map(drop)
+                        .map_err(|e: EngineError| e.to_string())
                     }),
                     Err(err) => Err(format!("could not start a runtime for the run: {err}")),
                 };
@@ -991,6 +1017,13 @@ impl Runner {
             });
         }
         Ok(())
+    }
+
+    fn worker_settings(&self) -> RunSettings {
+        RunSettings {
+            timeout: self.cfg.run_timeout,
+            backoff: self.cfg.rate_limit_backoff,
+        }
     }
 
     /// Verify finished runs: checks in the worktree, then the orchestrator's review for
@@ -1232,7 +1265,7 @@ async fn run_job(
     worktrees: &Worktrees,
     repo: &std::path::Path,
     job: &Job,
-    timeout: Duration,
+    settings: RunSettings,
     cancel: CancellationToken,
 ) -> Result<(), String> {
     let mut store = Store::open(db).map_err(|e| e.to_string())?;
@@ -1241,7 +1274,7 @@ async fn run_job(
         provider: agent.provider.as_ref(),
         context: &agent.context,
     };
-    dispatch_task(&mut store, &idle, worktrees, repo, job, timeout, cancel)
+    dispatch_with_settings(&mut store, &idle, worktrees, repo, job, settings, cancel)
         .await
         .map(drop)
         .map_err(|e: EngineError| e.to_string())
@@ -1360,7 +1393,16 @@ async fn verify(job: VerifyJob) -> Verified {
         diff: &diff,
         checks_summary: &checks_summary,
     };
-    match review::review(&o, &input, None).await {
+    let outcome = review::review(&o, &input, None).await;
+    if o.had_success()
+        && let Err(err) =
+            Store::open(&cfg.db).and_then(|store| store.reset_rate_limit_streak(&agent.id))
+    {
+        return Verified::Error(format!(
+            "could not reset the reviewer's limit streak: {err}"
+        ));
+    }
+    match outcome {
         Ok(outcome) => match outcome.review.verdict {
             Verdict::Pass => Verified::Approved {
                 note: match &oversized {
@@ -1419,14 +1461,16 @@ fn rejected_check(why: String, output: String) -> Verified {
     Verified::Rejected { why, feedback }
 }
 
-/// Retries already made for `task` (one `retry` event each, so a restart keeps the count).
+/// Retries charged to `task`, including across restarts.
 fn retries_used(store: &Store, task: TaskId) -> Result<u32, StoreError> {
-    let n = store
+    Ok(store
         .events_for_task(task)?
         .iter()
-        .filter(|e| e.kind == "retry")
-        .count();
-    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+        .fold(0_u32, |used, event| match event.kind.as_str() {
+            "retry" => used.saturating_add(1),
+            "retry_refund" => used.saturating_sub(1),
+            _ => used,
+        }))
 }
 
 fn state_of(tasks: &[TaskRecord], id: TaskId) -> Option<&TaskState> {
