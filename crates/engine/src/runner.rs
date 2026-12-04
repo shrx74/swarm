@@ -167,6 +167,8 @@ enum Done {
     Headroom {
         agent: AgentId,
         headroom: Option<u16>,
+        /// Full Antigravity quota snapshot when the provider reported one.
+        quota: Option<swarm_providers::QuotaSnapshot>,
     },
     ConflictScan(Result<Vec<ConflictWarning>, ConflictScanError>),
 }
@@ -414,9 +416,28 @@ impl Runner {
                 }
                 report.finished.push(task);
             }
-            Done::Headroom { agent, headroom } => {
+            Done::Headroom {
+                agent,
+                headroom,
+                quota,
+            } => {
                 if let Some(entry) = self.headroom.get_mut(&agent) {
                     entry.0 = headroom;
+                }
+                if let Some(snapshot) = quota.as_ref()
+                    && let Err(err) = crate::usage::persist_provider_quota(
+                        store,
+                        &agent,
+                        Timestamp::now(),
+                        snapshot,
+                    )
+                {
+                    store.add_event(
+                        "warning",
+                        None,
+                        Some(&agent),
+                        &format!("could not store quota snapshot: {err}"),
+                    )?;
                 }
             }
             Done::ConflictScan(result) => {
@@ -525,7 +546,7 @@ impl Runner {
             let agent = agent.clone();
             let cancel = self.cancel.clone();
             self.work.spawn(async move {
-                let headroom = swarm_providers::driver::check_headroom(
+                let quota = swarm_providers::driver::check_quota(
                     agent.provider.as_ref(),
                     &agent.context,
                     HEADROOM_TIMEOUT,
@@ -534,9 +555,11 @@ impl Runner {
                 .await
                 .ok()
                 .flatten();
+                let headroom = quota.as_ref().map(|q| q.headroom_permille);
                 Done::Headroom {
                     agent: agent.id,
                     headroom,
+                    quota,
                 }
             });
         }

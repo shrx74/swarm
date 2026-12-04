@@ -17,6 +17,7 @@ pub mod review;
 pub mod runner;
 pub mod schedule;
 pub mod service;
+pub mod usage;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
@@ -50,6 +51,10 @@ pub use service::{
     EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT, LOGIN_STATUS_CHECKING, ProviderFactory,
     RUNNER_IDLE_POLL, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError,
     Snapshot, TaskRow,
+};
+pub use usage::{
+    AgentUsageView, BudgetRemaining, ClaudeRemaining, RemainingStatus, agent_usage_view,
+    persist_provider_quota, usage_views,
 };
 
 /// Architectural layer of this crate (used by layering tests).

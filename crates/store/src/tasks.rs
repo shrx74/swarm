@@ -248,10 +248,10 @@ fn clean_reason(reason: &str) -> Result<(), StoreError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use swarm_core::{AgentId, ProviderKind};
+    use swarm_core::AgentId;
 
     use crate::migrate::MIGRATIONS;
-    use crate::{DB_FILE, NewAgent, Store};
+    use crate::{DB_FILE, Store};
 
     #[test]
     fn upgrading_v1_adds_tasks_and_keeps_agents() {
@@ -262,11 +262,15 @@ mod tests {
         {
             let store = Store::open_with(&path, &MIGRATIONS[..1]).unwrap();
             assert_eq!(store.schema_version().unwrap(), 1);
+            // Insert with the v1 column set; `add_agent` expects the latest schema.
             store
-                .add_agent(NewAgent::new(
-                    AgentId::new("claude-1").unwrap(),
-                    ProviderKind::Claude,
-                ))
+                .conn
+                .execute(
+                    "INSERT INTO agents (id, display_name, provider, is_orchestrator,
+                                         concurrency_cap, model, created_at_ms, updated_at_ms)
+                     VALUES ('claude-1', 'claude-1', 'claude', 0, 1, NULL, 1, 1)",
+                    [],
+                )
                 .unwrap();
         }
         let store = Store::open(&path).unwrap();

@@ -20,7 +20,7 @@ pub use claude::ClaudeProvider;
 pub use codex::CodexProvider;
 pub use cursor::CursorProvider;
 pub use driver::{AgentContext, ProviderError, RunSummary};
-pub use event::{AgentEvent, RunStatus, Usage};
+pub use event::{AgentEvent, QuotaBucket, QuotaSnapshot, RunStatus, Usage};
 pub use provider::{
     EventParser, Invocation, LoginIsolation, LoginStatus, Provider, RunFile, RunRequest,
 };

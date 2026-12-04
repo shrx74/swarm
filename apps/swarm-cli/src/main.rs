@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent, preview, recover, run as run_inbox, task, watch};
+use swarm_cli::{Cli, agent, preview, recover, run as run_inbox, task, usage, watch};
 use swarm_core::{AgentId, ProviderKind};
 use swarm_platform::process::EndReason;
 use swarm_platform::profiles::AppDirs;
@@ -37,6 +37,12 @@ enum Command {
     /// Manage agents (one provider CLI account each).
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// Per-agent token windows and remaining / budget summary.
+    Usage {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// The task inbox.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -187,11 +193,25 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Show per-agent token totals and estimated cost.
+    /// Show per-agent token windows and remaining / budget summary.
     Usage {
         /// Print JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Set or clear optional token budgets for Codex / Cursor estimates.
+    Budget {
+        /// Agent id.
+        id: AgentId,
+        /// Token ceiling for a rolling 5-hour window.
+        #[arg(long = "5h", value_name = "TOKENS")]
+        tokens_5h: Option<u64>,
+        /// Token ceiling for a rolling 7-day window.
+        #[arg(long = "7d", value_name = "TOKENS")]
+        tokens_7d: Option<u64>,
+        /// Clear both budgets.
+        #[arg(long)]
+        clear: bool,
     },
     /// Sign an agent in, in this terminal.
     Login {
@@ -270,6 +290,7 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                 &mut out,
             )?;
         }
+        Command::Usage { json } => usage::show(&cli, json, &mut out)?,
         Command::Task(command) => {
             return runtime()?.block_on(task_command(&mut cli, command, &mut out));
         }
@@ -323,6 +344,26 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
             }
             AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
             AgentCommand::Usage { json } => agent::usage(&cli, json, &mut out)?,
+            AgentCommand::Budget {
+                id,
+                tokens_5h,
+                tokens_7d,
+                clear,
+            } => {
+                if clear && (tokens_5h.is_some() || tokens_7d.is_some()) {
+                    bail!("pass --clear alone, or --5h/--7d, not both");
+                }
+                agent::budget(
+                    &cli,
+                    agent::BudgetOptions {
+                        id,
+                        tokens_5h,
+                        tokens_7d,
+                        clear,
+                    },
+                    &mut out,
+                )?;
+            }
             AgentCommand::Status { id, json } => {
                 runtime()?.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
             }

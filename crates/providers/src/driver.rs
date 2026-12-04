@@ -116,9 +116,22 @@ pub async fn check_headroom(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Option<u16>, ProviderError> {
+    Ok(check_quota(provider, ctx, timeout, cancel)
+        .await?
+        .map(|q| q.headroom_permille))
+}
+
+/// Read a full remaining-quota snapshot using the provider's login-status command.
+/// Returns `None` when the command fails or the provider does not report quota.
+pub async fn check_quota(
+    provider: &dyn Provider,
+    ctx: &AgentContext,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Option<crate::QuotaSnapshot>, ProviderError> {
     let (outcome, lines) = run_status_check(provider, ctx, timeout, cancel).await?;
     Ok(if outcome.success() {
-        provider.headroom(&lines)
+        provider.quota_snapshot(&lines)
     } else {
         None
     })

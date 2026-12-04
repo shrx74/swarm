@@ -165,56 +165,76 @@ pub fn list(cli: &Cli, as_json: bool, out: &mut dyn Write) -> anyhow::Result<()>
     )
 }
 
-/// `agent usage`: show reported run totals and the CLI's estimated cost.
+/// `agent usage`: same per-agent windowed summary as `swarm-cli usage`.
 pub fn usage(cli: &Cli, as_json: bool, out: &mut dyn Write) -> anyhow::Result<()> {
-    let totals = cli.store.usage_totals_all()?;
-    if as_json {
-        let rows: Vec<_> = totals
-            .iter()
-            .map(|(id, usage)| {
-                json!({
-                    "id": id.as_str(),
-                    "runs": usage.runs,
-                    "input_tokens": usage.input_tokens,
-                    "output_tokens": usage.output_tokens,
-                    "cache_read_tokens": usage.cache_read_tokens,
-                    "cost_usd_micros": usage.cost_usd_micros,
-                    "cost_usd_estimate": dollars(usage.cost_usd_micros),
-                })
-            })
-            .collect();
-        writeln!(out, "{}", serde_json::to_string_pretty(&rows)?)?;
+    crate::usage::show(cli, as_json, out)
+}
+
+/// Options for `agent budget`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetOptions {
+    /// Agent id.
+    pub id: AgentId,
+    /// Set the 5-hour token budget (`None` = leave unchanged).
+    pub tokens_5h: Option<u64>,
+    /// Set the 7-day token budget (`None` = leave unchanged).
+    pub tokens_7d: Option<u64>,
+    /// Clear both budgets.
+    pub clear: bool,
+}
+
+/// `agent budget`: set or clear optional token budgets (Codex / Cursor estimates).
+pub fn budget(cli: &Cli, opts: BudgetOptions, out: &mut dyn Write) -> anyhow::Result<()> {
+    let record = cli
+        .store
+        .agent(&opts.id)?
+        .with_context(|| format!("no agent named {:?}", opts.id.as_str()))?;
+    if opts.clear {
+        cli.store.clear_agent_budget(&opts.id)?;
+        writeln!(
+            out,
+            "Cleared token budgets for {} ({}).",
+            record.id.as_str(),
+            record.provider.as_str()
+        )?;
         return Ok(());
     }
-    if totals.is_empty() {
-        writeln!(out, "No agent usage yet.")?;
+    if opts.tokens_5h.is_none() && opts.tokens_7d.is_none() {
+        let b = record.budget;
+        match (b.tokens_5h, b.tokens_7d) {
+            (None, None) => writeln!(out, "{}: no budget set.", record.id.as_str())?,
+            (five, seven) => {
+                writeln!(
+                    out,
+                    "{} budgets (estimate): 5h={}  7d={}",
+                    record.id.as_str(),
+                    five.map(|v| v.to_string())
+                        .unwrap_or_else(|| "(unset)".into()),
+                    seven
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "(unset)".into()),
+                )?;
+            }
+        }
         return Ok(());
     }
-    let rows: Vec<_> = totals
-        .into_iter()
-        .map(|(id, usage)| {
-            vec![
-                id.as_str().to_owned(),
-                usage.runs.to_string(),
-                usage.input_tokens.to_string(),
-                usage.output_tokens.to_string(),
-                usage.cache_read_tokens.to_string(),
-                format!("${}", dollars(usage.cost_usd_micros)),
-            ]
-        })
-        .collect();
-    table(
+    let updated =
+        cli.store
+            .set_agent_budget(&opts.id, opts.tokens_5h.map(Some), opts.tokens_7d.map(Some))?;
+    writeln!(
         out,
-        &[
-            "ID",
-            "RUNS",
-            "INPUT TOKENS",
-            "OUTPUT TOKENS",
-            "CACHE READ TOKENS",
-            "COST (USD estimate)",
-        ],
-        &rows,
-    )
+        "Set token budgets for {} (estimate): 5h={}  7d={}",
+        record.id.as_str(),
+        updated
+            .tokens_5h
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "(unset)".into()),
+        updated
+            .tokens_7d
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "(unset)".into()),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn dollars(micros: u64) -> String {

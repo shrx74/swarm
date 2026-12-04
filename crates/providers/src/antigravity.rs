@@ -21,11 +21,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 
-use swarm_core::{ProviderKind, SessionId};
+use swarm_core::{ProviderKind, SessionId, Timestamp};
 use swarm_platform::process::{OutputLine, ProcessOutcome, StdinSource, Stream};
 use swarm_platform::profiles::Profile;
 
-use crate::event::{AgentEvent, RunStatus, Usage};
+use crate::event::{AgentEvent, QuotaBucket, QuotaSnapshot, RunStatus, Usage};
 use crate::provider::{
     EventParser, Invocation, LoginIsolation, LoginStatus, Provider, RunFile, RunRequest,
 };
@@ -112,31 +112,8 @@ impl Provider for AntigravityProvider {
         }
     }
 
-    fn headroom(&self, status_output: &[OutputLine]) -> Option<u16> {
-        let response = usage_response(status_output)?;
-        if str_at(&response, "status")? != "SUCCESS" {
-            return None;
-        }
-
-        let groups = response
-            .get("command")?
-            .get("data")?
-            .get("groups")?
-            .as_array()?;
-        let mut minimum = f64::INFINITY;
-        for group in groups {
-            let buckets = group.get("buckets")?.as_array()?;
-            if buckets.is_empty() {
-                return None;
-            }
-            for bucket in buckets {
-                let fraction = bucket.get("remaining_fraction")?.as_f64()?;
-                minimum = minimum.min(fraction);
-            }
-        }
-        minimum
-            .is_finite()
-            .then(|| (minimum.clamp(0.0, 1.0) * 1000.0).floor() as u16)
+    fn quota_snapshot(&self, status_output: &[OutputLine]) -> Option<QuotaSnapshot> {
+        parse_quota_snapshot(status_output)
     }
 
     fn run(&self, request: &RunRequest) -> Invocation {
@@ -400,6 +377,155 @@ fn usage_response(lines: &[OutputLine]) -> Option<serde_json::Value> {
         .filter(|l| l.stream == Stream::Stdout)
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l.text).ok())
         .find(|v| str_at(v, "status").is_some())
+}
+
+/// Parse remaining percentages and reset times from `agy usage --json`.
+pub fn parse_quota_snapshot(lines: &[OutputLine]) -> Option<QuotaSnapshot> {
+    let response = usage_response(lines)?;
+    if str_at(&response, "status")? != "SUCCESS" {
+        return None;
+    }
+    let groups = response
+        .get("command")?
+        .get("data")?
+        .get("groups")?
+        .as_array()?;
+    let mut buckets = Vec::new();
+    let mut minimum = f64::INFINITY;
+    for group in groups {
+        let group_buckets = group.get("buckets")?.as_array()?;
+        if group_buckets.is_empty() {
+            return None;
+        }
+        for bucket in group_buckets {
+            let fraction = bucket.get("remaining_fraction")?.as_f64()?;
+            minimum = minimum.min(fraction);
+            let remaining_percent = (fraction.clamp(0.0, 1.0) * 100.0).floor() as u8;
+            let window = str_at(bucket, "window")
+                .filter(|w| !w.is_empty())
+                .unwrap_or("quota")
+                .to_owned();
+            let id = str_at(bucket, "id")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            buckets.push(QuotaBucket {
+                id,
+                window,
+                remaining_percent,
+                reset_at: parse_reset_time(bucket.get("reset_time")),
+            });
+        }
+    }
+    if buckets.is_empty() || !minimum.is_finite() {
+        return None;
+    }
+    Some(QuotaSnapshot {
+        headroom_permille: (minimum.clamp(0.0, 1.0) * 1000.0).floor() as u16,
+        buckets,
+    })
+}
+
+fn parse_reset_time(value: Option<&serde_json::Value>) -> Option<Timestamp> {
+    let value = value?;
+    if let Some(n) = value.as_u64() {
+        return Some(unix_to_timestamp(n));
+    }
+    if let Some(n) = value.as_i64() {
+        let n = u64::try_from(n).ok()?;
+        return Some(unix_to_timestamp(n));
+    }
+    let s = value.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(unix_to_timestamp(n));
+    }
+    // RFC3339 / ISO-8601, including a trailing Z.
+    parse_rfc3339_ms(s).map(Timestamp)
+}
+
+fn unix_to_timestamp(n: u64) -> Timestamp {
+    // Values below ~1e12 are treated as seconds; larger as milliseconds.
+    if n < 1_000_000_000_000 {
+        Timestamp(n.saturating_mul(1000))
+    } else {
+        Timestamp(n)
+    }
+}
+
+fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+    // Minimal parser: YYYY-MM-DDTHH:MM:SS[.frac]Z or with numeric offset.
+    let (datetime, offset_mins) = split_rfc3339(s)?;
+    let mut parts = datetime.split('T');
+    let date = parts.next()?;
+    let time = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time = time.split('.').next().unwrap_or(time);
+    let mut time_parts = time.split(':');
+    let hour: u32 = time_parts.next()?.parse().ok()?;
+    let minute: u32 = time_parts.next()?.parse().ok()?;
+    let second: u32 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let secs = i64::from(days)
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(i64::from(offset_mins) * 60)?;
+    let ms = u64::try_from(secs).ok()?.checked_mul(1000)?;
+    Some(ms)
+}
+
+fn split_rfc3339(s: &str) -> Option<(&str, i32)> {
+    if let Some(body) = s.strip_suffix('Z').or_else(|| s.strip_suffix('z')) {
+        return Some((body, 0));
+    }
+    let bytes = s.as_bytes();
+    let sign_at = bytes.iter().rposition(|&b| b == b'+' || b == b'-')?;
+    if sign_at < 10 {
+        return None;
+    }
+    let (body, offset) = s.split_at(sign_at);
+    let sign = if offset.starts_with('+') { 1 } else { -1 };
+    let offset = offset.get(1..)?;
+    let (hours, minutes) = if let Some((h, m)) = offset.split_once(':') {
+        (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)
+    } else if offset.len() == 4 {
+        (
+            offset.get(..2)?.parse::<i32>().ok()?,
+            offset.get(2..)?.parse::<i32>().ok()?,
+        )
+    } else {
+        return None;
+    };
+    Some((body, sign * (hours * 60 + minutes)))
+}
+
+/// Civil date to days since Unix epoch (Howard Hinnant algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i32> {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
+    let month = i64::from(month);
+    let day = i64::from(day);
+    let doy = (153 * if month > 2 { month - 3 } else { month + 9 } + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    i32::try_from(days).ok()
 }
 
 fn looks_logged_out(text: &str) -> bool {

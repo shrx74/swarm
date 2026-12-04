@@ -1,8 +1,9 @@
-//! Per-run usage and exact per-agent totals.
+//! Per-run usage, windowed totals, hourly buckets, and Antigravity quota snapshots.
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
 use swarm_core::{AgentId, TaskId, Timestamp};
 
 use crate::migrate::ms_to_sql;
@@ -19,7 +20,7 @@ pub struct UsageRecord {
 }
 
 /// Totals across an agent's recorded runs. Missing figures contribute zero.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentUsageTotals {
     /// Runs with at least one reported figure.
     pub runs: u64,
@@ -30,6 +31,73 @@ pub struct AgentUsageTotals {
     pub cost_usd_micros: u64,
 }
 
+impl AgentUsageTotals {
+    /// Input plus output tokens (cache reads are not added again).
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// Token and cost totals for one time window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd_micros: u64,
+    pub runs: u64,
+}
+
+/// One chart bucket (typically one hour).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBucket {
+    /// Inclusive start of the bucket, unix milliseconds.
+    pub start_ms: u64,
+    /// Exclusive end of the bucket, unix milliseconds.
+    pub end_ms: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd_micros: u64,
+    pub runs: u64,
+}
+
+/// One Antigravity quota bucket from `agy usage --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaBucket {
+    /// Provider bucket id when present (e.g. `pro-weekly`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Window label from agy (`weekly`, `5h`, ...).
+    pub window: String,
+    /// Remaining quota as a whole percent (0–100).
+    pub remaining_percent: u8,
+    /// When this bucket resets, if agy reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<Timestamp>,
+}
+
+/// Latest Antigravity quota snapshot persisted for an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaSnapshot {
+    /// When Swarm stored this snapshot.
+    pub fetched_at: Timestamp,
+    /// Tightest remaining fraction across buckets, in permille (0–1000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headroom_permille: Option<u16>,
+    /// Per-window buckets from `agy usage --json`.
+    pub buckets: Vec<QuotaBucket>,
+}
+
+/// Length of the short usage window (5 hours).
+pub const WINDOW_5H_MS: u64 = 5 * 60 * 60 * 1000;
+/// Length of the day window (24 hours).
+pub const WINDOW_24H_MS: u64 = 24 * 60 * 60 * 1000;
+/// Length of the week window (7 days).
+pub const WINDOW_7D_MS: u64 = 7 * WINDOW_24H_MS;
+/// Bucket width for the 24-hour series (1 hour).
+pub const BUCKET_1H_MS: u64 = 60 * 60 * 1000;
+
 impl Store {
     /// Append figures for a run, skipping reports with no figures.
     pub fn record_usage(
@@ -37,6 +105,17 @@ impl Store {
         task: TaskId,
         agent: &AgentId,
         usage: &UsageRecord,
+    ) -> Result<(), StoreError> {
+        self.record_usage_at(task, agent, usage, Timestamp::now())
+    }
+
+    /// Append figures for a run at an explicit time (tests and backfills).
+    pub fn record_usage_at(
+        &self,
+        task: TaskId,
+        agent: &AgentId,
+        usage: &UsageRecord,
+        at: Timestamp,
     ) -> Result<(), StoreError> {
         if *usage == UsageRecord::default() {
             return Ok(());
@@ -48,7 +127,7 @@ impl Store {
             params![
                 to_sql("task id", task.0)?,
                 agent.as_str(),
-                ms_to_sql(Timestamp::now().0),
+                ms_to_sql(at.0),
                 usage
                     .input_tokens
                     .map(|v| to_sql("input tokens", v))
@@ -111,6 +190,146 @@ impl Store {
         }
         Ok(totals.into_iter().collect())
     }
+
+    /// Sum of an agent's usage with `recorded_at_ms` in `[since, until]` (inclusive).
+    pub fn agent_usage_window(
+        &self,
+        agent: &AgentId,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<WindowUsage, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT input_tokens, output_tokens, cache_read_tokens, cost_usd_micros
+             FROM run_usage
+             WHERE agent_id = ?1 AND recorded_at_ms >= ?2 AND recorded_at_ms <= ?3",
+        )?;
+        let mut rows = stmt.query(params![
+            agent.as_str(),
+            ms_to_sql(since.0),
+            ms_to_sql(until.0)
+        ])?;
+        let mut totals = AgentUsageTotals::default();
+        while let Some(row) = rows.next()? {
+            totals.add(read_usage(row)?)?;
+        }
+        Ok(WindowUsage {
+            input_tokens: totals.input_tokens,
+            output_tokens: totals.output_tokens,
+            total_tokens: totals.total_tokens(),
+            cost_usd_micros: totals.cost_usd_micros,
+            runs: totals.runs,
+        })
+    }
+
+    /// Fixed-width buckets covering `[since, until)`. A record exactly at `until` is counted in
+    /// the last bucket. Empty buckets are included so charts have a continuous series.
+    /// `bucket_ms` must be greater than zero.
+    pub fn agent_usage_buckets(
+        &self,
+        agent: &AgentId,
+        since: Timestamp,
+        until: Timestamp,
+        bucket_ms: u64,
+    ) -> Result<Vec<UsageBucket>, StoreError> {
+        if bucket_ms == 0 {
+            return Err(StoreError::InvalidValue(
+                "usage bucket width must be greater than zero".into(),
+            ));
+        }
+        if until.0 <= since.0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT recorded_at_ms, input_tokens, output_tokens, cache_read_tokens, cost_usd_micros
+             FROM run_usage
+             WHERE agent_id = ?1 AND recorded_at_ms >= ?2 AND recorded_at_ms <= ?3
+             ORDER BY recorded_at_ms",
+        )?;
+        let mut rows = stmt.query(params![
+            agent.as_str(),
+            ms_to_sql(since.0),
+            ms_to_sql(until.0)
+        ])?;
+
+        let mut buckets = Vec::new();
+        let mut start = since.0;
+        while start < until.0 {
+            let end = start.saturating_add(bucket_ms).min(until.0);
+            buckets.push(UsageBucket {
+                start_ms: start,
+                end_ms: end,
+                ..UsageBucket::default()
+            });
+            start = end;
+        }
+        let last = buckets.len().saturating_sub(1);
+
+        while let Some(row) = rows.next()? {
+            let at = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+            let usage = read_usage_from(row, 1)?;
+            let index = if at >= until.0 {
+                last
+            } else {
+                at.saturating_sub(since.0)
+                    .checked_div(bucket_ms)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .unwrap_or(last)
+                    .min(last)
+            };
+            let Some(bucket) = buckets.get_mut(index) else {
+                continue;
+            };
+            add_to_bucket(bucket, &usage)?;
+        }
+        Ok(buckets)
+    }
+
+    /// Persist the latest Antigravity quota snapshot for an agent.
+    pub fn set_quota_snapshot(
+        &self,
+        agent: &AgentId,
+        snapshot: &QuotaSnapshot,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(snapshot).map_err(|e| {
+            StoreError::InvalidValue(format!("could not serialise quota snapshot: {e}"))
+        })?;
+        let n = self.conn.execute(
+            "UPDATE agents SET quota_snapshot_json = ?1, quota_snapshot_at_ms = ?2,
+                               updated_at_ms = ?2
+             WHERE id = ?3",
+            params![json, ms_to_sql(snapshot.fetched_at.0), agent.as_str()],
+        )?;
+        if n == 0 {
+            return Err(StoreError::AgentNotFound(agent.as_str().to_owned()));
+        }
+        Ok(())
+    }
+
+    /// The latest stored Antigravity quota snapshot, if any.
+    pub fn quota_snapshot(&self, agent: &AgentId) -> Result<Option<QuotaSnapshot>, StoreError> {
+        let row: Option<(Option<String>, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT quota_snapshot_json, quota_snapshot_at_ms FROM agents WHERE id = ?1",
+                [agent.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(json), Some(at))) = row else {
+            return Ok(None);
+        };
+        if json.is_empty() {
+            return Ok(None);
+        }
+        let mut snapshot: QuotaSnapshot = serde_json::from_str(&json).map_err(|e| {
+            StoreError::Corrupt(format!(
+                "agent {:?}: invalid quota snapshot: {e}",
+                agent.as_str()
+            ))
+        })?;
+        snapshot.fetched_at = Timestamp(u64::try_from(at).unwrap_or(0));
+        Ok(Some(snapshot))
+    }
 }
 
 impl AgentUsageTotals {
@@ -135,12 +354,33 @@ impl AgentUsageTotals {
     }
 }
 
+fn add_to_bucket(bucket: &mut UsageBucket, usage: &UsageRecord) -> Result<(), StoreError> {
+    let mut totals = AgentUsageTotals {
+        runs: bucket.runs,
+        input_tokens: bucket.input_tokens,
+        output_tokens: bucket.output_tokens,
+        cache_read_tokens: 0,
+        cost_usd_micros: bucket.cost_usd_micros,
+    };
+    totals.add(usage.clone())?;
+    bucket.runs = totals.runs;
+    bucket.input_tokens = totals.input_tokens;
+    bucket.output_tokens = totals.output_tokens;
+    bucket.total_tokens = totals.total_tokens();
+    bucket.cost_usd_micros = totals.cost_usd_micros;
+    Ok(())
+}
+
 fn to_sql(field: &str, value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::InvalidValue(format!("{field} exceeds i64::MAX")))
 }
 
 fn read_usage(row: &Row<'_>) -> rusqlite::Result<UsageRecord> {
-    let read = |column| {
+    read_usage_from(row, 0)
+}
+
+fn read_usage_from(row: &Row<'_>, start: usize) -> rusqlite::Result<UsageRecord> {
+    let read = |column: usize| {
         row.get::<_, Option<i64>>(column)?
             .map(|value| {
                 u64::try_from(value)
@@ -149,9 +389,9 @@ fn read_usage(row: &Row<'_>) -> rusqlite::Result<UsageRecord> {
             .transpose()
     };
     Ok(UsageRecord {
-        input_tokens: read(0)?,
-        output_tokens: read(1)?,
-        cache_read_tokens: read(2)?,
-        cost_usd_micros: read(3)?,
+        input_tokens: read(start)?,
+        output_tokens: read(start + 1)?,
+        cache_read_tokens: read(start + 2)?,
+        cost_usd_micros: read(start + 3)?,
     })
 }
