@@ -394,6 +394,34 @@ fn headroom_uses_the_tightest_bucket_across_all_groups() {
     );
     let lines = [line(Stream::Stdout, "agy startup notice"), output];
     assert_eq!(AntigravityProvider::default().headroom(&lines), Some(416));
+    let snap = AntigravityProvider::default()
+        .quota_snapshot(&lines)
+        .expect("snapshot");
+    assert_eq!(snap.headroom_permille, 416);
+    assert_eq!(snap.buckets.len(), 4);
+    assert_eq!(snap.buckets[3].remaining_percent, 41);
+}
+
+#[test]
+fn quota_snapshot_parses_reset_times() {
+    use swarm_core::Timestamp;
+
+    let output = usage_status(
+        "SUCCESS",
+        serde_json::json!([{
+            "buckets": [{
+                "id": "pro-weekly",
+                "window": "weekly",
+                "remaining_fraction": 0.94,
+                "reset_time": "2026-12-05T12:30:00Z"
+            }]
+        }]),
+    );
+    let snap = AntigravityProvider::default()
+        .quota_snapshot(&[output])
+        .expect("snapshot");
+    assert_eq!(snap.buckets[0].remaining_percent, 94);
+    assert_eq!(snap.buckets[0].reset_at, Some(Timestamp(1_796_473_800_000)));
 }
 
 #[test]

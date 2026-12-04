@@ -78,11 +78,27 @@ Useful options and checks:
 swarm-cli agent login claude-1 --force --timeout-mins 15
 swarm-cli agent status
 swarm-cli agent list
+swarm-cli usage
 swarm-cli agent usage
 swarm-cli agent remove codex-1 --yes
 ```
 
 Pass `--keep-profile` to `agent remove` if you want to keep the profile folder and its login on disk.
+
+### Usage and budgets
+
+`swarm-cli usage` (and `swarm-cli agent usage`) prints one block per agent: provider, tokens over the last 5 hours / 24 hours / 7 days, a cost estimate when the CLI reported one, and a remaining line:
+
+- **Antigravity (`agy`):** exact remaining percentages and reset times from the last successful `agy usage --json` snapshot Swarm stored (refreshed while the runner is active).
+- **Claude:** `ok`, or `rate-limited, resets in …` from Swarm's recorded rate-limit state.
+- **Codex / Cursor:** used vs an optional token budget you set (labelled an **estimate**). With no budget: `no budget set`.
+
+```powershell
+swarm-cli usage
+swarm-cli usage --json
+swarm-cli agent budget codex-1 --5h 200000 --7d 2000000
+swarm-cli agent budget codex-1 --clear
+```
 
 **Antigravity (`agy`) note:** on Windows, `agy` stores its credentials in Windows Credential Manager (`gemini:antigravity`), not in a folder. That means only one Antigravity account is supported per Windows user, and Swarm refuses to add a second `agy` agent. `agy` also has no login subcommand: `swarm-cli agent login agy-1` launches `agy` interactively — sign in, then exit it.
 
@@ -270,6 +286,8 @@ Pass `--json` for machine-readable output.
 ### From the desktop app
 
 - **Board:** six columns by state (`queued`, `running`, `reviewing`, `held`, `failed`, `merged`). Click a card to open the **Task** detail panel and load its diff.
+- **Usage tab:** one card per agent (tokens over 5h / 24h / 7d, cost estimate, remaining / budget line, tokens-per-hour chart). Shows a "near limit → routing elsewhere" warning when an agent is rate-limited, Antigravity remaining is under 10%, or a Codex/Cursor budget is at least 90% used. Below the cards, a table lists recent tasks with tokens, cost, and tier (`-` until runs record a tier). Refreshes about every 10 seconds while the tab is open, and again when a run finishes.
+- **Timeline tab:** one lane per agent for the last 6 hours. Bars are runs (blue), retries (purple), and rate-limit pauses (orange); idle time is empty space. Hover a bar for the task title and times; click a bar to select that task on the board. Same refresh cadence as Usage.
 - **Diff panel:** shows the unified diff of the selected task's branch against the merge target (capped at 2 MB). Click **Diff** on a card or **Refresh** in the panel to reload.
 - **Output panel:** per-agent live stream (`text`, `tool`, `warning`, `error`, `rate_limit`), with one tab per agent.
 - **Event log:** newest-first log with filters by event kind and by the selected task.

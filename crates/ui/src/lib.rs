@@ -12,11 +12,14 @@ mod events;
 mod input;
 mod output;
 mod run_bar;
+mod timeline;
+mod usage;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Instant;
 
-use swarm_core::TaskId;
+use swarm_core::{TaskId, Timestamp};
 use swarm_engine::{AgentRow, Command, EngineHandle, EngineService, Event, EventRow, TaskRow};
 
 pub use agents::{
@@ -38,6 +41,14 @@ pub use output::{
 };
 pub use run_bar::{RunBarState, optional_path, validate_start};
 pub use swarm_engine::ProviderFactory;
+pub use timeline::{
+    HoveredBar, LANE_HEIGHT, TIMELINE_HOURS, TIMELINE_REFRESH, TimelinePanelState, bar_color,
+    kind_label, show_timeline_panel, timeline_since, x_for_time,
+};
+pub use usage::{
+    BUCKET_CHART_HEIGHT, COST_TITLE_CHARS, CentralTab, USAGE_REFRESH, UsagePanelState, format_tier,
+    format_window_tokens, remaining_line, show_usage_panel,
+};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 4;
@@ -111,6 +122,9 @@ struct SwarmApp {
     diff_panel: DiffPanelState,
     recover_panel: RecoverPanelState,
     preview_panel: PreviewPanelState,
+    central_tab: CentralTab,
+    usage_panel: UsagePanelState,
+    timeline_panel: TimelinePanelState,
 }
 
 impl SwarmApp {
@@ -134,14 +148,21 @@ impl SwarmApp {
             diff_panel: DiffPanelState::default(),
             recover_panel: RecoverPanelState::default(),
             preview_panel: PreviewPanelState::default(),
+            central_tab: CentralTab::Board,
+            usage_panel: UsagePanelState::default(),
+            timeline_panel: TimelinePanelState::default(),
         }
     }
 
     fn drain_events(&mut self) {
-        let Some(engine) = self.engine.as_ref() else {
-            return;
-        };
-        while let Some(event) = engine.try_recv() {
+        let mut pending = Vec::new();
+        if let Some(engine) = self.engine.as_ref() {
+            while let Some(event) = engine.try_recv() {
+                pending.push(event);
+            }
+        }
+        let mut saw_snapshot = false;
+        for event in pending {
             match event {
                 Event::Snapshot(snapshot) => {
                     self.agents = snapshot.agents;
@@ -157,6 +178,7 @@ impl SwarmApp {
                         self.diff_panel.clear();
                         self.recover_panel.clear_confirm();
                     }
+                    saw_snapshot = true;
                 }
                 Event::TaskQueued(_) => {}
                 Event::LoginStatus { id, status } => {
@@ -184,9 +206,80 @@ impl SwarmApp {
                 Event::PreviewAvailable { rojo } => {
                     self.preview_panel.apply_preview_available(rojo);
                 }
+                Event::Usage(dashboard) => {
+                    self.usage_panel.apply(dashboard);
+                }
+                Event::Timeline(view) => {
+                    self.timeline_panel.apply(view);
+                }
                 Event::Error(message) => {
                     self.last_error = Some(message);
                 }
+            }
+        }
+        if saw_snapshot {
+            self.refresh_dashboards_after_run();
+        }
+    }
+
+    fn refresh_dashboards_after_run(&mut self) {
+        let now = Instant::now();
+        if self.central_tab == CentralTab::Usage
+            && self.usage_panel.run_finished_since(&self.events)
+            && self.usage_panel.should_refresh(now, true)
+        {
+            self.usage_panel.mark_requested(now);
+            self.send_command(Command::RefreshUsage);
+        }
+        if self.central_tab == CentralTab::Timeline
+            && self.timeline_panel.run_finished_since(&self.events)
+            && self.timeline_panel.should_refresh(now, true)
+        {
+            self.timeline_panel.mark_requested(now);
+            self.send_command(Command::RefreshTimeline {
+                since: timeline_since(Timestamp::now()),
+            });
+        }
+    }
+
+    fn refresh_open_dashboard_tab(&mut self) {
+        let now = Instant::now();
+        match self.central_tab {
+            CentralTab::Board => {}
+            CentralTab::Usage => {
+                if self.usage_panel.should_refresh(now, false) {
+                    self.usage_panel.mark_requested(now);
+                    self.send_command(Command::RefreshUsage);
+                }
+            }
+            CentralTab::Timeline => {
+                if self.timeline_panel.should_refresh(now, false) {
+                    self.timeline_panel.mark_requested(now);
+                    self.send_command(Command::RefreshTimeline {
+                        since: timeline_since(Timestamp::now()),
+                    });
+                }
+            }
+        }
+    }
+
+    fn select_central_tab(&mut self, tab: CentralTab) {
+        if self.central_tab == tab {
+            return;
+        }
+        self.central_tab = tab;
+        let now = Instant::now();
+        match tab {
+            CentralTab::Board => {}
+            CentralTab::Usage => {
+                self.usage_panel.mark_requested(now);
+                self.send_command(Command::RefreshUsage);
+            }
+            CentralTab::Timeline => {
+                self.timeline_panel.mark_requested(now);
+                self.send_command(Command::RefreshTimeline {
+                    since: timeline_since(Timestamp::now()),
+                });
             }
         }
     }
@@ -291,6 +384,7 @@ impl eframe::App for SwarmApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.refresh_open_dashboard_tab();
 
         self.show_error_banner(ui);
         if let Some(command) = run_bar::show_run_bar(ui, &mut self.run_bar) {
@@ -326,9 +420,44 @@ impl eframe::App for SwarmApp {
                 self.submit_task();
             }
             ui.separator();
-            ui.heading("Board");
-            if let Some(action) = board::show_board(ui, &self.tasks, &mut self.selected_task) {
-                self.handle_board_action(action);
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.central_tab == CentralTab::Board, "Board")
+                    .clicked()
+                {
+                    self.select_central_tab(CentralTab::Board);
+                }
+                if ui
+                    .selectable_label(self.central_tab == CentralTab::Usage, "Usage")
+                    .clicked()
+                {
+                    self.select_central_tab(CentralTab::Usage);
+                }
+                if ui
+                    .selectable_label(self.central_tab == CentralTab::Timeline, "Timeline")
+                    .clicked()
+                {
+                    self.select_central_tab(CentralTab::Timeline);
+                }
+            });
+            ui.separator();
+            match self.central_tab {
+                CentralTab::Board => {
+                    if let Some(action) =
+                        board::show_board(ui, &self.tasks, &mut self.selected_task)
+                    {
+                        self.handle_board_action(action);
+                    }
+                }
+                CentralTab::Usage => {
+                    show_usage_panel(ui, &self.usage_panel);
+                }
+                CentralTab::Timeline => {
+                    if let Some(task) = show_timeline_panel(ui, &mut self.timeline_panel) {
+                        self.selected_task = Some(task);
+                        self.handle_board_action(BoardAction::Select(Some(task)));
+                    }
+                }
             }
         });
     }

@@ -12,7 +12,7 @@ use swarm_core::{EffortTier, ProviderKind, SessionId, Timestamp};
 use swarm_platform::process::{OutputLine, ProcessOutcome, StdinSource};
 use swarm_platform::profiles::Profile;
 
-use crate::event::{AgentEvent, RunStatus, Usage};
+use crate::event::{AgentEvent, QuotaSnapshot, RunStatus, Usage};
 
 /// What to run.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,7 +132,13 @@ pub trait Provider: Send + Sync {
 
     /// Remaining quota from login-check output in permille (0 = used up, 1000 = untouched),
     /// or `None` when the provider does not report usable quota.
-    fn headroom(&self, _status_output: &[OutputLine]) -> Option<u16> {
+    fn headroom(&self, status_output: &[OutputLine]) -> Option<u16> {
+        self.quota_snapshot(status_output)
+            .map(|s| s.headroom_permille)
+    }
+
+    /// Full remaining-quota snapshot from login-check output, when the provider reports it.
+    fn quota_snapshot(&self, _status_output: &[OutputLine]) -> Option<QuotaSnapshot> {
         None
     }
 

@@ -91,21 +91,28 @@ async fn doctor_reports_tool_status_and_only_requires_git() {
 }
 
 #[tokio::test]
-async fn agent_usage_shows_totals_and_estimated_dollars() {
+async fn usage_shows_each_agent_and_estimate_label() {
     use swarm_core::AgentId;
     use swarm_store::{DB_FILE, Store, UsageRecord};
 
     let data = DataDir::new("usage");
-    let out = swarm(&data, &["agent", "add", "codex", "worker"]).await;
-    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    for (provider, id) in [
+        ("codex", "codex-1"),
+        ("claude", "claude-1"),
+        ("cursor", "cursor-1"),
+    ] {
+        let out = swarm(&data, &["agent", "add", provider, id]).await;
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+    }
     let store = Store::open(&data.0.join(DB_FILE)).unwrap();
     let task = store.add_task("record usage").unwrap();
     store
         .record_usage(
             task.id,
-            &AgentId::new("worker").unwrap(),
+            &AgentId::new("codex-1").unwrap(),
             &UsageRecord {
-                input_tokens: Some(25),
+                input_tokens: Some(40),
+                output_tokens: Some(10),
                 cost_usd_micros: Some(12_350),
                 ..UsageRecord::default()
             },
@@ -113,26 +120,45 @@ async fn agent_usage_shows_totals_and_estimated_dollars() {
         .unwrap();
     drop(store);
 
-    let out = swarm(&data, &["agent", "usage"]).await;
+    let out = swarm(
+        &data,
+        &["agent", "budget", "codex-1", "--7d", "100", "--5h", "50"],
+    )
+    .await;
     assert_eq!(out.code, Some(0), "{}", out.stderr);
-    assert!(out.stdout.contains("estimate"), "{}", out.stdout);
-    assert!(out.stdout.contains("$0.0124"), "{}", out.stdout);
 
-    let out = swarm(&data, &["agent", "usage", "--json"]).await;
+    let out = swarm(&data, &["usage"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    for id in ["codex-1", "claude-1", "cursor-1"] {
+        assert!(out.stdout.contains(id), "{}", out.stdout);
+    }
+    assert!(out.stdout.contains("estimate"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("of 7d budget used (estimate)"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("claude: ok"), "{}", out.stdout);
+    assert!(out.stdout.contains("no budget set"), "{}", out.stdout);
+
+    let out = swarm(&data, &["usage", "--json"]).await;
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     let rows: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
-    assert_eq!(
-        rows,
-        serde_json::json!([{
-            "id": "worker",
-            "runs": 1,
-            "input_tokens": 25,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "cost_usd_micros": 12_350,
-            "cost_usd_estimate": "0.0124"
-        }])
+    assert!(rows.is_array(), "{rows}");
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "codex-1" && r["remaining"]["kind"] == "budget"),
+        "{rows}"
     );
+
+    // `agent usage` shares the same view.
+    let out = swarm(&data, &["agent", "usage"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("codex-1"), "{}", out.stdout);
+    assert!(out.stdout.contains("estimate"), "{}", out.stdout);
 }
 
 async fn swarm(data: &DataDir, args: &[&str]) -> Output {

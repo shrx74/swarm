@@ -62,6 +62,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "effort_tiers",
         sql: include_str!("../migrations/0008_effort_tiers.sql"),
     },
+    Migration {
+        version: 9,
+        name: "usage_windows",
+        sql: include_str!("../migrations/0009_usage_windows.sql"),
+    },
 ];
 
 /// Schema version this build writes.
@@ -231,7 +236,7 @@ mod tests {
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
         assert_eq!(latest_version(), 8);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("effort_tiers"));
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("usage_windows"));
     }
 
     #[test]
@@ -259,7 +264,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8]);
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9]);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         assert_eq!(
             store.task_triage(task.id).unwrap(),
@@ -295,17 +300,22 @@ mod tests {
     fn usage_migration_preserves_v4_rows() {
         use swarm_core::{AgentId, ProviderKind};
 
-        use crate::{NewAgent, Store, UsageRecord};
+        use crate::{Store, UsageRecord};
 
         let mut conn = Connection::open_in_memory().unwrap();
         crate::configure(&conn).unwrap();
         migrate(&mut conn, &MIGRATIONS[..4], 1).unwrap();
+        // Seed with the v4 column set; `add_agent` expects the latest schema.
+        conn.execute(
+            "INSERT INTO agents (id, display_name, provider, is_orchestrator, concurrency_cap,
+                                 model, created_at_ms, updated_at_ms)
+             VALUES ('worker', 'worker', 'codex', 0, 1, NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
         let mut store = Store { conn };
         let agent = AgentId::new("worker").unwrap();
         let task = store.add_task("existing task").unwrap();
-        let worker = store
-            .add_agent(NewAgent::new(agent.clone(), ProviderKind::Codex))
-            .unwrap();
         let event = store
             .add_event("dispatch", Some(task.id), Some(&agent), "existing event")
             .unwrap();
@@ -317,7 +327,8 @@ mod tests {
         );
         assert_eq!(store.schema_version().unwrap(), 8);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
-        assert_eq!(store.agent(&agent).unwrap(), Some(worker));
+        let worker = store.agent(&agent).unwrap().unwrap();
+        assert_eq!(worker.provider, ProviderKind::Codex);
         assert_eq!(store.events_for_task(task.id).unwrap(), [event]);
         assert!(store.usage_for_task(task.id).unwrap().is_empty());
         let usage = UsageRecord {
@@ -326,5 +337,45 @@ mod tests {
         };
         store.record_usage(task.id, &agent, &usage).unwrap();
         assert_eq!(store.usage_for_task(task.id).unwrap(), [usage]);
+    }
+
+    #[test]
+    fn usage_windows_migration_keeps_v7_data() {
+        use swarm_core::{AgentId, ProviderKind};
+
+        use crate::{Store, UsageRecord};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::configure(&conn).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..7], 1).unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, display_name, provider, is_orchestrator, concurrency_cap,
+                                 model, created_at_ms, updated_at_ms, rate_limited_until_ms,
+                                 rate_limit_streak)
+             VALUES ('worker', 'worker', 'claude', 0, 1, NULL, 1, 1, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        let mut store = Store { conn };
+        let agent = AgentId::new("worker").unwrap();
+        let task = store.add_task("keep me").unwrap();
+        let usage = UsageRecord {
+            input_tokens: Some(9),
+            output_tokens: Some(1),
+            cost_usd_micros: Some(100),
+            ..UsageRecord::default()
+        };
+        store.record_usage(task.id, &agent, &usage).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 7);
+
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9]);
+        assert_eq!(store.schema_version().unwrap(), 9);
+        let worker = store.agent(&agent).unwrap().unwrap();
+        assert_eq!(worker.provider, ProviderKind::Claude);
+        assert_eq!(store.usage_for_task(task.id).unwrap(), [usage]);
+        assert_eq!(
+            store.agent_budget(&agent).unwrap(),
+            crate::AgentBudget::default()
+        );
     }
 }

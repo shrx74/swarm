@@ -18,6 +18,8 @@ pub mod review;
 pub mod runner;
 pub mod schedule;
 pub mod service;
+pub mod timeline;
+pub mod usage;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
@@ -55,6 +57,18 @@ pub use service::{
     ProviderFactory, RUNNER_IDLE_POLL, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH,
     ServiceError, Snapshot, TaskRow, login_cli_missing_message, resolve_login_cli,
 };
+pub use timeline::{
+    DEFAULT_TIMELINE_HOURS, HOUR_MS, TimelineBar, TimelineBarKind, TimelineLane, TimelineView,
+    timeline_view, timeline_view_hours,
+};
+pub use usage::{
+    AGY_NEAR_LIMIT_REMAINING_PERCENT, AgentUsageEntry, AgentUsageView,
+    BUDGET_NEAR_LIMIT_USED_PERCENT, BudgetRemaining, ClaudeRemaining, RemainingStatus, TaskCostRow,
+    USAGE_RECENT_TASKS, UsageDashboard, agent_usage_view, near_limit_warning,
+    persist_provider_quota, usage_dashboard, usage_views,
+};
+// Re-export store usage shapes the dashboard views carry so UI/tests need not depend on store.
+pub use swarm_store::{UsageBucket, WindowUsage};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;

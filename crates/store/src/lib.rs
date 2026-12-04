@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use swarm_core::{TaskId, Timestamp};
 
-pub use agents::{AgentRecord, NewAgent};
+pub use agents::{AgentBudget, AgentRecord, NewAgent};
 pub use board::{BoardAgent, BoardSnapshot, BoardTask};
 pub use events::{EventRecord, MAX_EVENT_MESSAGE_CHARS};
 pub use limits::{Backoff, RateLimit};
@@ -32,7 +32,10 @@ pub use output::MAX_TASK_OUTPUT_CHARS;
 pub use plans::{SUBTASK_SPEC_VERSION, SubtaskSpec, TriageKind};
 pub use runs::TaskRun;
 pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};
-pub use usage::{AgentUsageTotals, RunRecord, UsageRecord};
+pub use usage::{
+    AgentUsageTotals, BUCKET_1H_MS, QuotaBucket, QuotaSnapshot, RunRecord, TaskUsageSummary,
+    UsageBucket, UsageRecord, WINDOW_5H_MS, WINDOW_7D_MS, WINDOW_24H_MS, WindowUsage,
+};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 2;
