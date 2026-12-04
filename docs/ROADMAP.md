@@ -68,20 +68,23 @@ Legend: [x] done · [ ] open
   schema against each CLI's rules (Codex `--output-schema` strict mode wants every property
   required and `additionalProperties: false`; optional fields may need `null` unions).
 - [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
-- [ ] M4.5 Review step for planned tasks: diff vs acceptance list
+- [x] M4.5 Review step for planned tasks: diff vs acceptance list
+- [ ] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
+- [ ] M5.2b Login check off the engine thread (today it blocks other app commands up to 60 s)
+- [ ] M6.3b Start/stop `rojo serve` for a task's preview port from the CLI and the app
 - [ ] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
 - [x] M4.9 agy adapter runs with `--mode accept-edits` (default mode denies even reads) and the
   agy worker prompt forbids shell commands: a denied command ends the turn
 - [ ] M4.3c Read-only planning: run orchestrator questions where they cannot edit the game
   (today `CliOrchestrator` runs in the folder it is given, with the worker permissions). Verify the
   Codex strict schema (`$ref` with siblings) in one live run
-- [ ] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
+- [x] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
 - [ ] M4.7 Safety net for "simple" tasks that touch too many files or locked files
 - [x] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
 
 ## M5 — Desktop app (egui)
 - [x] M5.1 App shell, engine runs off the UI thread (`engine::service` + channels)
-- [ ] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
+- [x] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
 - [x] M5.3 Task input + board
 - [ ] M5.4 Live output per agent
 - [ ] M5.5 Diff viewer
@@ -90,7 +93,7 @@ Legend: [x] done · [ ] open
 ## M6 — Roblox and polish
 - [x] M6.1 Roblox profile: `selene`, `stylua --check`, `rojo build`
 - [ ] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time)
-- [ ] M6.3 Optional per-task Rojo preview port
+- [x] M6.3 Optional per-task Rojo preview port
 - [x] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
 - [ ] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
 - [ ] M6.5 Rate-limit failover polish (reset times, backoff)

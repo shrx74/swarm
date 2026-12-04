@@ -81,6 +81,20 @@ _Last updated: 2026-12-04_
   `git merge-tree --write-tree` (Git 2.38+; nothing checked out is touched). `ConflictWatch`
   logs `conflict_warning` / `conflict_cleared` once per change. One-shot for now (M6.4b).
 
+- **M4.2b** Run loop (`engine::runner`, `swarm-cli run --repo <path> [--profile <toml>]`):
+  triage → simple tasks straight to a free agent, multi tasks planned into child tasks
+  (migration 7: `triage`, `parent_id`, versioned `spec_json`) that start when their dependencies
+  merge → runs in parallel under the lock manager, one thread + DB connection each → serial
+  merge queue → a planned task closes when all subtasks merge, or is held when one fails.
+  Fixed on the way: IMMEDIATE write transactions (two writers got "database is locked") and
+  serialised worktree create/remove (git's `.git/config` lock).
+- **M4.5** `engine::review`: typed pass/fail review of a diff against the acceptance list,
+  re-asked once. Not yet called by the run loop (M4.5b).
+- **M5.2** Agents panel: add / remove / make orchestrator / check login from the app (login
+  itself still `swarm-cli agent login <id>`).
+- **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
+  Swarm's scratch files (`SWARM_SCRATCH_FILES`) are never listed as changes nor committed.
+
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.

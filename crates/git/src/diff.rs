@@ -5,6 +5,20 @@ use std::path::{Path, PathBuf};
 use crate::GitError;
 use crate::run::git;
 
+/// Files Swarm itself writes into a worktree (a Rojo preview project, the `rojo build` check
+/// output). They are never an agent's change: not listed by [`changed_paths`] and never
+/// committed.
+pub const SWARM_SCRATCH_FILES: &[&str] = &[".swarm-preview.project.json", ".swarm-check.rbxl"];
+
+/// `-- . :(exclude)<file>...` for every [`SWARM_SCRATCH_FILES`] entry.
+pub(crate) fn pathspec_without_scratch() -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["--".into(), ".".into()];
+    for file in SWARM_SCRATCH_FILES {
+        args.push(format!(":(top,exclude,literal){file}").into());
+    }
+    args
+}
+
 /// Every path that differs from `HEAD` in `worktree`, including untracked files.
 ///
 /// Paths use forward slashes and are relative to the worktree root. `.git` itself is never
@@ -21,7 +35,10 @@ pub async fn changed_paths(worktree: &Path) -> Result<Vec<String>, GitError> {
             "--porcelain=v1".into(),
             "-uall".into(),
             "--ignore-submodules=all".into(),
-        ],
+        ]
+        .into_iter()
+        .chain(pathspec_without_scratch())
+        .collect::<Vec<_>>(),
     )
     .await?;
     Ok(parse_porcelain(&text))

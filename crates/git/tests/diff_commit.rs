@@ -122,3 +122,38 @@ async fn previews_clean_and_conflicting_branches_without_touching_checkout() {
         Err(GitError::Command { .. })
     ));
 }
+
+#[tokio::test]
+async fn swarm_scratch_files_are_never_listed_or_committed() {
+    let tmp = Temp::new("scratch");
+    let repo = tmp.0.join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    git(&repo, &["init", "-b", "main"]).await;
+    git(&repo, &["config", "user.email", "test@example.com"]).await;
+    git(&repo, &["config", "user.name", "Test"]).await;
+    std::fs::write(repo.join("README"), "one\n").unwrap();
+    git(&repo, &["add", "README"]).await;
+    git(&repo, &["commit", "-m", "init"]).await;
+
+    for file in swarm_git::SWARM_SCRATCH_FILES {
+        std::fs::write(repo.join(file), "scratch\n").unwrap();
+    }
+    assert!(changed_paths(&repo).await.unwrap().is_empty());
+    assert!(matches!(
+        commit_all(&repo, "swarm: t1").await.unwrap(),
+        CommitOutcome::Empty
+    ));
+
+    // Only the top-level file is Swarm's; a same-named file deeper down is the agent's.
+    std::fs::write(repo.join("sub").join(".swarm-check.rbxl"), "agent\n").unwrap();
+    std::fs::write(repo.join("real.luau"), "x\n").unwrap();
+    let paths = changed_paths(&repo).await.unwrap();
+    assert_eq!(paths, ["real.luau", "sub/.swarm-check.rbxl"], "{paths:?}");
+    assert!(matches!(
+        commit_all(&repo, "swarm: t2").await.unwrap(),
+        CommitOutcome::Committed { .. }
+    ));
+    for file in swarm_git::SWARM_SCRATCH_FILES {
+        assert!(repo.join(file).is_file(), "scratch file kept on disk");
+    }
+}

@@ -304,6 +304,11 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_file_is_one_git_never_commits() {
+        assert!(swarm_git::SWARM_SCRATCH_FILES.contains(&PREVIEW_PROJECT_FILE));
+    }
+
+    #[test]
     fn default_pool_uses_expected_range() {
         let pool = PortPool::default();
         assert_eq!(pool.range(), DEFAULT_PORT_START..=DEFAULT_PORT_END);
