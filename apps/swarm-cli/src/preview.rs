@@ -1,10 +1,10 @@
 //! `swarm-cli task preview`: serve one task worktree to Roblox Studio.
 
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 
 use anyhow::{Context as _, bail, ensure};
 use swarm_core::TaskId;
-use swarm_engine::preview::{DEFAULT_PROJECT_FILE, PortPool, PreviewServer};
+use swarm_engine::preview::{DEFAULT_PROJECT_FILE, PortPool, start_managed, stop_managed};
 use tokio_util::sync::CancellationToken;
 
 use crate::Cli;
@@ -44,9 +44,8 @@ pub async fn run(
         Some(port) => PortPool::new(port..=port),
         None => PortPool::default(),
     };
-    let port = ports.allocate(id)?;
-    let mut server = PreviewServer::start_project(&run.worktree, &opts.project, port, &opts.rojo)?;
-    let project_path = server.project_path().map(std::path::Path::to_path_buf);
+    let mut server = start_managed(&mut ports, id, &run.worktree, &opts.project, &opts.rojo)?;
+    let port = server.port();
 
     let result = async {
         cli.store
@@ -70,17 +69,9 @@ pub async fn run(
     }
     .await;
 
-    server.stop().await;
-    let cleanup = if let Some(path) = project_path {
-        match std::fs::remove_file(&path) {
-            Err(err) if err.kind() != ErrorKind::NotFound => {
-                Err(err).with_context(|| format!("could not remove preview file {path:?}"))
-            }
-            _ => Ok(()),
-        }
-    } else {
-        Ok(())
-    };
+    let cleanup = stop_managed(&mut ports, id, server)
+        .await
+        .with_context(|| format!("could not clean up preview for {id}"));
     let event = cli.store.add_event("preview", Some(id), None, "stopped");
     cleanup?;
     event?;

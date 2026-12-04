@@ -24,8 +24,9 @@ pub use agents::{
     format_load_line, format_usage_line, login_command, validate_add_form,
 };
 pub use board::{
-    BOARD_STATES, BoardAction, CARD_PROMPT_CHARS, DISCARD_CONFIRM, RecoverButton,
-    RecoverPanelState, group_tasks_by_state, recover_buttons_for_state,
+    BOARD_STATES, BoardAction, CARD_PROMPT_CHARS, DISCARD_CONFIRM, PreviewButtonState,
+    PreviewPanelState, RecoverButton, RecoverPanelState, group_tasks_by_state,
+    preview_button_state, recover_buttons_for_state,
 };
 pub use diff::{
     DiffLineKind, DiffPanelState, classify_diff_line, diff_line_color, show_diff_panel,
@@ -109,6 +110,7 @@ struct SwarmApp {
     output_panel: OutputPanelState,
     diff_panel: DiffPanelState,
     recover_panel: RecoverPanelState,
+    preview_panel: PreviewPanelState,
 }
 
 impl SwarmApp {
@@ -131,6 +133,7 @@ impl SwarmApp {
             output_panel: OutputPanelState::default(),
             diff_panel: DiffPanelState::default(),
             recover_panel: RecoverPanelState::default(),
+            preview_panel: PreviewPanelState::default(),
         }
     }
 
@@ -168,6 +171,16 @@ impl SwarmApp {
                 Event::TaskAction { task, message } => {
                     self.recover_panel.apply_task_action(task, message);
                 }
+                Event::Preview {
+                    task,
+                    port,
+                    message,
+                } => {
+                    self.preview_panel.apply_preview(task, port, message);
+                }
+                Event::PreviewAvailable { rojo } => {
+                    self.preview_panel.apply_preview_available(rojo);
+                }
                 Event::Error(message) => {
                     self.last_error = Some(message);
                 }
@@ -201,6 +214,15 @@ impl SwarmApp {
             }
             BoardAction::Discard(task) => {
                 self.send_command(Command::DiscardTask { task });
+            }
+            BoardAction::StartPreview(task) => {
+                self.send_command(Command::StartPreview {
+                    task,
+                    rojo: String::new(),
+                });
+            }
+            BoardAction::StopPreview(task) => {
+                self.send_command(Command::StopPreview { task });
             }
         }
     }
@@ -287,6 +309,7 @@ impl eframe::App for SwarmApp {
             &self.events,
             self.selected_task,
             &mut self.recover_panel,
+            &self.preview_panel,
         ) {
             self.handle_board_action(action);
         }
@@ -331,6 +354,7 @@ mod tests {
             reason: None,
             agent_id: None,
             branch: None,
+            has_worktree: false,
         }
     }
 

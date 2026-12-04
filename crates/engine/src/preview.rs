@@ -303,6 +303,67 @@ pub fn serve_command(preview_file: &Path) -> (String, Vec<String>) {
     )
 }
 
+/// Whether a project profile runs Rojo (so the app may offer a per-task preview).
+pub fn profile_has_rojo(profile: &crate::checks::ProjectProfile) -> bool {
+    profile
+        .checks()
+        .iter()
+        .any(|check| check.program.trim() == "rojo")
+}
+
+/// Task states that keep a worktree on disk and may host a preview.
+pub fn previewable_state(state: &str) -> bool {
+    matches!(state, "running" | "reviewing" | "held")
+}
+
+/// Delete a generated `.swarm-preview.project.json`. Missing files are ignored.
+pub fn remove_preview_project(path: &Path) -> Result<(), PreviewError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(PreviewError::WriteProject {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Allocate a port, write the preview project, and start the server.
+///
+/// On failure the port is released. Requires an active Tokio runtime
+/// ([`PreviewServer::start_project`]).
+pub fn start_managed(
+    pool: &mut PortPool,
+    task: TaskId,
+    worktree: &Path,
+    project_file: &str,
+    rojo: &str,
+) -> Result<PreviewServer, PreviewError> {
+    let port = pool.allocate(task)?;
+    match PreviewServer::start_project(worktree, project_file, port, rojo) {
+        Ok(server) => Ok(server),
+        Err(err) => {
+            pool.release(task);
+            Err(err)
+        }
+    }
+}
+
+/// Stop a preview server, remove its project file, and release its port.
+pub async fn stop_managed(
+    pool: &mut PortPool,
+    task: TaskId,
+    server: PreviewServer,
+) -> Result<(), PreviewError> {
+    let project_path = server.project_path().map(Path::to_path_buf);
+    server.stop().await;
+    pool.release(task);
+    if let Some(path) = project_path {
+        remove_preview_project(&path)?;
+    }
+    Ok(())
+}
+
 /// A running `rojo serve` process (or stand-in executable) serving one task's preview port.
 ///
 /// The child process runs through `swarm_platform::process` on a background Tokio task with a

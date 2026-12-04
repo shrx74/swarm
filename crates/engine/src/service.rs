@@ -20,6 +20,10 @@ use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, Ne
 use tokio_util::sync::CancellationToken;
 
 use crate::checks::ProjectProfile;
+use crate::preview::{
+    DEFAULT_PROJECT_FILE, PortPool, PreviewServer, previewable_state, profile_has_rojo,
+    start_managed, stop_managed,
+};
 use crate::runner::{Runner, RunnerAgent, RunnerConfig};
 
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
@@ -139,6 +143,18 @@ pub enum Command {
         /// Folder for worktrees.
         worktree_root: PathBuf,
     },
+    /// Start `rojo serve` for a task worktree (running / reviewing / held).
+    StartPreview {
+        /// Task whose worktree should be served.
+        task: TaskId,
+        /// Rojo program to run. Empty string means the engine's default (`"rojo"` on `PATH`).
+        rojo: String,
+    },
+    /// Stop a task's preview server and free its port.
+    StopPreview {
+        /// Task whose preview should stop.
+        task: TaskId,
+    },
     /// Stop the background thread.
     Shutdown,
 }
@@ -212,6 +228,8 @@ pub struct TaskRow {
     pub agent_id: Option<String>,
     /// Task branch name, if any.
     pub branch: Option<String>,
+    /// Whether the recorded worktree folder still exists on disk.
+    pub has_worktree: bool,
 }
 
 impl From<&BoardTask> for TaskRow {
@@ -223,6 +241,7 @@ impl From<&BoardTask> for TaskRow {
             reason: t.reason.clone(),
             agent_id: t.agent_id.as_ref().map(|id| id.as_str().to_owned()),
             branch: t.branch.clone(),
+            has_worktree: false,
         }
     }
 }
@@ -316,6 +335,22 @@ pub enum Event {
         task: TaskId,
         /// Human-readable outcome (success or why it was refused).
         message: String,
+    },
+    /// Rojo preview started, stopped, or failed for a task ([`Command::StartPreview`]).
+    Preview {
+        /// Task the preview belongs to.
+        task: TaskId,
+        /// Listening port while serving; `None` after stop or failure.
+        port: Option<u16>,
+        /// Human-readable status (`serving on port …`, `stopped`, …).
+        message: String,
+    },
+    /// Whether the loaded project profile runs Rojo (so the app may offer Preview).
+    ///
+    /// Emitted when [`Command::StartRunner`] loads a profile (including `None` → no checks).
+    PreviewAvailable {
+        /// `true` when the profile's checks include a `rojo` program.
+        rojo: bool,
     },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
@@ -472,6 +507,8 @@ fn engine_thread(
     let mut merge_target = DEFAULT_DIFF_TARGET.to_owned();
     // Repo + worktree root from the last successful StartRunner (or SetRepo).
     let mut runner_paths: Option<RunnerPaths> = None;
+    // Per-task Rojo preview servers (M6.3c).
+    let mut previews = ActivePreviews::default();
     // Login checks run on the tokio runtime so the engine thread stays free (M5.2b).
     let login_cancel = CancellationToken::new();
     let login_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -483,11 +520,33 @@ fn engine_thread(
     loop {
         reap_runner_if_finished(&mut active_runner, &event_tx, &waker);
         login_tasks.retain(|task| !task.is_finished());
+        if let Some(store) = store.as_mut() {
+            reap_previews(PreviewCtx {
+                store,
+                runtime: &runtime,
+                previews: &mut previews,
+                last_snapshot: &mut last_snapshot,
+                event_tx: &event_tx,
+                waker: &waker,
+            });
+        }
         match cmd_rx.recv_timeout(SNAPSHOT_REFRESH) {
             Ok(Command::Shutdown) => {
                 login_cancel.cancel();
                 for task in login_tasks.drain(..) {
                     let _ = runtime.block_on(task);
+                }
+                if let Some(store) = store.as_mut() {
+                    stop_all_previews(PreviewCtx {
+                        store,
+                        runtime: &runtime,
+                        previews: &mut previews,
+                        last_snapshot: &mut last_snapshot,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    });
+                } else {
+                    drop_all_previews(&runtime, &mut previews);
                 }
                 if let Some(runner) = active_runner.take() {
                     runner.cancel.cancel();
@@ -621,7 +680,58 @@ fn engine_thread(
                     },
                 ),
             },
-            Ok(Command::StopRunner) => stop_runner(&mut active_runner, &event_tx, &waker),
+            Ok(Command::StopRunner) => {
+                if let Some(store) = store.as_mut() {
+                    stop_all_previews(PreviewCtx {
+                        store,
+                        runtime: &runtime,
+                        previews: &mut previews,
+                        last_snapshot: &mut last_snapshot,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    });
+                } else {
+                    drop_all_previews(&runtime, &mut previews);
+                }
+                stop_runner(&mut active_runner, &event_tx, &waker);
+            }
+            Ok(Command::StartPreview { task, rojo }) => match store.as_mut() {
+                Some(store) => start_preview(
+                    PreviewCtx {
+                        store,
+                        runtime: &runtime,
+                        previews: &mut previews,
+                        last_snapshot: &mut last_snapshot,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    },
+                    task,
+                    &rojo,
+                ),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::StopPreview { task }) => match store.as_mut() {
+                Some(store) => {
+                    if !stop_preview_if_any(
+                        PreviewCtx {
+                            store,
+                            runtime: &runtime,
+                            previews: &mut previews,
+                            last_snapshot: &mut last_snapshot,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        task,
+                    ) {
+                        emit(
+                            &event_tx,
+                            &waker,
+                            Event::Error(format!("no preview running for {task}")),
+                        );
+                    }
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
             Ok(Command::LoadDiff { task }) => match store.as_ref() {
                 Some(store) => load_diff(
                     store,
@@ -643,15 +753,28 @@ fn engine_thread(
                 });
             }
             Ok(Command::RequeueTask { task }) => match store.as_mut() {
-                Some(store) => recover_requeue(
-                    store,
-                    &runtime,
-                    runner_paths.as_ref(),
-                    task,
-                    &mut last_snapshot,
-                    &event_tx,
-                    &waker,
-                ),
+                Some(store) => {
+                    stop_preview_if_any(
+                        PreviewCtx {
+                            store,
+                            runtime: &runtime,
+                            previews: &mut previews,
+                            last_snapshot: &mut last_snapshot,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        task,
+                    );
+                    recover_requeue(
+                        store,
+                        &runtime,
+                        runner_paths.as_ref(),
+                        task,
+                        &mut last_snapshot,
+                        &event_tx,
+                        &waker,
+                    );
+                }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
             Ok(Command::AcceptTask { task }) => match store.as_mut() {
@@ -661,15 +784,28 @@ fn engine_thread(
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
             Ok(Command::DiscardTask { task }) => match store.as_mut() {
-                Some(store) => recover_discard(
-                    store,
-                    &runtime,
-                    runner_paths.as_ref(),
-                    task,
-                    &mut last_snapshot,
-                    &event_tx,
-                    &waker,
-                ),
+                Some(store) => {
+                    stop_preview_if_any(
+                        PreviewCtx {
+                            store,
+                            runtime: &runtime,
+                            previews: &mut previews,
+                            last_snapshot: &mut last_snapshot,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        task,
+                    );
+                    recover_discard(
+                        store,
+                        &runtime,
+                        runner_paths.as_ref(),
+                        task,
+                        &mut last_snapshot,
+                        &event_tx,
+                        &waker,
+                    );
+                }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
             Err(RecvTimeoutError::Timeout) => {
@@ -681,6 +817,18 @@ fn engine_thread(
                 login_cancel.cancel();
                 for task in login_tasks.drain(..) {
                     let _ = runtime.block_on(task);
+                }
+                if let Some(store) = store.as_mut() {
+                    stop_all_previews(PreviewCtx {
+                        store,
+                        runtime: &runtime,
+                        previews: &mut previews,
+                        last_snapshot: &mut last_snapshot,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    });
+                } else {
+                    drop_all_previews(&runtime, &mut previews);
                 }
                 if let Some(runner) = active_runner.take() {
                     runner.cancel.cancel();
@@ -696,6 +844,13 @@ fn engine_thread(
 struct ActiveRunner {
     cancel: CancellationToken,
     join: JoinHandle<Result<(), String>>,
+}
+
+/// Running Rojo preview servers owned by the engine thread.
+#[derive(Default)]
+struct ActivePreviews {
+    pool: PortPool,
+    servers: BTreeMap<TaskId, PreviewServer>,
 }
 
 /// Repo paths remembered from [`Command::StartRunner`] / [`Command::SetRepo`] for recovery.
@@ -812,6 +967,11 @@ fn start_runner(
                 emit(
                     ctx.event_tx,
                     ctx.waker,
+                    Event::PreviewAvailable { rojo: false },
+                );
+                emit(
+                    ctx.event_tx,
+                    ctx.waker,
                     Event::RunnerState {
                         running: false,
                         message: format!("could not load profile: {err}"),
@@ -822,6 +982,13 @@ fn start_runner(
         },
         None => ProjectProfile::without_checks("none"),
     };
+    emit(
+        ctx.event_tx,
+        ctx.waker,
+        Event::PreviewAvailable {
+            rojo: profile_has_rojo(&profile),
+        },
+    );
 
     // Fast path only: build agent handles without login checks (those run on the runner thread).
     let agents =
@@ -912,6 +1079,274 @@ fn start_runner(
         },
     );
     true
+}
+
+struct PreviewCtx<'a> {
+    store: &'a mut Store,
+    runtime: &'a tokio::runtime::Runtime,
+    previews: &'a mut ActivePreviews,
+    last_snapshot: &'a mut Option<Snapshot>,
+    event_tx: &'a Sender<Event>,
+    waker: &'a Arc<dyn Fn() + Send + Sync>,
+}
+
+fn start_preview(ctx: PreviewCtx<'_>, task: TaskId, rojo: &str) {
+    if let Some(server) = ctx.previews.servers.get(&task) {
+        let port = server.port();
+        let message = format!("preview for {task} is already running on port {port}");
+        if let Err(err) = ctx.store.add_event("preview", Some(task), None, &message) {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("could not record preview event: {err}")),
+            );
+        }
+        emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        push_snapshot_if_changed(ctx.store, ctx.last_snapshot, ctx.event_tx, ctx.waker);
+        return;
+    }
+
+    let record = match ctx.store.task(task) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            let message = format!("no task named {task}");
+            preview_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                task,
+                None,
+                &message,
+            );
+            emit(ctx.event_tx, ctx.waker, Event::Error(message));
+            return;
+        }
+        Err(err) => {
+            emit(ctx.event_tx, ctx.waker, Event::Error(err.to_string()));
+            return;
+        }
+    };
+    if !previewable_state(record.state().name()) {
+        let message = format!(
+            "task {task} is {}; preview needs running, reviewing, or held",
+            record.state().name()
+        );
+        preview_side_effect(
+            ctx.store,
+            ctx.last_snapshot,
+            ctx.event_tx,
+            ctx.waker,
+            task,
+            None,
+            &message,
+        );
+        emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        return;
+    }
+
+    let run = match ctx.store.task_run(task) {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            let message = format!("task {task} has no worktree");
+            preview_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                task,
+                None,
+                &message,
+            );
+            emit(ctx.event_tx, ctx.waker, Event::Error(message));
+            return;
+        }
+        Err(err) => {
+            emit(ctx.event_tx, ctx.waker, Event::Error(err.to_string()));
+            return;
+        }
+    };
+    if !run.worktree.is_dir() {
+        let message = format!(
+            "task {task} worktree folder is missing or inaccessible: {}",
+            run.worktree.display()
+        );
+        preview_side_effect(
+            ctx.store,
+            ctx.last_snapshot,
+            ctx.event_tx,
+            ctx.waker,
+            task,
+            None,
+            &message,
+        );
+        emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        return;
+    }
+
+    let rojo = if rojo.trim().is_empty() {
+        "rojo"
+    } else {
+        rojo.trim()
+    };
+    // Enter the runtime so PreviewServer can spawn without blocking this thread on the child.
+    let server = {
+        let _enter = ctx.runtime.enter();
+        start_managed(
+            &mut ctx.previews.pool,
+            task,
+            &run.worktree,
+            DEFAULT_PROJECT_FILE,
+            rojo,
+        )
+    };
+    match server {
+        Ok(server) => {
+            let port = server.port();
+            let message = format!("serving on port {port}");
+            ctx.previews.servers.insert(task, server);
+            preview_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                task,
+                Some(port),
+                &message,
+            );
+        }
+        Err(err) => {
+            let message = format!("preview for {task} failed: {err}");
+            preview_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                task,
+                None,
+                &message,
+            );
+            emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        }
+    }
+}
+
+/// Stop one task's preview when present. Returns whether a server was stopped.
+fn stop_preview_if_any(ctx: PreviewCtx<'_>, task: TaskId) -> bool {
+    let Some(server) = ctx.previews.servers.remove(&task) else {
+        return false;
+    };
+    if let Err(err) = ctx
+        .runtime
+        .block_on(stop_managed(&mut ctx.previews.pool, task, server))
+    {
+        let message = format!("preview for {task} stop cleanup failed: {err}");
+        preview_side_effect(
+            ctx.store,
+            ctx.last_snapshot,
+            ctx.event_tx,
+            ctx.waker,
+            task,
+            None,
+            &message,
+        );
+        emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        return true;
+    }
+    preview_side_effect(
+        ctx.store,
+        ctx.last_snapshot,
+        ctx.event_tx,
+        ctx.waker,
+        task,
+        None,
+        "stopped",
+    );
+    true
+}
+
+fn stop_all_previews(ctx: PreviewCtx<'_>) {
+    let tasks: Vec<TaskId> = ctx.previews.servers.keys().copied().collect();
+    for task in tasks {
+        stop_preview_if_any(
+            PreviewCtx {
+                store: ctx.store,
+                runtime: ctx.runtime,
+                previews: ctx.previews,
+                last_snapshot: ctx.last_snapshot,
+                event_tx: ctx.event_tx,
+                waker: ctx.waker,
+            },
+            task,
+        );
+    }
+}
+
+fn drop_all_previews(runtime: &tokio::runtime::Runtime, previews: &mut ActivePreviews) {
+    let servers = std::mem::take(&mut previews.servers);
+    for (task, server) in servers {
+        let _ = runtime.block_on(stop_managed(&mut previews.pool, task, server));
+    }
+}
+
+/// Stop previews whose process died or whose task left running/reviewing/held.
+fn reap_previews(ctx: PreviewCtx<'_>) {
+    if ctx.previews.servers.is_empty() {
+        return;
+    }
+    let mut stop = Vec::new();
+    for (task, server) in &ctx.previews.servers {
+        if !server.is_running() {
+            stop.push(*task);
+            continue;
+        }
+        match ctx.store.task(*task) {
+            Ok(Some(record)) if previewable_state(record.state().name()) => {}
+            Ok(_) => stop.push(*task),
+            Err(_) => stop.push(*task),
+        }
+    }
+    for task in stop {
+        stop_preview_if_any(
+            PreviewCtx {
+                store: ctx.store,
+                runtime: ctx.runtime,
+                previews: ctx.previews,
+                last_snapshot: ctx.last_snapshot,
+                event_tx: ctx.event_tx,
+                waker: ctx.waker,
+            },
+            task,
+        );
+    }
+}
+
+fn preview_side_effect(
+    store: &mut Store,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+    task: TaskId,
+    port: Option<u16>,
+    message: &str,
+) {
+    if let Err(err) = store.add_event("preview", Some(task), None, message) {
+        emit(
+            event_tx,
+            waker,
+            Event::Error(format!("could not record preview event: {err}")),
+        );
+    }
+    emit(
+        event_tx,
+        waker,
+        Event::Preview {
+            task,
+            port,
+            message: message.to_owned(),
+        },
+    );
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
 }
 
 fn load_diff(
@@ -1645,6 +2080,13 @@ fn build_snapshot(store: &Store) -> Result<Snapshot, String> {
         .board_snapshot(SNAPSHOT_EVENT_LIMIT)
         .map_err(|e| e.to_string())?;
     let mut snapshot = Snapshot::from(&board);
+    for task in &mut snapshot.tasks {
+        task.has_worktree = match store.task_run(task.id) {
+            Ok(Some(run)) => run.worktree.is_dir(),
+            Ok(None) => false,
+            Err(err) => return Err(err.to_string()),
+        };
+    }
     snapshot.agent_output = agent_output_from_store(store)?;
     Ok(snapshot)
 }
@@ -3322,6 +3764,325 @@ mod tests {
             message.contains("start the runner once so Swarm knows the repo"),
             "{message}"
         );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_rojo() -> String {
+        swarm_testkit::fake_agent_exe()
+            .expect("build swarm-testkit's fake-agent")
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    }
+
+    /// Running task with a Rojo project that fake-agent will serve on `servePort`.
+    fn setup_preview_task(tag: &str) -> (PathBuf, EngineHandle, TaskId, PathBuf) {
+        let dir = temp_data_dir(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let worktree = dir.join("wt-preview");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(crate::preview::DEFAULT_PROJECT_FILE),
+            r#"{"name":"demo","tree":{"$className":"DataModel"},"fakeAgentSleepMs":60000}"#,
+        )
+        .unwrap();
+        let worktree = dunce::canonicalize(&worktree).unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+        handle
+            .send(Command::SubmitTask("preview this".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        let mut store = Store::open(&dir.join(DB_FILE)).unwrap();
+        store
+            .add_agent(NewAgent::new(
+                AgentId::new("worker").unwrap(),
+                ProviderKind::Codex,
+            ))
+            .unwrap();
+        store.transition_task(task_id, TaskState::Running).unwrap();
+        store
+            .set_task_run(&TaskRun {
+                task: task_id,
+                agent: AgentId::new("worker").unwrap(),
+                worktree: worktree.clone(),
+                branch: "swarm/preview".into(),
+                session_id: None,
+            })
+            .unwrap();
+        drop(store);
+
+        (dir, handle, task_id, worktree)
+    }
+
+    fn wait_until_port_accepts(port: u16) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for preview port {port}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn start_preview_emits_port_and_accepts_connections() {
+        let (dir, handle, task_id, _wt) = setup_preview_task("preview-start");
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview {
+            task,
+            port,
+            message,
+        } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        })
+        else {
+            panic!("expected Preview with port");
+        };
+        assert_eq!(task, task_id);
+        let port = port.expect("port");
+        assert!(
+            message.contains(&format!("serving on port {port}")),
+            "{message}"
+        );
+        wait_until_port_accepts(port);
+
+        let store = Store::open(&dir.join(DB_FILE)).unwrap();
+        let events = store.events_for_task(task_id).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "preview" && e.message.contains("serving on port")),
+            "{events:?}"
+        );
+
+        handle.send(Command::StopPreview { task: task_id }).unwrap();
+        let Event::Preview { task, port, .. } = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        ) else {
+            panic!("expected stopped Preview");
+        };
+        assert_eq!(task, task_id);
+        assert!(port.is_none());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_start_preview_is_refused() {
+        let (dir, handle, task_id, _wt) = setup_preview_task("preview-dup");
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview { port, .. } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        }) else {
+            panic!("expected Preview with port");
+        };
+        let port = port.expect("port");
+        wait_until_port_accepts(port);
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Error(message) = wait_for(&handle, |e| matches!(e, Event::Error(_))) else {
+            panic!("expected Error refusing second start");
+        };
+        assert!(
+            message.contains("already running") && message.contains(&port.to_string()),
+            "{message}"
+        );
+
+        handle.send(Command::StopPreview { task: task_id }).unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_preview_frees_the_port() {
+        let (dir, handle, task_id, _wt) = setup_preview_task("preview-free");
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview { port, .. } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        }) else {
+            panic!("expected Preview with port");
+        };
+        let port = port.expect("port");
+        wait_until_port_accepts(port);
+
+        handle.send(Command::StopPreview { task: task_id }).unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "port {port} was not freed after stop"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_runner_emits_preview_available_for_rojo_and_non_rojo_profiles() {
+        let dir = temp_data_dir("preview-avail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+
+        let with_rojo = dir.join("with-rojo.toml");
+        std::fs::write(
+            &with_rojo,
+            r#"version = 1
+name = "roblox"
+[[checks]]
+program = "rojo"
+args = ["build", "default.project.json"]
+"#,
+        )
+        .unwrap();
+        let without_rojo = dir.join("without-rojo.toml");
+        std::fs::write(
+            &without_rojo,
+            r#"version = 1
+name = "plain"
+[[checks]]
+program = "selene"
+args = ["src"]
+"#,
+        )
+        .unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        // No agents → StartRunner fails after the profile load, but PreviewAvailable still fires.
+        handle
+            .send(Command::StartRunner {
+                repo: repo.clone(),
+                target: "main".into(),
+                profile: Some(with_rojo),
+                worktree_root: None,
+            })
+            .unwrap();
+        let Event::PreviewAvailable { rojo } =
+            wait_for(&handle, |e| matches!(e, Event::PreviewAvailable { .. }))
+        else {
+            panic!("expected PreviewAvailable for rojo profile");
+        };
+        assert!(rojo);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: Some(without_rojo),
+                worktree_root: None,
+            })
+            .unwrap();
+        let Event::PreviewAvailable { rojo } =
+            wait_for(&handle, |e| matches!(e, Event::PreviewAvailable { .. }))
+        else {
+            panic!("expected PreviewAvailable for non-rojo profile");
+        };
+        assert!(!rojo);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_stops_preview_and_frees_port() {
+        let (dir, handle, task_id, wt_path) = setup_held_task("preview-discard");
+        std::fs::write(
+            wt_path.join(crate::preview::DEFAULT_PROJECT_FILE),
+            r#"{"name":"demo","tree":{"$className":"DataModel"},"fakeAgentSleepMs":60000}"#,
+        )
+        .unwrap();
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview { port, .. } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        }) else {
+            panic!("expected Preview with port");
+        };
+        let port = port.expect("port");
+        wait_until_port_accepts(port);
+
+        handle.send(Command::DiscardTask { task: task_id }).unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        );
+        let Event::TaskAction { message, .. } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert!(message.contains("discarded"), "{message}");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "port {port} was not freed after discard"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
