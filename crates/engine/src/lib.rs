@@ -10,6 +10,7 @@ pub mod merge;
 pub mod ownership;
 pub mod prompts;
 pub mod schedule;
+pub mod service;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
@@ -24,6 +25,9 @@ pub use prompts::{
     render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
 };
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
+pub use service::{
+    AgentRow, Command, EngineHandle, EngineService, Event, SHUTDOWN_TIMEOUT, ServiceError, TaskRow,
+};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;
