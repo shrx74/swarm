@@ -334,6 +334,7 @@ async fn run_in_worktree(
         RunRequest {
             prompt: plan.prompt,
             worktree: worktree.path.clone(),
+            read_only: false,
             resume: plan.resume,
             output_schema: None,
             timeout: plan.settings.timeout,

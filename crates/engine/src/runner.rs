@@ -41,7 +41,9 @@ use crate::dispatch::{
     retry_with_settings,
 };
 use crate::merge::{MergeError, MergeQueue, check_failure};
-use crate::orchestrator::{self, CliOrchestrator, OrchestratorError, Triage, override_of};
+use crate::orchestrator::{
+    self, CliOrchestrator, OrchestratorCheckout, OrchestratorError, Triage, override_of,
+};
 use crate::prompts::{
     PlanInput, PromptError, RetryInput, ReviewInput, WorkerInput, render_retry, render_worker,
 };
@@ -211,6 +213,8 @@ pub struct Runner {
     held: HashMap<TaskId, LockGuard>,
     running: HashMap<AgentId, u8>,
     work: JoinSet<Done>,
+    // Reviews finish cooperatively on shutdown so they can remove their disposable worktrees.
+    verifications: JoinSet<Done>,
     /// Tasks with a run, verification or merge in flight.
     active: HashSet<TaskId>,
     /// Reviewing tasks that passed verification and may merge.
@@ -249,6 +253,7 @@ impl Runner {
             held: HashMap::new(),
             running: HashMap::new(),
             work: JoinSet::new(),
+            verifications: JoinSet::new(),
             active: HashSet::new(),
             approved: HashMap::new(),
             retries: HashMap::new(),
@@ -275,12 +280,13 @@ impl Runner {
             let report = self.step(store).await?;
             if self.cancel.is_cancelled() {
                 self.work.shutdown().await;
-                // Whatever was in flight was cancelled with the work set.
+                while self.verifications.join_next().await.is_some() {}
+                // Nothing remains in flight after both sets finish shutting down.
                 self.active.clear();
                 self.running.clear();
                 return Ok(());
             }
-            if self.work.is_empty() && !report.did_something() {
+            if self.work.is_empty() && self.verifications.is_empty() && !report.did_something() {
                 return Ok(());
             }
             if !report.did_something() {
@@ -293,7 +299,13 @@ impl Runner {
                     wait = wait.min(self.cfg.conflict_scan_every.saturating_sub(tick.elapsed()));
                 }
                 tokio::select! {
-                    done = self.work.join_next() => {
+                    done = self.work.join_next(), if !self.work.is_empty() => {
+                        if let Some(done) = done {
+                            let mut report = StepReport::default();
+                            self.finish(store, done, &mut report)?;
+                        }
+                    }
+                    done = self.verifications.join_next(), if !self.verifications.is_empty() => {
                         if let Some(done) = done {
                             let mut report = StepReport::default();
                             self.finish(store, done, &mut report)?;
@@ -310,6 +322,9 @@ impl Runner {
     pub async fn step(&mut self, store: &mut Store) -> Result<StepReport, RunnerError> {
         let mut report = StepReport::default();
         while let Some(done) = self.work.try_join_next() {
+            self.finish(store, done, &mut report)?;
+        }
+        while let Some(done) = self.verifications.try_join_next() {
             self.finish(store, done, &mut report)?;
         }
         store.expire_rate_limits(Timestamp::now())?;
@@ -668,7 +683,13 @@ impl Runner {
                         tracing_skip(store, task.id, "triage waits for the orchestrator")?;
                         continue;
                     }
-                    let o = cli(agent, &self.cfg, self.cancel.clone());
+                    let o = cli(
+                        agent,
+                        &self.cfg,
+                        &self.worktrees,
+                        task.id,
+                        self.cancel.clone(),
+                    );
                     let outcome = orchestrator::triage(&o, &task.prompt).await;
                     if o.had_success() {
                         store.reset_rate_limit_streak(&agent.id)?;
@@ -757,7 +778,13 @@ impl Runner {
                 profile_name: self.cfg.profile.name(),
                 checks,
             };
-            let o = cli(&agent, &self.cfg, self.cancel.clone());
+            let o = cli(
+                &agent,
+                &self.cfg,
+                &self.worktrees,
+                task.id,
+                self.cancel.clone(),
+            );
             let outcome = orchestrator::plan(&o, &input).await;
             if o.had_success() {
                 store.reset_rate_limit_streak(&agent.id)?;
@@ -1098,13 +1125,15 @@ impl Runner {
             let id = task.id;
             let job = VerifyJob {
                 cfg: self.cfg.clone(),
+                worktrees: Arc::clone(&self.worktrees),
+                task: id,
                 worktree: run.worktree,
                 reviewer,
                 acceptance,
                 safety,
                 cancel: self.cancel.clone(),
             };
-            self.work.spawn(async move {
+            self.verifications.spawn(async move {
                 let result = verify(job).await;
                 Done::Verify { task: id, result }
             });
@@ -1203,16 +1232,23 @@ impl Runner {
 
 fn cli<'a>(
     agent: &'a RunnerAgent,
-    cfg: &RunnerConfig,
+    cfg: &'a RunnerConfig,
+    worktrees: &'a Worktrees,
+    task: TaskId,
     cancel: CancellationToken,
 ) -> CliOrchestrator<'a> {
-    // The orchestrator reads the main checkout; it is told to answer, not edit (M4.3c makes
-    // this read-only per provider).
     CliOrchestrator::new(
         agent.provider.as_ref(),
         &agent.context,
-        cfg.repo.clone(),
-        cfg.orchestrator_timeout,
+        OrchestratorCheckout {
+            worktrees,
+            repo: &cfg.repo,
+            target: &cfg.target,
+            timeout: cfg.orchestrator_timeout,
+            db: &cfg.db,
+            task,
+            agent: &agent.id,
+        },
         cancel,
     )
 }
@@ -1297,6 +1333,8 @@ struct Safety {
 /// Everything one verification needs, owned so it can run on its own tokio task.
 struct VerifyJob {
     cfg: RunnerConfig,
+    worktrees: Arc<Worktrees>,
+    task: TaskId,
     worktree: PathBuf,
     reviewer: Option<RunnerAgent>,
     acceptance: Vec<String>,
@@ -1309,6 +1347,8 @@ struct VerifyJob {
 async fn verify(job: VerifyJob) -> Verified {
     let VerifyJob {
         cfg,
+        worktrees,
+        task,
         worktree,
         mut reviewer,
         mut acceptance,
@@ -1387,7 +1427,7 @@ async fn verify(job: VerifyJob) -> Verified {
         Ok(diff) => diff,
         Err(err) => return Verified::Error(format!("diff for review: {err}")),
     };
-    let o = cli(&agent, &cfg, cancel);
+    let o = cli(&agent, &cfg, &worktrees, task, cancel);
     let input = ReviewInput {
         acceptance: &acceptance,
         diff: &diff,

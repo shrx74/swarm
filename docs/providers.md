@@ -61,6 +61,17 @@ tested by running a login-status command against an empty profile folder (no tok
   launcher runs PowerShell 5.1, which strips `"` from arguments: send prompts on stdin or by file.
 - **All:** prompts via stdin or temp file, never as a large argv string.
 
+## Orchestrator permissions (2026-12-04)
+
+- **Claude:** `--permission-mode dontAsk --permission-prompts none --allowedTools "Read Glob Grep"`.
+  The restricted tool list replaces the worker allowlist. This combination is not yet verified live.
+- **Codex:** `--sandbox read-only` for a new question and `-c sandbox_mode=read-only` on resume.
+  Both forms are not yet verified live.
+- **Cursor:** Swarm passes no read-only flag. The existing headless flags run in the disposable
+  checkout. A possible read-only mode is not yet verified live.
+- **Antigravity (`agy`):** Swarm passes no read-only flag. `--mode accept-edits` runs in the
+  disposable checkout. A mode that permits reads without edits is not yet verified live.
+
 ## Claude Code — recorded behaviour (2.1.336, 2026-12-04)
 
 Captured with three tiny headless runs on the user's account (approved); scrubbed fixtures in

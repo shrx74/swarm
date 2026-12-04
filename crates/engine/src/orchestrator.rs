@@ -8,12 +8,14 @@
 //! matched exactly, never searched for in free text.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Duration;
 
-use swarm_core::{Plan, PlanError, SessionId, Timestamp, parse_plan};
+use swarm_core::{AgentId, Plan, PlanError, SessionId, TaskId, Timestamp, parse_plan};
+use swarm_git::{DetachedWorktree, GitError, Worktrees, changed_paths, committed_changed_paths};
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{Provider, ProviderError, RunRequest, RunStatus};
+use swarm_store::{Store, StoreError};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -288,27 +290,41 @@ fn clip(text: &str, max: usize) -> String {
 pub struct CliOrchestrator<'a> {
     provider: &'a dyn Provider,
     ctx: &'a AgentContext,
-    cwd: PathBuf,
-    timeout: Duration,
+    checkout: OrchestratorCheckout<'a>,
     cancel: CancellationToken,
     had_success: std::sync::atomic::AtomicBool,
 }
 
+/// Where questions run and how their worktree events are attributed.
+pub struct OrchestratorCheckout<'a> {
+    /// Shared worktree manager for this runner.
+    pub worktrees: &'a Worktrees,
+    /// The game's main checkout.
+    pub repo: &'a Path,
+    /// Local branch to snapshot for each question.
+    pub target: &'a str,
+    /// Deadline for the provider process.
+    pub timeout: Duration,
+    /// Database for the event log.
+    pub db: &'a Path,
+    /// Task being triaged, planned or reviewed.
+    pub task: TaskId,
+    /// Agent answering the question.
+    pub agent: &'a AgentId,
+}
+
 impl<'a> CliOrchestrator<'a> {
-    /// Ask through `provider` in `cwd` (a folder the orchestrator may read; it is told not to
-    /// edit anything), each call limited to `timeout`.
+    /// Ask through `provider`, creating a disposable checkout for each question.
     pub fn new(
         provider: &'a dyn Provider,
         ctx: &'a AgentContext,
-        cwd: PathBuf,
-        timeout: Duration,
+        checkout: OrchestratorCheckout<'a>,
         cancel: CancellationToken,
     ) -> Self {
         Self {
             provider,
             ctx,
-            cwd,
-            timeout,
+            checkout,
             cancel,
             had_success: std::sync::atomic::AtomicBool::new(false),
         }
@@ -318,6 +334,53 @@ impl<'a> CliOrchestrator<'a> {
     pub(crate) fn had_success(&self) -> bool {
         self.had_success.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    fn log(&self, store: &Store, kind: &str, message: &str) -> Result<(), StoreError> {
+        store.add_event(
+            kind,
+            Some(self.checkout.task),
+            Some(self.checkout.agent),
+            message,
+        )?;
+        Ok(())
+    }
+
+    async fn inspect(
+        &self,
+        store: &mut Store,
+        worktree: &DetachedWorktree,
+    ) -> Result<(), StoreError> {
+        let path = worktree.path.display();
+        match checkout_changes(worktree).await {
+            Ok(paths) => {
+                for file in paths {
+                    self.log(
+                        store,
+                        "warning",
+                        &format!("orchestrator changed {file:?} in {path}"),
+                    )?;
+                }
+                Ok(())
+            }
+            Err(err) => self.log(
+                store,
+                "warning",
+                &format!("could not inspect orchestrator worktree {path}: {err}"),
+            ),
+        }
+    }
+}
+
+async fn checkout_changes(worktree: &DetachedWorktree) -> Result<Vec<String>, GitError> {
+    let mut paths = changed_paths(&worktree.path).await?;
+    paths.extend(committed_changed_paths(&worktree.path, &worktree.commit).await?);
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn worktree_error(err: impl std::fmt::Display) -> ProviderError {
+    ProviderError::InvalidRequest(format!("orchestrator worktree: {err}"))
 }
 
 impl Orchestrator for CliOrchestrator<'_> {
@@ -327,23 +390,58 @@ impl Orchestrator for CliOrchestrator<'_> {
         schema: Option<serde_json::Value>,
         resume: Option<SessionId>,
     ) -> Result<Answer, ProviderError> {
-        let request = RunRequest {
-            prompt,
-            worktree: self.cwd.clone(),
-            resume,
-            output_schema: schema,
-            timeout: self.timeout,
+        let checkout = &self.checkout;
+        let mut store = Store::open(checkout.db).map_err(worktree_error)?;
+        let worktree = checkout
+            .worktrees
+            .create_detached(checkout.repo, checkout.target)
+            .await
+            .map_err(worktree_error)?;
+        let path = worktree.path.display();
+        let summary = match self.log(
+            &store,
+            "worktree",
+            &format!("created orchestrator worktree {path}"),
+        ) {
+            Ok(()) => {
+                let request = RunRequest {
+                    prompt,
+                    worktree: worktree.path.clone(),
+                    read_only: true,
+                    resume,
+                    output_schema: schema,
+                    timeout: checkout.timeout,
+                };
+                // Nobody watches the live events of an orchestrator question.
+                let (events, _) = mpsc::channel(1);
+                driver::run(
+                    self.provider,
+                    self.ctx,
+                    request,
+                    events,
+                    self.cancel.clone(),
+                )
+                .await
+            }
+            Err(err) => Err(worktree_error(err)),
         };
-        // Nobody watches the live events of an orchestrator question; a closed receiver is fine.
-        let (events, _) = mpsc::channel(1);
-        let summary = driver::run(
-            self.provider,
-            self.ctx,
-            request,
-            events,
-            self.cancel.clone(),
-        )
-        .await?;
+        // Finish both steps even when the provider fails, times out, or is cancelled.
+        let inspection = self.inspect(&mut store, &worktree).await;
+        let removal_log = match checkout.worktrees.remove_detached(&worktree).await {
+            Ok(()) => self.log(
+                &store,
+                "worktree",
+                &format!("orchestrator worktree removed: {path}"),
+            ),
+            Err(err) => self.log(
+                &store,
+                "error",
+                &format!("orchestrator worktree not removed: {path}: {err}"),
+            ),
+        };
+        removal_log.map_err(worktree_error)?;
+        inspection.map_err(worktree_error)?;
+        let summary = summary?;
         if summary.status == RunStatus::Success {
             self.had_success
                 .store(true, std::sync::atomic::Ordering::Relaxed);
