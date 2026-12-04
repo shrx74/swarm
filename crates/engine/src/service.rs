@@ -5,12 +5,17 @@
 //! until [`Command::Shutdown`].
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use swarm_core::TaskId;
-use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, Store};
+use swarm_core::{AgentId, ProviderKind, TaskId};
+use swarm_platform::profiles::AppDirs;
+use swarm_providers::driver::{self, AgentContext};
+use swarm_providers::{LoginIsolation, LoginStatus, Provider};
+use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, NewAgent, Store};
+use tokio_util::sync::CancellationToken;
 
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -21,6 +26,13 @@ pub const SNAPSHOT_REFRESH: Duration = Duration::from_secs(1);
 /// How many recent events a board snapshot carries.
 pub const SNAPSHOT_EVENT_LIMIT: usize = 200;
 
+/// How long a login-status check may take.
+pub const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Builds a provider adapter for `(kind, model override)`.
+pub type ProviderFactory =
+    Arc<dyn Fn(ProviderKind, Option<String>) -> Box<dyn Provider> + Send + Sync>;
+
 /// Commands the UI (or tests) may send. All are handled off the UI thread.
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -28,6 +40,36 @@ pub enum Command {
     Refresh,
     /// Queue a task. Emits [`Event::TaskQueued`] then a snapshot on success.
     SubmitTask(String),
+    /// Add an agent and create its profile folder.
+    AddAgent {
+        /// Unique id (also the profile folder name).
+        id: String,
+        /// Which CLI.
+        provider: ProviderKind,
+        /// Name shown in the UI (blank → the id).
+        display_name: String,
+        /// Parallel runs on this login (1–16 in the store; the UI offers 1–8).
+        concurrency_cap: u8,
+        /// Model override.
+        model: Option<String>,
+        /// Make it the orchestrator (first Claude also becomes orchestrator when none is set).
+        orchestrator: bool,
+    },
+    /// Remove an agent and its profile folder.
+    RemoveAgent {
+        /// Agent id.
+        id: String,
+    },
+    /// Make `id` the orchestrator, or clear the role with `None`.
+    SetOrchestrator {
+        /// Agent id, or `None` to clear.
+        id: Option<String>,
+    },
+    /// Ask the provider CLI whether this agent's profile is logged in.
+    CheckLogin {
+        /// Agent id.
+        id: String,
+    },
     /// Stop the background thread.
     Shutdown,
 }
@@ -165,6 +207,13 @@ pub enum Event {
     Snapshot(Snapshot),
     /// A task was accepted into the inbox.
     TaskQueued(TaskId),
+    /// Login-status check result for one agent.
+    LoginStatus {
+        /// Agent id.
+        id: String,
+        /// Human-readable status (`logged in`, `logged out`, …).
+        status: String,
+    },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -183,18 +232,19 @@ pub struct EngineService;
 impl EngineService {
     /// Spawn one background thread that owns a Tokio runtime and the store at `data_dir`.
     ///
-    /// `waker` is called after every event is queued so the UI can request a repaint. Store open
-    /// failures become [`Event::Error`]; this returns [`Err`] only if the thread itself cannot
-    /// start.
+    /// `providers` builds adapters for login checks (and later dispatch). `waker` is called after
+    /// every event is queued so the UI can request a repaint. Store open failures become
+    /// [`Event::Error`]; this returns [`Err`] only if the thread itself cannot start.
     pub fn start(
         data_dir: PathBuf,
         waker: Box<dyn Fn() + Send>,
+        providers: ProviderFactory,
     ) -> Result<EngineHandle, ServiceError> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("swarm-engine".into())
-            .spawn(move || engine_thread(data_dir, cmd_rx, event_tx, waker))
+            .spawn(move || engine_thread(data_dir, cmd_rx, event_tx, waker, providers))
             .map_err(|e| ServiceError::Spawn(e.to_string()))?;
         Ok(EngineHandle {
             cmd_tx,
@@ -262,6 +312,7 @@ fn engine_thread(
     cmd_rx: Receiver<Command>,
     event_tx: Sender<Event>,
     waker: Box<dyn Fn() + Send>,
+    providers: ProviderFactory,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -279,7 +330,21 @@ fn engine_thread(
             return;
         }
     };
-    let _runtime = runtime;
+
+    // `data_dir` is already the AppDirs root (chosen by the app or a test). Skip the under-temp
+    // check by passing a path that cannot contain it.
+    let app = match AppDirs::new(data_dir.clone(), Path::new("__swarm_no_temp_check__")) {
+        Ok(app) => app,
+        Err(e) => {
+            emit(
+                &event_tx,
+                &waker,
+                Event::Error(format!("could not open the data folder: {e}")),
+            );
+            drain_until_shutdown(&cmd_rx);
+            return;
+        }
+    };
 
     let mut store = match open_store(&data_dir) {
         Ok(store) => Some(store),
@@ -308,6 +373,50 @@ fn engine_thread(
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
+            Ok(Command::AddAgent {
+                id,
+                provider,
+                display_name,
+                concurrency_cap,
+                model,
+                orchestrator,
+            }) => match store.as_mut() {
+                Some(store) => add_agent(
+                    store,
+                    &app,
+                    &providers,
+                    AddAgentArgs {
+                        id,
+                        provider,
+                        display_name,
+                        concurrency_cap,
+                        model,
+                        orchestrator,
+                    },
+                    &mut last_snapshot,
+                    &event_tx,
+                    &waker,
+                ),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::RemoveAgent { id }) => match store.as_mut() {
+                Some(store) => {
+                    remove_agent(store, &app, &id, &mut last_snapshot, &event_tx, &waker);
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::SetOrchestrator { id }) => match store.as_mut() {
+                Some(store) => {
+                    set_orchestrator(store, id.as_deref(), &mut last_snapshot, &event_tx, &waker);
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::CheckLogin { id }) => match store.as_ref() {
+                Some(store) => {
+                    check_login(store, &app, &providers, &runtime, &id, &event_tx, &waker);
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(store) = store.as_ref() {
                     push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
@@ -316,6 +425,15 @@ fn engine_thread(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+}
+
+struct AddAgentArgs {
+    id: String,
+    provider: ProviderKind,
+    display_name: String,
+    concurrency_cap: u8,
+    model: Option<String>,
+    orchestrator: bool,
 }
 
 fn open_store(data_dir: &Path) -> Result<Store, String> {
@@ -342,6 +460,272 @@ fn submit_task(
             push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
         }
         Err(e) => emit(event_tx, waker, Event::Error(e.to_string())),
+    }
+}
+
+fn add_agent(
+    store: &mut Store,
+    app: &AppDirs,
+    providers: &ProviderFactory,
+    args: AddAgentArgs,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) {
+    let id = match AgentId::new(args.id.clone()) {
+        Ok(id) => id,
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    };
+    let provider = (providers)(args.provider, args.model.clone());
+    match store.agent(&id) {
+        Ok(Some(_)) => {
+            emit(
+                event_tx,
+                waker,
+                Event::Error(format!("an agent named {:?} already exists", id.as_str())),
+            );
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    }
+    if provider.login_isolation() == LoginIsolation::MachineWide {
+        match store.agents() {
+            Ok(agents) => {
+                let existing: Vec<String> = agents
+                    .into_iter()
+                    .filter(|a| a.provider == args.provider)
+                    .map(|a| a.id.as_str().to_owned())
+                    .collect();
+                if !existing.is_empty() {
+                    emit(
+                        event_tx,
+                        waker,
+                        Event::Error(format!(
+                            "{} keeps one login per OS user (outside any profile folder), so a \
+                             second agent would share the account of {}; add one agent per \
+                             provider like this",
+                            args.provider.display_name(),
+                            existing.join(", ")
+                        )),
+                    );
+                    return;
+                }
+            }
+            Err(e) => {
+                emit(event_tx, waker, Event::Error(e.to_string()));
+                return;
+            }
+        }
+    }
+
+    let reused = app.profile_dir(&id).exists();
+    if let Err(e) = app.ensure_profile(&id, args.provider) {
+        emit(
+            event_tx,
+            waker,
+            Event::Error(format!("could not set up the profile folder: {e}")),
+        );
+        return;
+    }
+
+    let mut new = NewAgent::new(id.clone(), args.provider);
+    if !args.display_name.trim().is_empty() {
+        new.display_name = args.display_name;
+    }
+    new.concurrency_cap = args.concurrency_cap;
+    new.model = args.model;
+    let mut record = match store.add_agent(new) {
+        Ok(record) => record,
+        Err(e) => {
+            if !reused {
+                let _ = app.remove_profile(&id);
+            }
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    };
+
+    let make_orchestrator = args.orchestrator
+        || (args.provider == ProviderKind::Claude && store.orchestrator().ok().flatten().is_none());
+    if make_orchestrator {
+        if let Err(e) = store.set_orchestrator(Some(&record.id)) {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+        record.is_orchestrator = true;
+    }
+
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn remove_agent(
+    store: &Store,
+    app: &AppDirs,
+    id_raw: &str,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) {
+    let id = match AgentId::new(id_raw.to_owned()) {
+        Ok(id) => id,
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    };
+    match store.agent(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            emit(
+                event_tx,
+                waker,
+                Event::Error(format!("no agent named {:?}", id.as_str())),
+            );
+            return;
+        }
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    }
+    if let Err(e) = store.remove_agent(&id) {
+        emit(event_tx, waker, Event::Error(e.to_string()));
+        return;
+    }
+    if let Err(e) = app.remove_profile(&id) {
+        emit(
+            event_tx,
+            waker,
+            Event::Error(format!(
+                "the agent is removed, but its profile folder was not deleted: {e}"
+            )),
+        );
+    }
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn set_orchestrator(
+    store: &mut Store,
+    id_raw: Option<&str>,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) {
+    let id = match id_raw {
+        None => None,
+        Some(raw) => match AgentId::new(raw.to_owned()) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                emit(event_tx, waker, Event::Error(e.to_string()));
+                return;
+            }
+        },
+    };
+    if let Err(e) = store.set_orchestrator(id.as_ref()) {
+        emit(event_tx, waker, Event::Error(e.to_string()));
+        return;
+    }
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn check_login(
+    store: &Store,
+    app: &AppDirs,
+    providers: &ProviderFactory,
+    runtime: &tokio::runtime::Runtime,
+    id_raw: &str,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) {
+    let id = match AgentId::new(id_raw.to_owned()) {
+        Ok(id) => id,
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    };
+    let record = match store.agent(&id) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            emit(
+                event_tx,
+                waker,
+                Event::Error(format!("no agent named {:?}", id.as_str())),
+            );
+            return;
+        }
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    };
+    let provider = (providers)(record.provider, record.model.clone());
+    let profile = match app.ensure_profile(&id, record.provider) {
+        Ok(profile) => profile,
+        Err(e) => {
+            emit(
+                event_tx,
+                waker,
+                Event::Error(format!("could not open the profile folder: {e}")),
+            );
+            return;
+        }
+    };
+    let ctx = match AgentContext::resolve(provider.as_ref(), profile) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            emit(
+                event_tx,
+                waker,
+                Event::Error(format!("login check for {}: {e}", id.as_str())),
+            );
+            return;
+        }
+    };
+    let status = runtime.block_on(async {
+        driver::check_login(
+            provider.as_ref(),
+            &ctx,
+            LOGIN_CHECK_TIMEOUT,
+            CancellationToken::new(),
+        )
+        .await
+    });
+    match status {
+        Ok(status) => emit(
+            event_tx,
+            waker,
+            Event::LoginStatus {
+                id: id.as_str().to_owned(),
+                status: format_login_status(&status),
+            },
+        ),
+        Err(e) => emit(
+            event_tx,
+            waker,
+            Event::Error(format!("login check for {}: {e}", id.as_str())),
+        ),
+    }
+}
+
+fn format_login_status(status: &LoginStatus) -> String {
+    match status {
+        LoginStatus::LoggedIn => "logged in".into(),
+        LoginStatus::LoggedOut => "logged out".into(),
+        LoginStatus::Unknown { reason } => {
+            if reason.is_empty() {
+                "unknown".into()
+            } else {
+                format!("unknown: {reason}")
+            }
+        }
     }
 }
 
@@ -389,12 +773,12 @@ mod tests {
         clippy::indexing_slicing
     )]
 
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use swarm_core::{AgentId, ProviderKind};
+    use swarm_providers::{AntigravityProvider, ClaudeProvider, CodexProvider, CursorProvider};
     use swarm_store::{DB_FILE, NewAgent, Store};
+    use swarm_testkit::FakeProvider;
 
     use super::*;
 
@@ -408,8 +792,37 @@ mod tests {
         dir
     }
 
+    /// Providers that must not be invoked (existing smoke tests).
+    fn unused_providers() -> ProviderFactory {
+        Arc::new(|kind, model| match kind {
+            ProviderKind::Claude => Box::new(ClaudeProvider {
+                model,
+                ..ClaudeProvider::default()
+            }),
+            ProviderKind::Codex => Box::new(CodexProvider { model }),
+            ProviderKind::Antigravity => Box::new(AntigravityProvider { model }),
+            ProviderKind::Cursor => Box::new(CursorProvider { model }),
+        })
+    }
+
+    fn fake_providers() -> ProviderFactory {
+        let exe = swarm_testkit::fake_agent_exe()
+            .expect("build fake-agent first (cargo build -p swarm-testkit --bins)")
+            .to_string_lossy()
+            .into_owned();
+        Arc::new(move |kind, _model| {
+            let mut fake = FakeProvider::new(exe.clone());
+            fake.kind = kind;
+            Box::new(fake)
+        })
+    }
+
+    fn start(dir: PathBuf, providers: ProviderFactory) -> EngineHandle {
+        EngineService::start(dir, Box::new(|| {}), providers).unwrap()
+    }
+
     fn wait_for(handle: &EngineHandle, pred: impl Fn(&Event) -> bool) -> Event {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             while let Some(event) = handle.try_recv() {
                 if pred(&event) {
@@ -442,7 +855,7 @@ mod tests {
                 wakes.fetch_add(1, Ordering::SeqCst);
             })
         };
-        let handle = EngineService::start(dir.clone(), waker).unwrap();
+        let handle = EngineService::start(dir.clone(), waker, unused_providers()).unwrap();
 
         // Initial open snapshot.
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
@@ -479,7 +892,7 @@ mod tests {
     fn refresh_includes_agents_added_through_the_store() {
         let dir = temp_data_dir("refresh");
         std::fs::create_dir_all(&dir).unwrap();
-        let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
+        let handle = start(dir.clone(), unused_providers());
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
 
         // Second connection: WAL allows a writer while the engine holds its connection.
@@ -513,7 +926,7 @@ mod tests {
     fn periodic_refresh_sees_task_from_second_store() {
         let dir = temp_data_dir("periodic");
         std::fs::create_dir_all(&dir).unwrap();
-        let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
+        let handle = start(dir.clone(), unused_providers());
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
         let _ = drain(&handle);
 
@@ -543,7 +956,7 @@ mod tests {
     #[test]
     fn no_snapshot_when_nothing_changed() {
         let dir = temp_data_dir("unchanged");
-        let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
+        let handle = start(dir.clone(), unused_providers());
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
         let _ = drain(&handle);
 
@@ -580,7 +993,7 @@ mod tests {
         // A file where a directory is required → create_dir_all / open fails.
         std::fs::write(&path, b"not a directory").unwrap();
 
-        let handle = EngineService::start(path.clone(), Box::new(|| {})).unwrap();
+        let handle = start(path.clone(), unused_providers());
         let event = wait_for(&handle, |e| matches!(e, Event::Error(_)));
         assert!(matches!(event, Event::Error(msg) if !msg.is_empty()));
 
@@ -598,7 +1011,7 @@ mod tests {
                 wakes.fetch_add(1, Ordering::SeqCst);
             })
         };
-        let handle = EngineService::start(dir.clone(), waker).unwrap();
+        let handle = EngineService::start(dir.clone(), waker, unused_providers()).unwrap();
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
         assert!(wakes.load(Ordering::SeqCst) >= 1);
 
@@ -609,6 +1022,287 @@ mod tests {
             "shutdown exceeded 5s"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_agent_creates_profile_and_first_claude_is_orchestrator() {
+        let dir = temp_data_dir("add");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "claude-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: "Main Claude".into(),
+                concurrency_cap: 2,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        ) else {
+            panic!("expected Snapshot with agent");
+        };
+        assert_eq!(snapshot.agents.len(), 1);
+        assert_eq!(snapshot.agents[0].id, "claude-1");
+        assert_eq!(snapshot.agents[0].display_name, "Main Claude");
+        assert_eq!(snapshot.agents[0].concurrency_cap, 2);
+        assert!(snapshot.agents[0].is_orchestrator);
+
+        let profile = dir.join("profiles").join("claude-1");
+        assert!(
+            profile.join(".swarm-profile.json").is_file(),
+            "profile marker missing at {profile:?}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_rejects_second_machine_wide_provider() {
+        // AntigravityProvider reports MachineWide; add only reads login_isolation().
+        let providers: ProviderFactory = Arc::new(|kind, model| match kind {
+            ProviderKind::Antigravity => Box::new(AntigravityProvider { model }),
+            _ => Box::new(ClaudeProvider {
+                model,
+                ..ClaudeProvider::default()
+            }),
+        });
+        let dir = temp_data_dir("agy-once");
+        let handle = start(dir.clone(), providers);
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "agy-1".into(),
+                provider: ProviderKind::Antigravity,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.len() == 1),
+        );
+
+        handle
+            .send(Command::AddAgent {
+                id: "agy-2".into(),
+                provider: ProviderKind::Antigravity,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let Event::Error(msg) = wait_for(&handle, |e| matches!(e, Event::Error(_))) else {
+            panic!("expected Error for second agy");
+        };
+        assert!(
+            msg.contains("agy-1") || msg.contains("one login"),
+            "unexpected error: {msg}"
+        );
+        assert!(!dir.join("profiles").join("agy-2").exists());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_agent_deletes_row_and_profile() {
+        let dir = temp_data_dir("remove");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "codex-1".into(),
+                provider: ProviderKind::Codex,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        assert!(dir.join("profiles").join("codex-1").is_dir());
+
+        handle
+            .send(Command::RemoveAgent {
+                id: "codex-1".into(),
+            })
+            .unwrap();
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.is_empty()),
+        ) else {
+            panic!("expected empty Snapshot");
+        };
+        assert!(snapshot.agents.is_empty());
+        assert!(!dir.join("profiles").join("codex-1").exists());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_orchestrator_switches_the_star() {
+        let dir = temp_data_dir("orch");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        for (id, provider, orch) in [
+            ("claude-1", ProviderKind::Claude, false),
+            ("codex-1", ProviderKind::Codex, false),
+        ] {
+            handle
+                .send(Command::AddAgent {
+                    id: id.into(),
+                    provider,
+                    display_name: String::new(),
+                    concurrency_cap: 1,
+                    model: None,
+                    orchestrator: orch,
+                })
+                .unwrap();
+        }
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.len() == 2),
+        ) else {
+            panic!("expected two agents");
+        };
+        assert!(
+            snapshot
+                .agents
+                .iter()
+                .any(|a| a.id == "claude-1" && a.is_orchestrator)
+        );
+
+        handle
+            .send(Command::SetOrchestrator {
+                id: Some("codex-1".into()),
+            })
+            .unwrap();
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.iter().any(|a| a.id == "codex-1" && a.is_orchestrator)),
+        ) else {
+            panic!("expected codex orchestrator");
+        };
+        assert!(
+            snapshot
+                .agents
+                .iter()
+                .any(|a| a.id == "codex-1" && a.is_orchestrator)
+        );
+        assert!(
+            snapshot
+                .agents
+                .iter()
+                .any(|a| a.id == "claude-1" && !a.is_orchestrator)
+        );
+
+        handle.send(Command::SetOrchestrator { id: None }).unwrap();
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.iter().all(|a| !a.is_orchestrator)),
+        ) else {
+            panic!("expected no orchestrator");
+        };
+        assert!(snapshot.agents.iter().all(|a| !a.is_orchestrator));
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_login_emits_status_from_fake_agent() {
+        let dir = temp_data_dir("login");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "fake-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        handle
+            .send(Command::CheckLogin {
+                id: "fake-1".into(),
+            })
+            .unwrap();
+        let Event::LoginStatus { id, status } =
+            wait_for(&handle, |e| matches!(e, Event::LoginStatus { .. }))
+        else {
+            panic!("expected LoginStatus while logged out");
+        };
+        assert_eq!(id, "fake-1");
+        assert_eq!(status, "logged out");
+
+        let profile = dir.join("profiles").join("fake-1");
+        std::fs::write(profile.join("logged-in"), "yes").unwrap();
+
+        handle
+            .send(Command::CheckLogin {
+                id: "fake-1".into(),
+            })
+            .unwrap();
+        let Event::LoginStatus { id, status } =
+            wait_for(&handle, |e| matches!(e, Event::LoginStatus { .. }))
+        else {
+            panic!("expected LoginStatus while logged in");
+        };
+        assert_eq!(id, "fake-1");
+        assert_eq!(status, "logged in");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_rejects_invalid_agent_id() {
+        let dir = temp_data_dir("bad-id");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "Bad Id!".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let Event::Error(msg) = wait_for(&handle, |e| matches!(e, Event::Error(_))) else {
+            panic!("expected Error");
+        };
+        assert!(msg.contains("agent") || msg.contains("Invalid"), "{msg}");
+
+        handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

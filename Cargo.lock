@@ -3674,7 +3674,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "swarm-core",
  "swarm-platform",
+ "swarm-providers",
  "swarm-ui",
 ]
 

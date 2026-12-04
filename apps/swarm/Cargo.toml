@@ -12,5 +12,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+swarm-core.workspace = true
 swarm-platform.workspace = true
+swarm-providers.workspace = true
 swarm-ui = { path = "../../crates/ui" }
