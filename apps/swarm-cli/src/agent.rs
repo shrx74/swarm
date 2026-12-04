@@ -327,6 +327,55 @@ pub async fn status(
     Ok(results)
 }
 
+/// `agent orchestrator`: make `id` the orchestrator, or clear the role with `None`.
+///
+/// Same rules as the app's `SetOrchestrator`: any existing agent may be chosen (login is not
+/// checked here). At most one orchestrator, cleared and set in one store transaction.
+pub fn set_orchestrator(
+    cli: &mut Cli,
+    id: Option<&AgentId>,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let previous = cli.store.orchestrator()?.map(|a| a.id);
+    if let Some(id) = id
+        && cli.store.agent(id)?.is_none()
+    {
+        bail!("no agent named {:?}", id.as_str());
+    }
+    cli.store.set_orchestrator(id)?;
+    let message = match id {
+        Some(id) => format!("set to {}", id.as_str()),
+        None => "cleared".to_owned(),
+    };
+    cli.store
+        .add_event("orchestrator", None, id, &message)
+        .context("could not write the orchestrator event")?;
+
+    match (previous.as_ref(), id) {
+        (Some(prev), Some(next)) if prev == next => {
+            writeln!(out, "Orchestrator is already {}.", next.as_str())?;
+        }
+        (Some(prev), Some(next)) => {
+            writeln!(
+                out,
+                "Orchestrator is now {} (was {}).",
+                next.as_str(),
+                prev.as_str()
+            )?;
+        }
+        (None, Some(next)) => {
+            writeln!(out, "Orchestrator is now {}.", next.as_str())?;
+        }
+        (Some(prev), None) => {
+            writeln!(out, "Cleared the orchestrator (was {}).", prev.as_str())?;
+        }
+        (None, None) => {
+            writeln!(out, "No orchestrator was set.")?;
+        }
+    }
+    Ok(())
+}
+
 /// `agent remove`: delete the agent, and its profile folder (with the login inside) unless
 /// `keep_profile`.
 pub fn remove(

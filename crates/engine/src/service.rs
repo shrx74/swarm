@@ -1908,7 +1908,16 @@ fn set_orchestrator(
             }
         },
     };
+    // Same store transaction the CLI uses (`Store::set_orchestrator`).
     if let Err(e) = store.set_orchestrator(id.as_ref()) {
+        emit(event_tx, waker, Event::Error(e.to_string()));
+        return;
+    }
+    let message = match &id {
+        Some(id) => format!("set to {}", id.as_str()),
+        None => "cleared".to_owned(),
+    };
+    if let Err(e) = store.add_event("orchestrator", None, id.as_ref(), &message) {
         emit(event_tx, waker, Event::Error(e.to_string()));
         return;
     }
