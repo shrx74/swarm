@@ -1,78 +1,80 @@
 # Roadmap
 
-One item per branch: `feature/<id>-short-name` (e.g. `feature/M1.3-claude-adapter`).
-`[x]` done · `[ ]` open.
+Rebuilt 2026-12-04 from `docs/STATUS.md` and the milestones in `CLAUDE.md` (the previous copy was
+deleted). One item per branch: `feature/<item-id>-short-name`. Status lives in `docs/STATUS.md`;
+add newly found work here instead of growing the current change.
 
-## M0 — Workspace skeleton
-- [x] M0.1 Cargo workspace with all crates/apps from the workspace map, compiling.
-- [x] M0.2 Workspace lints: forbid unsafe; deny unwrap/expect/panic/todo/indexing outside tests.
-- [x] M0.3 `testkit` fake-agent binary (stream-json lines, file writes, sleep, rate-limit, exit codes, garbage line) + tests.
-- [x] M0.4 Layer constants and a layering test.
-- [x] M0.5 `docs/providers.md` from real `--help` output.
-- [x] M0.6 ROADMAP, STATUS, pitfalls docs.
-- [ ] M0.7 `git init`, initial commit on `main`, branch protection habit.
-- [ ] M0.8 CI script (`fmt`, `clippy -D warnings`, `test`) for Windows + Linux.
-- [ ] M0.9 Automated layer check (cargo metadata: a crate depends only on lower layers; only `ui` may use egui).
+Legend: [x] done · [ ] open
 
-## M1 — Providers and logins (CLI only)
-- [ ] M1.1 `core`: `AgentId`, `ProviderKind`, `Agent`, `AgentState` (LoggedOut/Idle/Busy/RateLimited/Error), error types.
-- [ ] M1.2 `platform::process`: spawn with closed stdin, timeout, capped output, line stream; Windows job object kill-tree.
-- [ ] M1.3 `platform::process`: resolve npm `.cmd` shims on Windows; paths with spaces.
-- [ ] M1.4 `platform::profiles`: per-agent profile folder under app data (never `%TEMP%`), `dunce` paths.
-- [ ] M1.5 `platform::fs`: atomic file writes.
-- [ ] M1.6 `providers`: `Provider` trait (`login_command`, `is_logged_in`, `run`, `detect_rate_limit`) + `AgentEvent`.
-- [ ] M1.7 Claude adapter (`CLAUDE_CONFIG_DIR`, `auth status --json`, stream-json parser).
-- [ ] M1.8 Codex adapter (`CODEX_HOME`, `login status`, `exec --json` parser).
-- [ ] M1.9 Cursor adapter (`HOME`/`USERPROFILE` override, `status --format json`, stream-json parser).
-- [ ] M1.10 Gemini adapter: verify isolation + design login check, then implement.
-- [ ] M1.11 Interactive login via `portable-pty`.
-- [ ] M1.12 `store`: SQLite, versioned migrations, agents table.
-- [ ] M1.13 `swarm-cli agent add|list|login|status|remove`.
-- [ ] M1.14 Parser snapshot tests from recorded (scrubbed) sample outputs + fake-agent tests.
+## M0 — Workspace skeleton ✅
+- [x] M0.1–M0.9: Cargo workspace (edition 2024, resolver 3), all crates and apps compiling,
+  `unsafe_code` forbidden, clippy denies `unwrap`/`expect`/`panic`/`todo`/indexing outside tests,
+  layering test, `fake-agent` binary with end-to-end tests, provider flags in `docs/providers.md`,
+  CI workflow.
+- [ ] M0.10 Merge the stacked M0.7 → M0.9 branches into `main` and get CI green on GitHub.
 
-## M2 — Single task end to end
-- [ ] M2.1 `core`: `Task`, `Subtask`, `TaskState`; store tables + migration.
-- [ ] M2.2 `git`: create/remove worktree + branch, diff, detect conflicts.
-- [ ] M2.3 `engine`: event bus + persisted event log.
-- [ ] M2.4 `engine`: task queue — submit returns instantly; many tasks queue without blocking.
-- [ ] M2.5 `engine`: dispatcher runs one agent in a worktree and streams events.
-- [ ] M2.6 Profile checks runner (commands from a profile TOML).
-- [ ] M2.7 Serial merge queue: rebase onto main, re-run checks if main moved, merge, remove worktree.
-- [ ] M2.8 Cancel + app-exit cleanup (no orphaned agents, worktrees cleaned).
-- [ ] M2.9 `swarm-cli task submit|list|watch|cancel`.
-- [ ] M2.10 E2E test: fake agent edits a temp repo → checks → merged.
+## M1 — Providers and logins (in progress)
+- [x] M1.1 Core types (Agent, Provider kind, ids, errors)
+- [x] M1.2 Process runner (deadline, capped output, process-tree kill)
+- [x] M1.3 Launch resolution (npm `.cmd` shims → `node <script>`, Cursor versions folder)
+- [x] M1.4 Profile folders (per-agent, never under `%TEMP%`, deletion never follows links)
+- [x] M1.5 Atomic file writes (Windows rename retries)
+- [x] M1.6 Provider trait + driver
+- [x] M1.7 Claude Code adapter
+- [x] M1.8 Codex adapter
+- [x] M1.9 Cursor Agent adapter (`USERPROFILE` + `HOME` + `APPDATA` isolation)
+- [x] M1.10 Antigravity (`agy`) adapter (one account per OS user)
+- [x] M1.11 Interactive login in a pseudo-terminal (ConPTY)
+- [x] M1.12 SQLite store, migrations, agents table — push the branch
+- [ ] M1.13 `swarm-cli agent add | list | login | status | remove`
+- [ ] M1.14 Login-status check for every provider through its own CLI (`claude auth status`,
+  `codex login status`, `cursor-agent status`, `agy usage --json`)
+- [ ] M1.15 Prove isolation with two real Claude logins side by side; record in `providers.md`
+- [ ] M1.16 Block a second `agy` agent on the same OS user with a clear message
+
+## M2 — One task end to end
+- [ ] M2.1 Tasks table + task states (queued / running / reviewing / merged / failed / held)
+- [ ] M2.2 `swarm-cli task submit` — returns instantly; inbox you can spam
+- [ ] M2.3 Worktree manager: create on a short path outside the repo, `core.longpaths`, lock while
+  running, unlock + remove after, retry deletes on Windows file locks, never junctions
+- [ ] M2.4 Dispatch one task to one idle agent; prompt on stdin; stream events to the event log
+- [ ] M2.5 Ownership check on the real diff (stray files → hold the task); Swarm makes the commit
+- [ ] M2.6 Project checks from the profile (exit code gate)
+- [ ] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved
+- [ ] M2.8 Deadlines and cancel (kill the whole tree), failure output kept on the task
+- [ ] M2.9 End-to-end test with `fake-agent`: submit → run → check → merge
 
 ## M3 — Parallel
-- [ ] M3.1 `locks`: glob intersection (`globset`) for `owns`, case-insensitive on Windows.
-- [ ] M3.2 `locks`: named resources (e.g. `studio`).
-- [ ] M3.3 Lock acquire/release recorded in the event log.
-- [ ] M3.4 Scheduler: deps merged + Idle agent + no lock conflict.
-- [ ] M3.5 Agent state machine transitions + persistence.
-- [ ] M3.6 E2E: several simple tasks on several fake agents in parallel; overlapping ones wait.
+- [ ] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
+- [ ] M3.2 Scheduler: idle agent + ready task + no lock overlap
+- [ ] M3.3 Per-account concurrency cap (default 1)
+- [ ] M3.4 Record usage/cost per run; prefer the agent with the most headroom
+- [ ] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent
+- [ ] M3.6 `swarm-cli watch`: live board of all tasks and agents
+- [ ] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
 
 ## M4 — Orchestrator
-- [ ] M4.1 Plan JSON types + `schemars` schema.
-- [ ] M4.2 Prompt templates in `crates/engine/prompts/` + `insta` snapshots.
-- [ ] M4.3 Triage: simple vs multi; invalid JSON → re-ask once → visible failure.
-- [ ] M4.4 Plan validation: unknown deps, cycles, contract files first.
-- [ ] M4.5 Review step: orchestrator checks diff vs acceptance (typed verdict).
-- [ ] M4.6 Retry loop to same worker with feedback; max retries; escalate to user.
-- [ ] M4.7 Orchestrator takes work itself when free.
-- [ ] M4.8 Orchestrator selection (any logged-in agent; default Claude).
-- [ ] M4.9 E2E with fake orchestrator + fake workers (multi-part plan, one failed review).
+- [ ] M4.1 Pick the orchestrator agent (setting, default a Claude)
+- [ ] M4.2 Cheap triage: one-word `simple | multi`; `!quick` / `!plan` overrides
+- [ ] M4.3 Plan JSON schema (`schemars`) + structured output per provider; re-ask once on invalid
+- [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
+- [ ] M4.5 Review step for planned tasks: diff vs acceptance list
+- [ ] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
+- [ ] M4.7 Safety net for "simple" tasks that touch too many files or locked files
+- [ ] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
 
-## M5 — egui app
-- [ ] M5.1 App shell; engine on its own runtime thread; command/event channels.
-- [ ] M5.2 Agents panel (add, log in, mark orchestrator, state).
-- [ ] M5.3 Task inbox (never blocks typing) + board by state.
-- [ ] M5.4 Per-agent live output.
-- [ ] M5.5 Diff viewer.
-- [ ] M5.6 Decision/event log view.
-- [ ] M5.7 `tracing` to file + in-app panel.
+## M5 — Desktop app (egui)
+- [ ] M5.1 App shell, engine runs off the UI thread
+- [ ] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
+- [ ] M5.3 Task input + board
+- [ ] M5.4 Live output per agent
+- [ ] M5.5 Diff viewer
+- [ ] M5.6 Event log (every dispatch, lock, merge, retry)
 
-## M6 — Roblox profile and polish
-- [ ] M6.1 `profiles/roblox.toml`: selene, `stylua --check`, `rojo build`.
-- [ ] M6.2 Studio resource lock.
-- [ ] M6.3 Rate-limit detection per provider → `RateLimited(until)` → re-queue on another agent.
-- [ ] M6.4 Settings (retries, timeouts, output caps).
-- [ ] M6.5 Windows packaging; Mac/Linux build check.
+## M6 — Roblox and polish
+- [ ] M6.1 Roblox profile: `selene`, `stylua --check`, `rojo build`
+- [ ] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time)
+- [ ] M6.3 Optional per-task Rojo preview port
+- [ ] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
+- [ ] M6.5 Rate-limit failover polish (reset times, backoff)
+- [ ] M6.6 Packaging and first real week of use on the game; collect pain points here
