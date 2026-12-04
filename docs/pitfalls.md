@@ -64,3 +64,8 @@
 - **Code behind `#[cfg(windows)]` is not linted on Linux.** A function whose Windows-only block
   sits between `return true` and `false` trips `clippy::needless_bool` on Linux only; split the
   platform part into its own `#[cfg]` function.
+- **Lint the Linux build from Windows before pushing:** `rustup target add
+  x86_64-unknown-linux-gnu`, then `CC_x86_64_unknown_linux_gnu=gcc
+  AR_x86_64_unknown_linux_gnu=ar cargo clippy --workspace --all-targets --target
+  x86_64-unknown-linux-gnu -- -D warnings` (MinGW gcc is enough to build bundled SQLite for a
+  check; it does not link or run tests).
