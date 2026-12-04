@@ -465,6 +465,92 @@ pub async fn run_collect(
     Ok((outcome, lines))
 }
 
+/// A running child process with piped stdin, stdout and stderr, supervised in a Windows job
+/// object (or Unix process group) so dropping or killing it terminates the whole process tree.
+pub struct PipedChild {
+    program: PathBuf,
+    child: Box<dyn ChildWrapper>,
+}
+
+impl std::fmt::Debug for PipedChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipedChild")
+            .field("program", &self.program)
+            .field("pid", &self.child.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PipedChild {
+    /// OS process id of the direct child, if still available.
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Take ownership of the child's stdin pipe.
+    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.stdin().take()
+    }
+
+    /// Take ownership of the child's stdout pipe.
+    pub fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout().take()
+    }
+
+    /// Take ownership of the child's stderr pipe.
+    pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr().take()
+    }
+
+    /// Kill the whole process tree and wait briefly for it to exit.
+    pub async fn kill(&mut self) -> Result<(), ProcessError> {
+        let _ = self.child.start_kill();
+        match tokio::time::timeout(PIPE_DRAIN_GRACE, self.child.wait()).await {
+            Ok(Ok(_)) | Err(_) => Ok(()),
+            Ok(Err(source)) => Err(ProcessError::Supervise {
+                program: self.program.clone(),
+                source,
+            }),
+        }
+    }
+}
+
+/// Start `spec` as a long-running child with piped stdin, stdout and stderr.
+///
+/// The child runs inside a Windows job object (or Unix process group) with kill-on-drop, so
+/// dropping the returned [`PipedChild`] terminates the whole process tree. `spec.stdin`,
+/// `spec.timeout` and `spec.output_limit` are ignored; the caller owns the pipes and deadlines.
+pub fn spawn_piped(spec: &ProcessSpec) -> Result<PipedChild, ProcessError> {
+    let program = spec.program.clone();
+    let chars = command_line_len(spec);
+    if chars > MAX_COMMAND_LINE {
+        return Err(ProcessError::CommandLineTooLong {
+            program,
+            chars,
+            limit: MAX_COMMAND_LINE,
+        });
+    }
+    let child =
+        spawn_inner(spec, std::process::Stdio::piped()).map_err(|source| ProcessError::Spawn {
+            program: program.clone(),
+            source,
+        })?;
+    Ok(PipedChild { program, child })
+}
+
+/// Read one `\n`-delimited line (stripping a trailing `\r`), keeping at most `max_bytes` in
+/// memory. Returns `Ok(None)` at EOF, otherwise `Ok(Some((line, truncated)))`.
+pub async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    let mut buf = Vec::new();
+    let Some(truncated) = read_record_capped(reader, &mut buf, max_bytes, b'\n').await? else {
+        return Ok(None);
+    };
+    Ok(Some((decode_line(&buf), truncated)))
+}
+
 /// Check whether a PID still exists. An inconclusive probe must be treated as live
 /// by callers deciding whether it is safe to recover another process's files.
 #[cfg(windows)]
@@ -525,12 +611,20 @@ fn command_line_len(spec: &ProcessSpec) -> usize {
 }
 
 fn spawn(spec: &ProcessSpec) -> std::io::Result<Box<dyn ChildWrapper>> {
+    let stdin = match spec.stdin {
+        StdinSource::Closed => std::process::Stdio::null(),
+        StdinSource::Bytes(_) => std::process::Stdio::piped(),
+    };
+    spawn_inner(spec, stdin)
+}
+
+fn spawn_inner(
+    spec: &ProcessSpec,
+    stdin: std::process::Stdio,
+) -> std::io::Result<Box<dyn ChildWrapper>> {
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(&spec.args)
-        .stdin(match spec.stdin {
-            StdinSource::Closed => std::process::Stdio::null(),
-            StdinSource::Bytes(_) => std::process::Stdio::piped(),
-        })
+        .stdin(stdin)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);

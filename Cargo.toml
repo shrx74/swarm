@@ -9,6 +9,7 @@ members = [
     "crates/providers",
     "crates/locks",
     "crates/store",
+    "crates/studio",
     "crates/engine",
     "crates/ui",
     "crates/testkit",
@@ -38,6 +39,7 @@ swarm-git = { path = "crates/git" }
 swarm-providers = { path = "crates/providers" }
 swarm-locks = { path = "crates/locks" }
 swarm-store = { path = "crates/store" }
+swarm-studio = { path = "crates/studio" }
 swarm-engine = { path = "crates/engine" }
 swarm-testkit = { path = "crates/testkit" }
 serde = { version = "1", features = ["derive"] }

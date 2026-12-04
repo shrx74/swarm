@@ -13,7 +13,9 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent, doctor, preview, recover, run as run_inbox, task, usage, watch};
+use swarm_cli::{
+    Cli, agent, doctor, preview, recover, run as run_inbox, studio, task, usage, watch,
+};
 use swarm_core::{AgentId, ProviderKind};
 use swarm_engine::doctor::run_doctor;
 use swarm_platform::process::EndReason;
@@ -53,6 +55,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect connected Roblox Studio instances via MCP.
+    #[command(subcommand)]
+    Studio(StudioCommand),
     /// The task inbox.
     #[command(subcommand)]
     Task(TaskCommand),
@@ -86,6 +91,19 @@ enum Command {
         /// Minutes one orchestrator question (triage or plan) may take.
         #[arg(long, default_value_t = 10)]
         orchestrator_timeout_mins: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StudioCommand {
+    /// List connected Roblox Studio instances.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// Custom MCP server command (`--command <program> [args...]`).
+        #[arg(long, num_args = 1.., value_name = "PROGRAM")]
+        command: Vec<String>,
     },
 }
 
@@ -303,6 +321,16 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
             } else {
                 ExitCode::SUCCESS
             });
+        }
+        Command::Studio(StudioCommand::List { json, command }) => {
+            let launch = studio::resolve_launch(&command)?;
+            runtime()?.block_on(studio::list(
+                launch,
+                json,
+                studio::DEFAULT_TIMEOUT,
+                &mut out,
+            ))?;
+            return Ok(ExitCode::SUCCESS);
         }
         Command::Watch { interval_ms, once } => {
             watch::run(
