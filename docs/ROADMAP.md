@@ -89,9 +89,12 @@ Legend: [x] done · [ ] open
   budget); with no retries left the task is held, not failed
 - [x] M4.9 agy adapter runs with `--mode accept-edits` (default mode denies even reads) and the
   agy worker prompt forbids shell commands: a denied command ends the turn
-- [ ] M4.3c Read-only planning: run orchestrator questions where they cannot edit the game
-  (today `CliOrchestrator` runs in the folder it is given, with the worker permissions). Verify the
-  Codex strict schema (`$ref` with siblings) in one live run
+- [ ] M4.3c Read-only planning. Done: each triage/plan/review runs in a disposable detached
+  checkout of the target (edits are logged and thrown away); Claude gets `dontAsk` + Read/Glob/Grep,
+  Codex `--sandbox read-only`. Left (needs you): one live run per provider to verify those flags
+  and the Codex strict schema (`$ref` with siblings); see docs/providers.md
+- [ ] M4.3d Reuse one orchestrator checkout (reset between questions) so triage on a large game
+  does not check out the whole repo for every task
 - [x] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
 - [x] M4.7 Safety net for "simple" tasks that touch too many files or locked files (files another
   running task owns → held; more than `simple_file_limit` (20) → orchestrator review, else held)
