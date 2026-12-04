@@ -248,7 +248,7 @@ fn plan_from(answer: &Answer) -> Result<Plan, String> {
     })
 }
 
-fn strip_fence(text: &str) -> &str {
+pub(crate) fn strip_fence(text: &str) -> &str {
     let text = text.trim();
     let Some(body) = text.strip_prefix("```") else {
         return text;
