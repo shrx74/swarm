@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use swarm_core::SessionId;
 use swarm_platform::process::{EndReason, OutputLine, ProcessOutcome, StdinSource, Stream};
-use swarm_providers::codex::{CodexParser, SCHEMA_PLACEHOLDER};
+use swarm_providers::codex::{CodexParser, SCHEMA_PLACEHOLDER, strict_schema};
 use swarm_providers::{
     AgentEvent, CodexProvider, EventParser, LoginStatus, Provider, RunFile, RunRequest, RunStatus,
     Usage,
@@ -384,4 +384,66 @@ fn commands_and_profile_env() {
     assert_eq!(p.executable(), "codex");
     assert_eq!(p.login_command(), ["login"]);
     assert_eq!(p.login_check_command(), ["login", "status"]);
+}
+
+/// Every object in `v` lists all of its properties as required and forbids extra ones.
+fn assert_strict(v: &serde_json::Value, at: &str) {
+    match v {
+        serde_json::Value::Object(map) => {
+            assert!(!map.contains_key("default"), "default at {at}");
+            assert!(!map.contains_key("oneOf"), "oneOf at {at}");
+            assert!(!map.contains_key("$schema"), "$schema at {at}");
+            if let Some(props) = map.get("properties").and_then(|p| p.as_object()) {
+                let required: Vec<&str> = map["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.as_str().unwrap())
+                    .collect();
+                for key in props.keys() {
+                    assert!(
+                        required.contains(&key.as_str()),
+                        "{key} not required at {at}"
+                    );
+                }
+                assert_eq!(map["additionalProperties"], false, "at {at}");
+            }
+            for (k, child) in map {
+                assert_strict(child, &format!("{at}/{k}"));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                assert_strict(child, &format!("{at}/{i}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn the_plan_schema_is_made_strict_for_codex() {
+    let strict = strict_schema(&swarm_core::plan_json_schema());
+    assert_strict(&strict, "");
+    let subtask = &strict["$defs"]["Subtask"];
+    assert_eq!(subtask["required"].as_array().unwrap().len(), 9);
+    assert!(strict["$defs"]["PlanKind"]["anyOf"].is_array());
+}
+
+#[test]
+fn a_plan_with_every_field_filled_still_parses() {
+    // What strict mode makes Codex send: optional lists empty, preferred_agent null.
+    let json = r#"{"kind":"simple","subtasks":[{"id":"s1","title":"t","prompt":"p",
+        "owns":["src/a.luau"],"reads":[],"resources":[],"depends_on":[],
+        "preferred_agent":null,"acceptance":["ok"]}]}"#;
+    swarm_core::parse_plan(json).unwrap();
+}
+
+#[test]
+fn the_schema_file_codex_reads_is_the_strict_one() {
+    let mut req = request();
+    req.output_schema = Some(swarm_core::plan_json_schema());
+    let inv = CodexProvider::default().run(&req);
+    let file: serde_json::Value = serde_json::from_str(&inv.files[0].contents).unwrap();
+    assert_eq!(file, strict_schema(&swarm_core::plan_json_schema()));
 }

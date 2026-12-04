@@ -145,6 +145,12 @@ pub trait Provider: Send + Sync {
         }
     }
 
+    /// Whether a headless run may use shell commands. When `false` (agy: any denied command
+    /// ends the turn), worker prompts tell the agent to only read and edit files.
+    fn allows_shell_commands(&self) -> bool {
+        true
+    }
+
     /// Usage reported in a run's final event.
     fn usage(&self, finished: &AgentEvent) -> Option<Usage> {
         match finished {

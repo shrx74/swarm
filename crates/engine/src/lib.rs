@@ -7,6 +7,7 @@ pub mod cancel;
 pub mod checks;
 pub mod dispatch;
 pub mod merge;
+pub mod orchestrator;
 pub mod ownership;
 pub mod prompts;
 pub mod schedule;
@@ -18,6 +19,10 @@ pub use checks::{
 };
 pub use dispatch::{Dispatched, EngineError, IdleAgent, dispatch_one};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
+pub use orchestrator::{
+    Answer, CliOrchestrator, Orchestrator, OrchestratorError, PLAN_PREFIX, PlanOutcome,
+    QUICK_PREFIX, Triage, TriageDecision, TriageSource, override_of, parse_triage_word,
+};
 pub use ownership::{OwnershipError, StrayPath, StrayReason, hold_reason, stray_paths};
 pub use prompts::{
     DEFAULT_DIFF_MAX_BYTES, PlanInput, PromptError, RetryInput, ReviewInput, TriageInput,

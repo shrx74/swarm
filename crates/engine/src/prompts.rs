@@ -74,7 +74,14 @@ pub struct WorkerInput<'a> {
     pub subtask: &'a Subtask,
     /// 1-based attempt number for this subtask.
     pub attempt: u32,
+    /// Whether the worker's CLI may run shell commands headless
+    /// (`Provider::allows_shell_commands`).
+    pub shell_commands: bool,
 }
+
+const SHELL_ALLOWED: &str =
+    "- Short commands such as builds and tests are fine; Swarm runs the project checks itself.";
+const SHELL_REFUSED: &str = "- Do not run any shell commands (not even git, ls or a build): they are refused in this mode and a refused command ends your turn. Only read and edit files; Swarm runs the project checks itself.";
 
 /// Inputs for rendering `prompts/review.md`.
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +140,11 @@ pub fn render_worker(input: &WorkerInput<'_>) -> Result<String, PromptError> {
     let reads = format_list(&input.subtask.reads);
     let resources = format_list(&input.subtask.resources);
     let acceptance = format_list(&input.subtask.acceptance);
+    let shell_rule = if input.shell_commands {
+        SHELL_ALLOWED
+    } else {
+        SHELL_REFUSED
+    };
 
     render_template(
         "worker.md",
@@ -146,6 +158,7 @@ pub fn render_worker(input: &WorkerInput<'_>) -> Result<String, PromptError> {
             "reads",
             "resources",
             "acceptance",
+            "shell_rule",
         ],
         &[
             ("subtask_id", &input.subtask.id),
@@ -156,6 +169,7 @@ pub fn render_worker(input: &WorkerInput<'_>) -> Result<String, PromptError> {
             ("reads", &reads),
             ("resources", &resources),
             ("acceptance", &acceptance),
+            ("shell_rule", shell_rule),
         ],
     )
 }
@@ -416,9 +430,40 @@ mod tests {
         let rendered = render_worker(&WorkerInput {
             subtask: &subtask,
             attempt: 1,
+            shell_commands: true,
         })
         .unwrap();
         insta::assert_snapshot!("worker_roblox_subtask", rendered);
+    }
+
+    #[test]
+    fn worker_without_shell_commands_is_told_not_to_run_any() {
+        let subtask = Subtask {
+            id: "s1".into(),
+            title: "t".into(),
+            prompt: "p".into(),
+            owns: vec!["src/a.luau".into()],
+            reads: vec![],
+            resources: vec![],
+            depends_on: vec![],
+            preferred_agent: None,
+            acceptance: vec!["ok".into()],
+        };
+        let render = |shell_commands| {
+            render_worker(&WorkerInput {
+                subtask: &subtask,
+                attempt: 1,
+                shell_commands,
+            })
+            .unwrap()
+        };
+        let refused = render(false);
+        assert!(
+            refused.contains("Do not run any shell commands"),
+            "{refused}"
+        );
+        assert!(!refused.contains("builds and tests are fine"));
+        assert!(render(true).contains("builds and tests are fine"));
     }
 
     #[test]
@@ -560,6 +605,7 @@ Stray files outside owned paths (revert these):
         let worker = render_worker(&WorkerInput {
             subtask: &subtask,
             attempt: 1,
+            shell_commands: true,
         })
         .unwrap();
         assert!(worker.contains("Reference paths (read-only context):\n(none)\n"));
