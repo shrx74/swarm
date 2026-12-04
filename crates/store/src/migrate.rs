@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
-        assert_eq!(latest_version(), 8);
+        assert_eq!(latest_version(), 9);
         assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("usage_windows"));
     }
 
@@ -323,9 +323,9 @@ mod tests {
 
         assert_eq!(
             migrate(&mut store.conn, MIGRATIONS, 2).unwrap(),
-            [5, 6, 7, 8]
+            [5, 6, 7, 8, 9]
         );
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         let worker = store.agent(&agent).unwrap().unwrap();
         assert_eq!(worker.provider, ProviderKind::Codex);
@@ -365,7 +365,15 @@ mod tests {
             cost_usd_micros: Some(100),
             ..UsageRecord::default()
         };
-        store.record_usage(task.id, &agent, &usage).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO run_usage (task_id, agent_id, recorded_at_ms, input_tokens,
+                                        output_tokens, cost_usd_micros)
+                 VALUES (?1, 'worker', 5, 9, 1, 100)",
+                [i64::try_from(task.id.0).unwrap()],
+            )
+            .unwrap();
         assert_eq!(store.schema_version().unwrap(), 7);
 
         assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9]);
