@@ -12,8 +12,6 @@ workspace = true
 [dependencies]
 eframe = { version = "0.38.0", default-features = true }
 egui = { version = "0.38.0" }
+swarm-core.workspace = true
 swarm-engine.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-swarm-core.workspace = true

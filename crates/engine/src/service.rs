@@ -10,15 +10,21 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use swarm_core::TaskId;
-use swarm_store::{AgentRecord, DB_FILE, Store, TaskRecord};
+use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, Store};
 
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often the engine re-reads the store so another process's writes show up.
+pub const SNAPSHOT_REFRESH: Duration = Duration::from_secs(1);
+
+/// How many recent events a board snapshot carries.
+pub const SNAPSHOT_EVENT_LIMIT: usize = 200;
+
 /// Commands the UI (or tests) may send. All are handled off the UI thread.
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// Reload agents and tasks from the store and emit a [`Event::Snapshot`].
+    /// Reload the board from the store and emit a [`Event::Snapshot`] if it changed.
     Refresh,
     /// Queue a task. Emits [`Event::TaskQueued`] then a snapshot on success.
     SubmitTask(String),
@@ -26,7 +32,7 @@ pub enum Command {
     Shutdown,
 }
 
-/// Plain agent row for the UI. Built from [`swarm_store::AgentRecord`].
+/// Plain agent row for the UI. Built from [`swarm_store::BoardAgent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRow {
     /// Agent id (profile folder name).
@@ -37,36 +43,117 @@ pub struct AgentRow {
     pub provider: String,
     /// Whether this agent is the orchestrator.
     pub is_orchestrator: bool,
+    /// How many tasks are running on this agent right now.
+    pub running: u32,
+    /// Per-account concurrency cap.
+    pub concurrency_cap: u8,
+    /// Runs that reported at least one usage figure.
+    pub usage_runs: u64,
+    /// Total input tokens across recorded runs.
+    pub input_tokens: u64,
+    /// Total output tokens across recorded runs.
+    pub output_tokens: u64,
+    /// Total cache-read tokens across recorded runs.
+    pub cache_read_tokens: u64,
+    /// Estimated cost in millionths of a US dollar.
+    pub cost_usd_micros: u64,
 }
 
-impl From<&AgentRecord> for AgentRow {
-    fn from(a: &AgentRecord) -> Self {
+impl From<&BoardAgent> for AgentRow {
+    fn from(a: &BoardAgent) -> Self {
         Self {
             id: a.id.as_str().to_owned(),
             display_name: a.display_name.clone(),
             provider: a.provider.as_str().to_owned(),
             is_orchestrator: a.is_orchestrator,
+            running: u32::try_from(a.running).unwrap_or(u32::MAX),
+            concurrency_cap: a.concurrency_cap,
+            usage_runs: a.usage.runs,
+            input_tokens: a.usage.input_tokens,
+            output_tokens: a.usage.output_tokens,
+            cache_read_tokens: a.usage.cache_read_tokens,
+            cost_usd_micros: a.usage.cost_usd_micros,
         }
     }
 }
 
-/// Plain task row for the UI. Built from [`swarm_store::TaskRecord`].
+/// Plain task row for the UI. Built from [`swarm_store::BoardTask`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRow {
     /// Task id.
     pub id: TaskId,
-    /// What the user asked for.
+    /// One-line prompt (whitespace collapsed by the store).
     pub prompt: String,
-    /// State name (`queued`, `running`, …) without a reason.
+    /// State name (`queued`, `running`, …).
     pub state: String,
+    /// Hold / failure reason, when present.
+    pub reason: Option<String>,
+    /// Agent currently or last assigned, if any.
+    pub agent_id: Option<String>,
+    /// Task branch name, if any.
+    pub branch: Option<String>,
 }
 
-impl From<&TaskRecord> for TaskRow {
-    fn from(t: &TaskRecord) -> Self {
+impl From<&BoardTask> for TaskRow {
+    fn from(t: &BoardTask) -> Self {
         Self {
             id: t.id,
             prompt: t.prompt.clone(),
-            state: t.state().name().to_owned(),
+            state: t.state.clone(),
+            reason: t.reason.clone(),
+            agent_id: t.agent_id.as_ref().map(|id| id.as_str().to_owned()),
+            branch: t.branch.clone(),
+        }
+    }
+}
+
+/// Plain event row for the UI. Built from [`swarm_store::EventRecord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRow {
+    /// Row id (newest events have higher ids).
+    pub id: i64,
+    /// When it was written, as Unix milliseconds.
+    pub at_ms: u64,
+    /// Short kind (`dispatch`, `merge`, …).
+    pub kind: String,
+    /// Task it belongs to, if any.
+    pub task_id: Option<TaskId>,
+    /// Agent it belongs to, if any.
+    pub agent_id: Option<String>,
+    /// What happened.
+    pub message: String,
+}
+
+impl From<&EventRecord> for EventRow {
+    fn from(e: &EventRecord) -> Self {
+        Self {
+            id: e.id,
+            at_ms: e.at.0,
+            kind: e.kind.clone(),
+            task_id: e.task_id,
+            agent_id: e.agent_id.as_ref().map(|id| id.as_str().to_owned()),
+            message: e.message.clone(),
+        }
+    }
+}
+
+/// One consistent board frame for the UI. No store types.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snapshot {
+    /// Agents, store order.
+    pub agents: Vec<AgentRow>,
+    /// Tasks, oldest submission first.
+    pub tasks: Vec<TaskRow>,
+    /// Recent events, newest first (up to [`SNAPSHOT_EVENT_LIMIT`]).
+    pub events: Vec<EventRow>,
+}
+
+impl From<&BoardSnapshot> for Snapshot {
+    fn from(board: &BoardSnapshot) -> Self {
+        Self {
+            agents: board.agents.iter().map(AgentRow::from).collect(),
+            tasks: board.tasks.iter().map(TaskRow::from).collect(),
+            events: board.events.iter().map(EventRow::from).collect(),
         }
     }
 }
@@ -74,13 +161,8 @@ impl From<&TaskRecord> for TaskRow {
 /// Events pushed to the UI. Never panics; store problems are [`Event::Error`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// Current agents and tasks.
-    Snapshot {
-        /// Agents, oldest first.
-        agents: Vec<AgentRow>,
-        /// Tasks, oldest first.
-        tasks: Vec<TaskRow>,
-    },
+    /// Current agents, tasks, and recent events.
+    Snapshot(Snapshot),
     /// A task was accepted into the inbox.
     TaskQueued(TaskId),
     /// Something failed (open, query, submit, …). The thread keeps running.
@@ -200,27 +282,38 @@ fn engine_thread(
     let _runtime = runtime;
 
     let mut store = match open_store(&data_dir) {
-        Ok(store) => {
-            push_snapshot(&store, &event_tx, &waker);
-            Some(store)
-        }
+        Ok(store) => Some(store),
         Err(message) => {
             emit(&event_tx, &waker, Event::Error(message));
             None
         }
     };
+    let mut last_snapshot: Option<Snapshot> = None;
+    if let Some(store) = store.as_ref() {
+        push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
+    }
 
-    while let Ok(command) = cmd_rx.recv() {
-        match command {
-            Command::Shutdown => break,
-            Command::Refresh => match store.as_ref() {
-                Some(store) => push_snapshot(store, &event_tx, &waker),
+    loop {
+        match cmd_rx.recv_timeout(SNAPSHOT_REFRESH) {
+            Ok(Command::Shutdown) => break,
+            Ok(Command::Refresh) => match store.as_ref() {
+                Some(store) => {
+                    push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
+                }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
-            Command::SubmitTask(prompt) => match store.as_mut() {
-                Some(store) => submit_task(store, &prompt, &event_tx, &waker),
+            Ok(Command::SubmitTask(prompt)) => match store.as_mut() {
+                Some(store) => {
+                    submit_task(store, &prompt, &mut last_snapshot, &event_tx, &waker);
+                }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(store) = store.as_ref() {
+                    push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -236,39 +329,41 @@ fn open_store(data_dir: &Path) -> Result<Store, String> {
     Store::open(&db).map_err(|e| format!("could not open the database {}: {e}", db.display()))
 }
 
-fn submit_task(store: &Store, prompt: &str, event_tx: &Sender<Event>, waker: &dyn Fn()) {
+fn submit_task(
+    store: &Store,
+    prompt: &str,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) {
     match store.add_task(prompt) {
         Ok(record) => {
             emit(event_tx, waker, Event::TaskQueued(record.id));
-            push_snapshot(store, event_tx, waker);
+            push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
         }
         Err(e) => emit(event_tx, waker, Event::Error(e.to_string())),
     }
 }
 
-fn push_snapshot(store: &Store, event_tx: &Sender<Event>, waker: &dyn Fn()) {
-    let agents = match store.agents() {
-        Ok(agents) => agents,
+fn push_snapshot_if_changed(
+    store: &Store,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) {
+    let board = match store.board_snapshot(SNAPSHOT_EVENT_LIMIT) {
+        Ok(board) => board,
         Err(e) => {
             emit(event_tx, waker, Event::Error(e.to_string()));
             return;
         }
     };
-    let tasks = match store.tasks() {
-        Ok(tasks) => tasks,
-        Err(e) => {
-            emit(event_tx, waker, Event::Error(e.to_string()));
-            return;
-        }
-    };
-    emit(
-        event_tx,
-        waker,
-        Event::Snapshot {
-            agents: agents.iter().map(AgentRow::from).collect(),
-            tasks: tasks.iter().map(TaskRow::from).collect(),
-        },
-    );
+    let snapshot = Snapshot::from(&board);
+    if last_snapshot.as_ref() == Some(&snapshot) {
+        return;
+    }
+    *last_snapshot = Some(snapshot.clone());
+    emit(event_tx, waker, Event::Snapshot(snapshot));
 }
 
 fn emit(event_tx: &Sender<Event>, waker: &dyn Fn(), event: Event) {
@@ -329,6 +424,14 @@ mod tests {
         }
     }
 
+    fn drain(handle: &EngineHandle) -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Some(event) = handle.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
     #[test]
     fn submit_task_emits_queued_then_snapshot() {
         let dir = temp_data_dir("submit");
@@ -342,7 +445,7 @@ mod tests {
         let handle = EngineService::start(dir.clone(), waker).unwrap();
 
         // Initial open snapshot.
-        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot { .. }));
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
 
         handle
             .send(Command::SubmitTask("fix the button".into()))
@@ -352,16 +455,19 @@ mod tests {
             panic!("expected TaskQueued");
         };
 
-        let Event::Snapshot { tasks, .. } =
-            wait_for(&handle, |e| matches!(e, Event::Snapshot { .. }))
+        let Event::Snapshot(snapshot) = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)))
         else {
             panic!("expected Snapshot");
         };
         assert!(
-            tasks
-                .iter()
-                .any(|t| t.id == id && t.prompt == "fix the button" && t.state == "queued"),
-            "snapshot missing queued task: {tasks:?}"
+            snapshot.tasks.iter().any(|t| {
+                t.id == id
+                    && t.prompt == "fix the button"
+                    && t.state == "queued"
+                    && t.reason.is_none()
+            }),
+            "snapshot missing queued task: {:?}",
+            snapshot.tasks
         );
         assert!(wakes.load(Ordering::SeqCst) >= 1);
 
@@ -374,7 +480,7 @@ mod tests {
         let dir = temp_data_dir("refresh");
         std::fs::create_dir_all(&dir).unwrap();
         let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
-        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot { .. }));
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
 
         // Second connection: WAL allows a writer while the engine holds its connection.
         let store = Store::open(&dir.join(DB_FILE)).unwrap();
@@ -387,15 +493,82 @@ mod tests {
         drop(store);
 
         handle.send(Command::Refresh).unwrap();
-        let Event::Snapshot { agents, .. } = wait_for(
+        let Event::Snapshot(snapshot) = wait_for(
             &handle,
-            |e| matches!(e, Event::Snapshot { agents, .. } if !agents.is_empty()),
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
         ) else {
             panic!("expected Snapshot with agents");
         };
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].id, "claude-1");
-        assert_eq!(agents[0].provider, "claude");
+        assert_eq!(snapshot.agents.len(), 1);
+        assert_eq!(snapshot.agents[0].id, "claude-1");
+        assert_eq!(snapshot.agents[0].provider, "claude");
+        assert_eq!(snapshot.agents[0].running, 0);
+        assert_eq!(snapshot.agents[0].concurrency_cap, 1);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn periodic_refresh_sees_task_from_second_store() {
+        let dir = temp_data_dir("periodic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+        let _ = drain(&handle);
+
+        let store = Store::open(&dir.join(DB_FILE)).unwrap();
+        let task = store.add_task("from another process").unwrap();
+        drop(store);
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task.id)),
+        ) else {
+            panic!("expected Snapshot with the foreign task");
+        };
+        assert!(
+            snapshot
+                .tasks
+                .iter()
+                .any(|t| t.id == task.id && t.prompt == "from another process"),
+            "periodic refresh missed the task: {:?}",
+            snapshot.tasks
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_snapshot_when_nothing_changed() {
+        let dir = temp_data_dir("unchanged");
+        let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+        let _ = drain(&handle);
+
+        // Wait through more than one refresh tick with no store writes.
+        thread::sleep(SNAPSHOT_REFRESH + Duration::from_millis(400));
+        let extras: Vec<_> = drain(&handle)
+            .into_iter()
+            .filter(|e| matches!(e, Event::Snapshot(_)))
+            .collect();
+        assert!(
+            extras.is_empty(),
+            "expected no Snapshot while unchanged, got {extras:?}"
+        );
+
+        // Explicit refresh must also stay quiet when nothing changed.
+        handle.send(Command::Refresh).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let extras: Vec<_> = drain(&handle)
+            .into_iter()
+            .filter(|e| matches!(e, Event::Snapshot(_)))
+            .collect();
+        assert!(
+            extras.is_empty(),
+            "Refresh must not re-emit an identical Snapshot: {extras:?}"
+        );
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -426,7 +599,7 @@ mod tests {
             })
         };
         let handle = EngineService::start(dir.clone(), waker).unwrap();
-        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot { .. }));
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
         assert!(wakes.load(Ordering::SeqCst) >= 1);
 
         let started = Instant::now();

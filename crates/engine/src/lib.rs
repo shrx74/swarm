@@ -31,7 +31,8 @@ pub use prompts::{
 };
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 pub use service::{
-    AgentRow, Command, EngineHandle, EngineService, Event, SHUTDOWN_TIMEOUT, ServiceError, TaskRow,
+    AgentRow, Command, EngineHandle, EngineService, Event, EventRow, SHUTDOWN_TIMEOUT,
+    SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError, Snapshot, TaskRow,
 };
 
 /// Architectural layer of this crate (used by layering tests).
