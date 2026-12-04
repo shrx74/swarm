@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use swarm_core::{TaskId, TaskState};
-use swarm_git::{Worktree, Worktrees, discard_task_branch};
+use swarm_git::{Worktree, Worktrees, common_git_dir, discard_task_branch};
 use swarm_store::{Store, StoreError};
 
 /// What a recovery did.
@@ -193,7 +193,36 @@ async fn remove_attempt(
         task,
     };
     let cleanup = |reason: String| RecoverError::Cleanup { task, reason };
-    if run.worktree.exists() {
+    let repo_git = common_git_dir(repo)
+        .await
+        .map_err(|e| cleanup(format!("{} is not a git repository: {e}", repo.display())))?;
+    if !run.worktree.exists() {
+        // Without the worktree there is no proof the branch belongs to `repo`; a task branch
+        // of the same name in another repository must never be deleted by mistake.
+        store.clear_task_run(task)?;
+        store.add_event(
+            "warning",
+            Some(task),
+            None,
+            &format!(
+                "worktree {} was already gone; branch {} was left for you to delete",
+                run.worktree.display(),
+                run.branch
+            ),
+        )?;
+        return Ok(());
+    }
+    let wt_git = common_git_dir(&run.worktree)
+        .await
+        .map_err(|e| cleanup(e.to_string()))?;
+    if wt_git != repo_git {
+        return Err(cleanup(format!(
+            "the worktree belongs to {}, not to {}",
+            wt_git.display(),
+            repo.display()
+        )));
+    }
+    {
         // An agent's lock may still be on it if the run was killed; unlock is harmless if not.
         let _ = worktrees.unlock(&wt).await;
         worktrees

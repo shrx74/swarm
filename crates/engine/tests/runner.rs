@@ -943,3 +943,59 @@ async fn accepting_a_held_subtask_reopens_its_plan_which_then_merges() {
         &TaskState::Merged
     );
 }
+
+#[tokio::test]
+async fn recovery_never_touches_a_task_branch_in_another_repository() {
+    let (s, mut store, t) = held_by_safety_net("otherrepo").await;
+    let run = store.task_run(t).unwrap().unwrap();
+    // Another repository that happens to have a branch with the same name.
+    let other = s.repo.parent().unwrap().join("other repo");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-b", "main"]).await;
+    git(&other, &["config", "user.email", "test@example.com"]).await;
+    git(&other, &["config", "user.name", "Test"]).await;
+    std::fs::write(other.join("README"), "other\n").unwrap();
+    git(&other, &["add", "README"]).await;
+    git(&other, &["commit", "-m", "init"]).await;
+    git(&other, &["branch", &run.branch]).await;
+    let other = dunce::canonicalize(other).unwrap();
+
+    // The worktree still exists: it belongs to the game repo, so the other one is refused.
+    let err = swarm_engine::requeue(&mut store, &worktrees(&s), &other, t)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("belongs to"), "{err}");
+    assert!(run.worktree.exists());
+
+    // The worktree is gone: nothing proves whose branch it is, so no branch is deleted.
+    let wts = worktrees(&s);
+    wts.unlock(&swarm_git::Worktree {
+        repo: s.repo.clone(),
+        path: run.worktree.clone(),
+        branch: run.branch.clone(),
+        task: t,
+    })
+    .await
+    .ok();
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &run.worktree.to_string_lossy(),
+        ],
+    )
+    .await;
+    swarm_engine::requeue(&mut store, &wts, &other, t)
+        .await
+        .unwrap();
+    assert!(branches(&other).await.contains(&run.branch));
+    assert!(branches(&s.repo).await.contains(&run.branch));
+    assert_eq!(store.task(t).unwrap().unwrap().state(), &TaskState::Queued);
+    assert!(
+        kinds(&store, t)
+            .iter()
+            .any(|(k, m)| k == "warning" && m.contains("left for you to delete"))
+    );
+}

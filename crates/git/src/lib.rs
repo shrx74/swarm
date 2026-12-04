@@ -16,8 +16,8 @@ pub use diff::{
     SWARM_SCRATCH_FILES, branch_changed_paths, branch_diff, changed_path_bufs, changed_paths,
 };
 pub use merge::{
-    FastForwardOutcome, RebaseOutcome, delete_merged_branch, discard_task_branch, fast_forward,
-    rebase_onto, rev_parse,
+    FastForwardOutcome, RebaseOutcome, common_git_dir, delete_merged_branch, discard_task_branch,
+    fast_forward, rebase_onto, rev_parse,
 };
 pub use merge_tree::{MergePreview, local_branch_tips, preview_merge};
 pub use worktree::{GitError, Worktree, Worktrees, default_root};
