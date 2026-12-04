@@ -12,6 +12,7 @@ pub mod orchestrator;
 pub mod ownership;
 pub mod preview;
 pub mod prompts;
+pub mod recover;
 pub mod review;
 pub mod runner;
 pub mod schedule;
@@ -36,6 +37,7 @@ pub use prompts::{
     WorkerInput, neutralize_closing_tag, render_plan, render_retry, render_review,
     render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
 };
+pub use recover::{RecoverError, Recovered, accept, discard, requeue};
 pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
 pub use runner::{
     DEFAULT_MAX_RETRIES, DEFAULT_SIMPLE_FILE_LIMIT, Runner, RunnerAgent, RunnerConfig, RunnerError,

@@ -739,3 +739,207 @@ async fn stray_files_are_sent_back_to_be_reverted() {
     assert!(!s.repo.join("stray.txt").exists());
     assert!(s.repo.join("a.txt").is_file());
 }
+
+// M2.10: what the person can do with held and failed tasks.
+
+fn worktrees(s: &Setup) -> swarm_git::Worktrees {
+    swarm_git::Worktrees::new(s.worktrees.clone()).unwrap()
+}
+
+async fn branches(repo: &std::path::Path) -> String {
+    git(repo, &["branch", "--list", "swarm/*"]).await
+}
+
+async fn held_by_safety_net(tag: &str) -> (Setup, Store, swarm_core::TaskId) {
+    let s = setup(tag).await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick tidy").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--write", "a.txt=1", "--write", "b.txt=2", "--write", "c.txt=3",
+        ],
+    )];
+    let mut cfg = config(&s);
+    cfg.simple_file_limit = 2;
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert!(matches!(
+        store.task(t).unwrap().unwrap().state(),
+        TaskState::Held { .. }
+    ));
+    (s, store, t)
+}
+
+#[tokio::test]
+async fn an_accepted_held_result_is_merged_without_the_safety_net_stopping_it_again() {
+    let (s, mut store, t) = held_by_safety_net("accept").await;
+    assert_eq!(
+        swarm_engine::accept(&mut store, t).unwrap(),
+        swarm_engine::Recovered::Accepted(t)
+    );
+    let mut cfg = config(&s);
+    cfg.simple_file_limit = 2;
+    let agents = vec![agent(&s.app, "w1", &["--say", "unused"])];
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{:?}",
+        kinds(&store, t)
+    );
+    assert!(s.repo.join("c.txt").is_file());
+}
+
+#[tokio::test]
+async fn a_requeued_held_task_loses_its_attempt_and_runs_again() {
+    let (s, mut store, t) = held_by_safety_net("requeue").await;
+    let run = store.task_run(t).unwrap().unwrap();
+    let recovered = swarm_engine::requeue(&mut store, &worktrees(&s), &s.repo, t)
+        .await
+        .unwrap();
+    assert_eq!(recovered, swarm_engine::Recovered::Requeued(t));
+    assert_eq!(store.task(t).unwrap().unwrap().state(), &TaskState::Queued);
+    assert!(!run.worktree.exists());
+    assert!(store.task_run(t).unwrap().is_none());
+    assert_eq!(branches(&s.repo).await.trim(), "");
+
+    let agents = vec![agent(&s.app, "w1", &["--write", "a.txt=small"])];
+    let mut runner = Runner::new(config(&s), agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert_eq!(store.task(t).unwrap().unwrap().state(), &TaskState::Merged);
+    assert!(!s.repo.join("c.txt").exists());
+}
+
+#[tokio::test]
+async fn discarding_a_held_task_removes_its_attempt_and_fails_it() {
+    let (s, mut store, t) = held_by_safety_net("discard").await;
+    let run = store.task_run(t).unwrap().unwrap();
+    swarm_engine::discard(&mut store, &worktrees(&s), &s.repo, t)
+        .await
+        .unwrap();
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Failed { reason } if reason == "discarded by you"),
+        "{state:?}"
+    );
+    assert!(!run.worktree.exists());
+    assert_eq!(branches(&s.repo).await.trim(), "");
+    // Nothing more to do with it, and nothing left to accept.
+    assert!(swarm_engine::accept(&mut store, t).is_err());
+}
+
+#[tokio::test]
+async fn a_failed_task_is_submitted_again_as_a_new_task() {
+    let s = setup("resubmit").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick fix the shop").unwrap().id;
+    store
+        .transition_task(
+            t,
+            TaskState::Failed {
+                reason: "timed out".into(),
+            },
+        )
+        .unwrap();
+    let recovered = swarm_engine::requeue(&mut store, &worktrees(&s), &s.repo, t)
+        .await
+        .unwrap();
+    let swarm_engine::Recovered::Resubmitted { from, new } = recovered else {
+        panic!("{recovered:?}");
+    };
+    assert_eq!(from, t);
+    let copy = store.task(new).unwrap().unwrap();
+    assert_eq!(copy.prompt, "!quick fix the shop");
+    assert_eq!(copy.state(), &TaskState::Queued);
+    assert!(matches!(
+        store.task(t).unwrap().unwrap().state(),
+        TaskState::Failed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn recovery_refuses_tasks_in_the_wrong_state() {
+    let s = setup("wrongstate").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("queued one").unwrap().id;
+    let err = swarm_engine::requeue(&mut store, &worktrees(&s), &s.repo, t)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is queued"), "{err}");
+    assert!(swarm_engine::accept(&mut store, t).is_err());
+    assert!(
+        swarm_engine::discard(&mut store, &worktrees(&s), &s.repo, t)
+            .await
+            .is_err()
+    );
+    assert!(
+        swarm_engine::accept(&mut store, swarm_core::TaskId(99))
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist")
+    );
+}
+
+#[tokio::test]
+async fn accepting_a_held_subtask_reopens_its_plan_which_then_merges() {
+    let s = setup("acceptsub").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan one file").unwrap().id;
+    let plan = one_subtask_plan();
+    let failing = r#"reviewing a completed subtask={"verdict":"fail","reasons":["not yet"]}"#;
+    let agents = vec![
+        agent(
+            &s.app,
+            "zorch",
+            &["--structured", &plan, "--structured-if", failing],
+        ),
+        agent(&s.app, "w1", &["--write", "a.txt=right"]),
+    ];
+    let mut cfg = config(&s);
+    cfg.max_retries = 0;
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let child = store.children(parent).unwrap()[0];
+    assert!(matches!(
+        store.task(parent).unwrap().unwrap().state(),
+        TaskState::Held { .. }
+    ));
+
+    swarm_engine::accept(&mut store, child).unwrap();
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Running
+    );
+    // The person accepted it; this time the orchestrator agrees.
+    let agents = vec![
+        agent(&s.app, "zorch", &["--structured-if", PASS]),
+        agent(&s.app, "w1", &["--say", "unused"]),
+    ];
+    let mut runner = Runner::new(
+        config(&s),
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert_eq!(
+        store.task(child).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{:?}",
+        kinds(&store, child)
+    );
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+}

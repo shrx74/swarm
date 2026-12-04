@@ -904,8 +904,16 @@ impl Runner {
                 }
                 other => other,
             };
+            // A result the person accepted is not stopped by the safety net again.
+            let accepted = store
+                .events_for_task(task.id)?
+                .iter()
+                .rev()
+                .find(|e| matches!(e.kind.as_str(), "accept" | "dispatch" | "retry"))
+                .is_some_and(|e| e.kind == "accept");
             let (reviewer, acceptance, safety) = match spec {
                 Some(spec) => (orchestrator, spec.acceptance, None),
+                None if accepted => (None, Vec::new(), None),
                 // Simple tasks get no review, only the safety net: a run that strays into
                 // another task's locked files, or changes more files than a simple task should,
                 // does not merge on its own.
