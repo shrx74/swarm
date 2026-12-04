@@ -34,7 +34,10 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::checks::{GateStatus, ProjectProfile, run_checks};
+use crate::checks::{
+    GateStatus, ProjectProfile, VerifyStep, run_check_commands, run_jest_suites, run_lune_suites,
+    run_test_files,
+};
 use crate::conflicts::{self, ConflictScanError, ConflictWarning, ConflictWatch};
 use crate::dispatch::{
     EngineError, IdleAgent, Job, RetryJob, RunSettings, dispatch_with_settings, log_rate_limit,
@@ -46,7 +49,8 @@ use crate::orchestrator::{
     Overrides, Triage, overrides_of,
 };
 use crate::prompts::{
-    PlanInput, PromptError, RetryInput, ReviewInput, WorkerInput, render_retry, render_worker,
+    BugWorkerInput, PlanInput, PromptError, RetryInput, ReviewInput, WorkerInput, render_retry,
+    render_worker, render_worker_bug,
 };
 use crate::review::{self, ReviewError, Verdict};
 use crate::schedule::{AgentSlot, PassRate, ReadyTask, pick, task_type_of};
@@ -1084,7 +1088,7 @@ impl Runner {
                     self.select_legacy_tier(store, task.id, overrides_of(&task.prompt), &[])?;
                 }
             }
-            let job = match job_for(task, spec, agent.provider.as_ref()) {
+            let job = match job_for(task, spec, agent.provider.as_ref(), &self.cfg.profile) {
                 Ok(job) => job,
                 Err(err) => {
                     store.transition_task(task.id, failed(&format!("prompt: {err}")))?;
@@ -1157,7 +1161,12 @@ impl Runner {
                 continue;
             };
             let spec = store.subtask_spec(id)?;
-            let first = match job_for(&task, spec.as_ref(), agent.provider.as_ref()) {
+            let first = match job_for(
+                &task,
+                spec.as_ref(),
+                agent.provider.as_ref(),
+                &self.cfg.profile,
+            ) {
                 Ok(job) => job,
                 Err(err) => {
                     self.retries.remove(&id);
@@ -1281,11 +1290,22 @@ impl Runner {
                 continue; // a planned task closing, never merged itself
             };
             let spec = store.subtask_spec(task.id)?;
-            let cross_model = spec.as_ref().is_some_and(|spec| {
-                self.cfg
-                    .profile
-                    .cross_model_review(&task_type_of(&spec.owns))
-            });
+            let task_type = spec
+                .as_ref()
+                .map_or_else(|| task_type_of(&[]), |spec| task_type_of(&spec.owns));
+            let verify_steps = self.cfg.profile.verify_steps_for(&task_type);
+            let has_verify = self.cfg.profile.has_verify_config();
+            let review_step = verify_steps.contains(&VerifyStep::Review);
+            // Legacy (no [verify]): planned subtasks always get review. With [verify], review
+            // only runs when the step list includes it.
+            let planned_needs_review = spec.is_some() && (!has_verify || review_step);
+            let simple_pipeline_review = has_verify && review_step;
+            let cross_model = planned_needs_review
+                && spec.as_ref().is_some_and(|spec| {
+                    self.cfg
+                        .profile
+                        .cross_model_review(&task_type_of(&spec.owns))
+                });
             let mut fallback = false;
             let mut orchestrator = self.orchestrator_agent();
             if cross_model {
@@ -1308,7 +1328,7 @@ impl Runner {
                 Some(agent)
                     if store.rate_limit(&agent.id, now)?.is_some() || !self.has_capacity(agent) =>
                 {
-                    if spec.is_some() {
+                    if planned_needs_review || simple_pipeline_review {
                         tracing_skip(store, task.id, "review waits for the orchestrator")?;
                         continue;
                     }
@@ -1324,13 +1344,15 @@ impl Runner {
                     "cross-model review unavailable: no logged-in agent with a different provider",
                 )?;
             }
-            if spec.is_some() && orchestrator.is_none() {
+            if (planned_needs_review || simple_pipeline_review) && orchestrator.is_none() {
                 self.verified(
                     store,
                     task.id,
-                    Verified::Hold(
-                        "no eligible orchestrator is available to review this subtask".into(),
-                    ),
+                    Verified::Hold(if planned_needs_review {
+                        "no eligible orchestrator is available to review this subtask".into()
+                    } else {
+                        "no eligible orchestrator is available to run required review".into()
+                    }),
                     report,
                 )?;
                 report.finished.push(task.id);
@@ -1344,14 +1366,41 @@ impl Runner {
                 .find(|e| matches!(e.kind.as_str(), "accept" | "dispatch" | "retry"))
                 .is_some_and(|e| e.kind == "accept");
             let (reviewer, acceptance, safety) = match spec {
-                Some(spec) => (orchestrator, spec.acceptance, None),
+                Some(spec) => (
+                    if planned_needs_review {
+                        orchestrator
+                    } else {
+                        None
+                    },
+                    if planned_needs_review {
+                        spec.acceptance
+                    } else {
+                        Vec::new()
+                    },
+                    None,
+                ),
                 None if accepted => (None, Vec::new(), None),
                 // Simple tasks get no review, only the safety net: a run that strays into
                 // another task's locked files, or changes more files than a simple task should,
-                // does not merge on its own.
+                // does not merge on its own. A [verify] profile that lists review is the
+                // exception and reviews every simple task.
                 None => (
-                    None,
-                    Vec::new(),
+                    if simple_pipeline_review {
+                        orchestrator.clone()
+                    } else {
+                        None
+                    },
+                    if simple_pipeline_review {
+                        vec![
+                            format!(
+                                "The change does what was asked: {}",
+                                overrides_of(&task.prompt).rest
+                            ),
+                            "The diff is focused and avoids unrelated edits".to_owned(),
+                        ]
+                    } else {
+                        Vec::new()
+                    },
                     Some(Safety {
                         limit: self.cfg.simple_file_limit,
                         locks: self.locks.clone(),
@@ -1388,6 +1437,10 @@ impl Runner {
                 reviewer,
                 acceptance,
                 safety,
+                verify_configured: self.cfg.profile.has_verify_config(),
+                verify_steps,
+                task_type,
+                bug_mode: overrides_of(&task.prompt).bug,
                 cancel: self.cancel.clone(),
             };
             self.verifications.spawn(async move {
@@ -1550,13 +1603,31 @@ fn job_for(
     task: &TaskRecord,
     spec: Option<&SubtaskSpec>,
     provider: &dyn Provider,
+    profile: &ProjectProfile,
 ) -> Result<Job, PromptError> {
     let Some(spec) = spec else {
-        let text = overrides_of(&task.prompt).rest;
-        let prompt = if text.is_empty() { &task.prompt } else { text };
+        let parsed = overrides_of(&task.prompt);
+        let prompt = if parsed.rest.is_empty() {
+            &task.prompt
+        } else {
+            parsed.rest
+        };
+        let prompt = if parsed.bug {
+            let tests = profile
+                .bug_test_locations()
+                .into_iter()
+                .map(|line| format!("- {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "{prompt}\n\nBug task requirements:\n- First add or update a regression test under these profile test locations:\n{tests}\n- The test must fail before the fix and pass after.\n- Then implement the fix."
+            )
+        } else {
+            prompt.to_owned()
+        };
         return Ok(Job {
             task: task.id,
-            prompt: prompt.to_owned(),
+            prompt,
             owns: Vec::new(),
             hold_failed_run: true,
         });
@@ -1572,11 +1643,20 @@ fn job_for(
         preferred_agent: spec.preferred_agent.clone(),
         acceptance: spec.acceptance.clone(),
     };
-    let prompt = render_worker(&WorkerInput {
+    let worker = WorkerInput {
         subtask: &subtask,
         attempt: 1,
         shell_commands: provider.allows_shell_commands(),
-    })?;
+    };
+    let test_locations = profile.bug_test_locations();
+    let prompt = if overrides_of(&task.prompt).bug {
+        render_worker_bug(&BugWorkerInput {
+            worker,
+            test_locations: &test_locations,
+        })?
+    } else {
+        render_worker(&worker)?
+    };
     Ok(Job {
         task: task.id,
         prompt,
@@ -1629,6 +1709,10 @@ struct VerifyJob {
     reviewer: Option<RunnerAgent>,
     acceptance: Vec<String>,
     safety: Option<Safety>,
+    verify_configured: bool,
+    verify_steps: Vec<VerifyStep>,
+    task_type: String,
+    bug_mode: bool,
     cancel: CancellationToken,
 }
 
@@ -1643,6 +1727,10 @@ async fn verify(job: VerifyJob) -> Verified {
         mut reviewer,
         mut acceptance,
         safety,
+        verify_configured,
+        verify_steps,
+        task_type,
+        bug_mode,
         cancel,
     } = job;
     let mut oversized = None;
@@ -1694,83 +1782,272 @@ async fn verify(job: VerifyJob) -> Verified {
             }
         }
     }
-    let report = match run_checks(&cfg.profile, &worktree, cancel.clone()).await {
-        Ok(report) => report,
-        Err(err) => return Verified::Error(err.to_string()),
-    };
     let head = rev_parse(&worktree, "HEAD").await.ok();
-    let checks_summary = match report.status {
-        GateStatus::Passed => format!("{} check(s) passed", report.checks.len()),
-        GateStatus::Cancelled => return Verified::Cancelled,
-        GateStatus::Failed => {
-            let (why, output) = check_failure(&report);
-            return rejected_check(why, output);
-        }
-    };
-    let Some(agent) = reviewer else {
-        return Verified::Approved {
-            note: checks_summary,
-            head,
+    let mut checks_summary = String::new();
+    let mut reviewed = false;
+
+    if bug_mode {
+        let _ = log_verify_step(&cfg.db, task, "bug-proof", "running");
+        let changed = match branch_changed_paths(&worktree, &cfg.target).await {
+            Ok(paths) => paths,
+            Err(err) => return Verified::Error(format!("changed files: {err}")),
         };
-    };
-    let diff = match branch_diff(&worktree, &cfg.target).await {
-        Ok(diff) => diff,
-        Err(err) => return Verified::Error(format!("diff for review: {err}")),
-    };
-    let o = cli(&agent, &cfg, &orchestrator_checkouts, task, cancel.clone());
-    let input = ReviewInput {
-        acceptance: &acceptance,
-        diff: &diff,
-        checks_summary: &checks_summary,
-    };
-    let outcome = review::review(&o, &input, None).await;
-    if cancel.is_cancelled() {
-        return Verified::Cancelled;
+        let test_files: Vec<String> = changed
+            .into_iter()
+            .filter(|path| cfg.profile.is_test_file(path))
+            .collect();
+        if test_files.is_empty() {
+            let _ = log_verify_step(&cfg.db, task, "bug-proof", "failed: no changed test files");
+            return Verified::Hold(format!(
+                "bug mode requires at least one changed test file under configured test folders ({task_type})"
+            ));
+        }
+        let proof = match verify_bug_proof(&cfg, &worktree, &test_files, cancel.clone()).await {
+            Ok(proof) => proof,
+            Err(err) => return Verified::Error(err),
+        };
+        if !proof.base_failed {
+            let _ = log_verify_step(&cfg.db, task, "bug-proof", "failed: tests passed on base");
+            return Verified::Hold(format!(
+                "bug mode: changed tests passed on base commit, so the bug was not reproduced first ({})",
+                short_list(&test_files)
+            ));
+        }
+        if !proof.task_passed {
+            let _ = log_verify_step(&cfg.db, task, "bug-proof", "failed: tests failed on task");
+            return rejected_check(
+                "bug mode: changed tests still failing on task branch".to_owned(),
+                proof.task_output,
+            );
+        }
+        let _ = log_verify_step(&cfg.db, task, "bug-proof", "passed");
     }
-    if o.had_success()
-        && let Err(err) =
-            Store::open(&cfg.db).and_then(|store| store.reset_rate_limit_streak(&agent.id))
-    {
-        return Verified::Error(format!(
-            "could not reset the reviewer's limit streak: {err}"
-        ));
-    }
-    match outcome {
-        Ok(outcome) => match outcome.review.verdict {
-            Verdict::Pass => Verified::Approved {
-                note: match &oversized {
-                    Some(why) => format!("{checks_summary}; {why}, and the review passed it"),
-                    None => format!("{checks_summary}; review passed"),
-                },
-                head,
-            },
-            Verdict::Fail => {
-                let reasons = outcome.review.reasons;
-                let why = format!("review failed: {}", reasons.join("; "));
-                // An oversized simple change the orchestrator rejects goes to the person.
-                if let Some(oversized) = oversized {
-                    return Verified::Hold(format!("{oversized}; {why}"));
-                }
-                let feedback = reasons
-                    .iter()
-                    .map(|r| format!("- {r}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Verified::Rejected {
-                    why,
-                    feedback,
-                    outcome: RunOutcome::Rejected,
+
+    for step in verify_steps {
+        match step {
+            VerifyStep::Checks => {
+                let _ = log_verify_step(&cfg.db, task, "checks", "running");
+                let report = run_check_commands(&cfg.profile, &worktree, cancel.clone()).await;
+                match report.status {
+                    GateStatus::Passed => {
+                        let _ = log_verify_step(&cfg.db, task, "checks", "passed");
+                        checks_summary = format!("{} check(s) passed", report.checks.len())
+                    }
+                    GateStatus::Cancelled => {
+                        let _ = log_verify_step(&cfg.db, task, "checks", "cancelled");
+                        return Verified::Cancelled;
+                    }
+                    GateStatus::Failed => {
+                        let _ = log_verify_step(&cfg.db, task, "checks", "failed");
+                        let (why, output) = check_failure(&report);
+                        return rejected_check(why, output);
+                    }
                 }
             }
-        },
-        Err(ReviewError::Orchestrator(OrchestratorError::RateLimited { reset_at })) => {
-            Verified::OrchestratorLimited {
-                agent: agent.id.clone(),
-                reset_at,
+            VerifyStep::Lune => {
+                let _ = log_verify_step(&cfg.db, task, "lune", "running");
+                let report = match run_lune_suites(&cfg.profile, &worktree, cancel.clone()).await {
+                    Ok(report) => report,
+                    Err(err) => return Verified::Error(err.to_string()),
+                };
+                match report.status {
+                    GateStatus::Passed => {
+                        let _ = log_verify_step(&cfg.db, task, "lune", "passed");
+                    }
+                    GateStatus::Cancelled => {
+                        let _ = log_verify_step(&cfg.db, task, "lune", "cancelled");
+                        return Verified::Cancelled;
+                    }
+                    GateStatus::Failed => {
+                        let _ = log_verify_step(&cfg.db, task, "lune", "failed");
+                        let (why, output) = check_failure(&report);
+                        return rejected_check(why, output);
+                    }
+                }
+            }
+            VerifyStep::Jest => {
+                let _ = log_verify_step(&cfg.db, task, "jest", "running");
+                let report = run_jest_suites(&cfg.profile, &worktree, cancel.clone()).await;
+                match report.status {
+                    GateStatus::Passed => {
+                        let _ = log_verify_step(&cfg.db, task, "jest", "passed");
+                    }
+                    GateStatus::Cancelled => {
+                        let _ = log_verify_step(&cfg.db, task, "jest", "cancelled");
+                        return Verified::Cancelled;
+                    }
+                    GateStatus::Failed => {
+                        let _ = log_verify_step(&cfg.db, task, "jest", "failed");
+                        let (why, output) = check_failure(&report);
+                        return rejected_check(why, output);
+                    }
+                }
+            }
+            VerifyStep::Review => {
+                if !verify_configured && reviewer.is_none() {
+                    continue;
+                }
+                let _ = log_verify_step(&cfg.db, task, "review", "running");
+                let Some(agent) = reviewer.clone() else {
+                    let _ = log_verify_step(
+                        &cfg.db,
+                        task,
+                        "review",
+                        "failed: required reviewer unavailable",
+                    );
+                    return Verified::Hold(
+                        "verify profile requires review but no orchestrator is available"
+                            .to_owned(),
+                    );
+                };
+                if checks_summary.is_empty() {
+                    checks_summary = "checks were skipped by verify profile".to_owned();
+                }
+                let diff = match branch_diff(&worktree, &cfg.target).await {
+                    Ok(diff) => diff,
+                    Err(err) => return Verified::Error(format!("diff for review: {err}")),
+                };
+                let o = cli(&agent, &cfg, &orchestrator_checkouts, task, cancel.clone());
+                let input = ReviewInput {
+                    acceptance: &acceptance,
+                    diff: &diff,
+                    checks_summary: &checks_summary,
+                };
+                let outcome = review::review(&o, &input, None).await;
+                if cancel.is_cancelled() {
+                    return Verified::Cancelled;
+                }
+                if o.had_success()
+                    && let Err(err) = Store::open(&cfg.db)
+                        .and_then(|store| store.reset_rate_limit_streak(&agent.id))
+                {
+                    return Verified::Error(format!(
+                        "could not reset the reviewer's limit streak: {err}"
+                    ));
+                }
+                match outcome {
+                    Ok(outcome) => match outcome.review.verdict {
+                        Verdict::Pass => {
+                            let _ = log_verify_step(&cfg.db, task, "review", "passed");
+                            reviewed = true;
+                        }
+                        Verdict::Fail => {
+                            let _ = log_verify_step(&cfg.db, task, "review", "failed");
+                            let reasons = outcome.review.reasons;
+                            let why = format!("review failed: {}", reasons.join("; "));
+                            if let Some(oversized) = oversized.clone() {
+                                return Verified::Hold(format!("{oversized}; {why}"));
+                            }
+                            let feedback = reasons
+                                .iter()
+                                .map(|r| format!("- {r}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            return Verified::Rejected {
+                                why,
+                                feedback,
+                                outcome: RunOutcome::Rejected,
+                            };
+                        }
+                    },
+                    Err(ReviewError::Orchestrator(OrchestratorError::RateLimited { reset_at })) => {
+                        let _ = log_verify_step(&cfg.db, task, "review", "rate-limited");
+                        return Verified::OrchestratorLimited {
+                            agent: agent.id.clone(),
+                            reset_at,
+                        };
+                    }
+                    Err(err) => {
+                        let _ = log_verify_step(&cfg.db, task, "review", "failed");
+                        return Verified::Error(format!("review: {err}"));
+                    }
+                }
             }
         }
-        Err(err) => Verified::Error(format!("review: {err}")),
     }
+    Verified::Approved {
+        note: match (&oversized, reviewed) {
+            (Some(why), true) => format!("{checks_summary}; {why}, and the review passed it"),
+            (Some(why), false) => format!("{checks_summary}; {why}, and verification passed"),
+            (None, true) => format!("{checks_summary}; review passed"),
+            (None, false) if checks_summary.is_empty() => "verification passed".to_owned(),
+            (None, false) => checks_summary,
+        },
+        head,
+    }
+}
+
+fn log_verify_step(
+    db: &std::path::Path,
+    task: TaskId,
+    step: &str,
+    status: &str,
+) -> Result<(), String> {
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    store
+        .add_event("verify", Some(task), None, &format!("{step}: {status}"))
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+struct BugProof {
+    base_failed: bool,
+    task_passed: bool,
+    task_output: String,
+}
+
+async fn verify_bug_proof(
+    cfg: &RunnerConfig,
+    task_worktree: &std::path::Path,
+    test_files: &[String],
+    cancel: CancellationToken,
+) -> Result<BugProof, String> {
+    let manager = Worktrees::new(cfg.worktree_root.clone()).map_err(|e| e.to_string())?;
+    let detached = manager
+        .create_detached(&cfg.repo, &cfg.target)
+        .await
+        .map_err(|e| format!("bug proof checkout: {e}"))?;
+    for rel in test_files {
+        let src = task_worktree.join(rel);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = detached.path.join(rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("bug proof create dir {parent:?}: {e}"))?;
+        }
+        std::fs::copy(&src, &dst).map_err(|e| format!("bug proof copy {rel}: {e}"))?;
+    }
+
+    let base_report = run_test_files(&cfg.profile, &detached.path, test_files, cancel.clone())
+        .await
+        .map_err(|e| format!("bug proof base tests: {e}"))?;
+    let base_failed = base_report.status == GateStatus::Failed;
+
+    let task_report = run_test_files(&cfg.profile, task_worktree, test_files, cancel)
+        .await
+        .map_err(|e| format!("bug proof task tests: {e}"))?;
+    let task_passed = task_report.status == GateStatus::Passed;
+    let task_output = task_report
+        .checks
+        .last()
+        .map(|check| {
+            check
+                .output
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    let _ = manager.remove_detached(&detached).await;
+    Ok(BugProof {
+        base_failed,
+        task_passed,
+        task_output,
+    })
 }
 
 /// The first few entries of `items`, and how many more.

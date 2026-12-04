@@ -168,9 +168,9 @@ M6.6. Provider and tool flags below are unverified until checked with `--help` a
   file, never committed)
 - [x] M8.2 Lune runner for pure-logic tests (`*.spec.luau` under a configured folder)
 - [x] M8.3 Jest Lua tests through a CLI runner (Studio backend first; Open Cloud later in M13)
-- [ ] M8.4 Pluggable verify pipeline: ordered steps per task type (fast checks → Lune → Jest →
+- [x] M8.4 Pluggable verify pipeline: ordered steps per task type (fast checks → Lune → Jest →
   review), configured in the profile
-- [ ] M8.5 Test-first mode for bugs (`!bug`): worker writes a failing test, then the fix; verify
+- [x] M8.5 Test-first mode for bugs (`!bug`): worker writes a failing test, then the fix; verify
   proves the test now passes
 - [x] M8.6 Update `docs/roblox.md` and the Roblox profile with the new checks
 

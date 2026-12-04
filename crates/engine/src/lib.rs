@@ -26,8 +26,9 @@ pub mod usage;
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
     CheckCommand, CheckError, CheckReport, CheckResult, FailedPrepare, GateStatus, JestCounts,
-    JestSummary, JestTestSuite, LuneTestSuite, PrepareStep, ProjectProfile, parse_jest_summary,
-    run_checks,
+    JestSummary, JestTestSuite, LuneTestSuite, PrepareStep, ProjectProfile, VerifyStep,
+    parse_jest_summary, run_check_commands, run_checks, run_jest_suites, run_lune_suites,
+    run_test_files,
 };
 pub use conflicts::{ConflictScanError, ConflictWarning, ConflictWatch, scan};
 pub use dispatch::{
@@ -36,15 +37,15 @@ pub use dispatch::{
 pub use doctor::{DoctorItem, DoctorReport, DoctorStatus};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use orchestrator::{
-    Answer, CliOrchestrator, HEAVY_PREFIX, LIGHT_PREFIX, Orchestrator, OrchestratorError,
-    Overrides, PLAN_PREFIX, PlanOutcome, QUICK_PREFIX, Triage, TriageDecision, TriageSource,
-    override_of, overrides_of, parse_triage_word,
+    Answer, BUG_PREFIX, CliOrchestrator, HEAVY_PREFIX, LIGHT_PREFIX, Orchestrator,
+    OrchestratorError, Overrides, PLAN_PREFIX, PlanOutcome, QUICK_PREFIX, Triage, TriageDecision,
+    TriageSource, override_of, overrides_of, parse_triage_word,
 };
 pub use ownership::{OwnershipError, StrayPath, StrayReason, hold_reason, stray_paths};
 pub use prompts::{
-    DEFAULT_DIFF_MAX_BYTES, PlanInput, PromptError, RetryInput, ReviewInput, TriageInput,
-    WorkerInput, neutralize_closing_tag, render_plan, render_retry, render_review,
-    render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
+    BugWorkerInput, DEFAULT_DIFF_MAX_BYTES, PlanInput, PromptError, RetryInput, ReviewInput,
+    TriageInput, WorkerInput, neutralize_closing_tag, render_plan, render_retry, render_review,
+    render_review_with_diff_budget, render_triage, render_worker, render_worker_bug, truncate_diff,
 };
 pub use recover::{RecoverError, Recovered, accept, discard, requeue};
 pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
