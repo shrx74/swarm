@@ -4,7 +4,16 @@ Recorded 2026-12-04 on Windows 11 from each CLI's own `--help`. "Verified" = see
 tested by running a login-status command against an empty profile folder (no tokens were read).
 "Unverified" = not shown in `--help`; must be checked before M1 code relies on it.
 
-| | Claude Code | Codex CLI | Gemini CLI | Cursor Agent |
+> **2026-12-04 update — Google provider is now Antigravity CLI (`agy`).** Gemini CLI stopped serving
+> Google AI Pro/Ultra and free accounts on 2026-06-18 (API keys only, a non-goal). The Gemini column
+> below is kept for reference only. `agy` is **not installed on this machine yet**, so none of its
+> flags are verified here; the baseline from CLAUDE.md to confirm with `agy --help`:
+> `agy -p --output-format stream-json`, `--json-schema`, `--mode accept-edits`, `--print-timeout`,
+> `--add-dir`; state in `~/.gemini/antigravity-cli/`; no documented profile variable (try
+> `USERPROFILE`/`HOME` override). Known issues: may drop stdout or hang without a TTY; denied tool
+> calls go to stderr with exit 0.
+
+| | Claude Code | Codex CLI | Gemini CLI (superseded) | Cursor Agent |
 |---|---|---|---|---|
 | Version seen | 2.1.335 | codex-cli 0.174.0 | 0.72.0 | 2026.12.02-8b70b6c |
 | Executable | `claude` | `codex` (npm shim) | `gemini` (npm shim) | `cursor-agent` (alias `agent`) |
@@ -28,11 +37,12 @@ tested by running a login-status command against an empty profile folder (no tok
   warning when `CODEX_HOME` is under the temp dir (it refuses to create helper binaries there), so
   profile folders must not live in `%TEMP%`. Note `-p/--profile` is a *config* layer, not an
   account — don't confuse it with our profile folder.
-- **Cursor Agent — `USERPROFILE` + `HOME` override.** No dedicated variable in `--help`. Tested:
-  with both pointed at an empty folder, `cursor-agent status` says "Not logged in" and the CLI
-  wrote `.cursor/cli-config.json` there. Unverified: whether all state (and Windows credential
-  storage, if any) follows; confirm in M1 with two real logins.
-- **Gemini CLI — unverified.** No variable in `--help` and no status command. Plan per CLAUDE.md:
+- **Cursor Agent — `USERPROFILE` + `HOME` + `APPDATA` override (verified 2026-12-04).** No
+  dedicated variable. With the machine logged in, overriding only `HOME`/`USERPROFILE` **still
+  reports the machine's login**: the credentials live under `%APPDATA%`. Overriding `APPDATA` as
+  well (Swarm uses `<profile>\AppData\Roaming`) gives "Not logged in"; confirmed through Swarm's
+  own driver by `tests/cursor_live.rs`. The CLI writes `.cursor/` into the profile folder.
+- **Gemini CLI — superseded by `agy` (see note at top); kept for reference, unverified.** No variable in `--help` and no status command. Plan per CLAUDE.md:
   per-profile `HOME`/`USERPROFILE` override; check the docs for a `GEMINI_CLI_HOME`-style variable
   in M1. Login check must be designed (e.g. look for the CLI's own "not authenticated" error from a
   cheap headless call) — do not read its credential files.
@@ -44,3 +54,131 @@ tested by running a login-status command against an empty profile folder (no tok
 - Claude `--bare` disables OAuth (API key only) — never pass it for subscription agents.
 - Codex and Gemini on Windows are npm `.ps1`/`.cmd` shims around `node`; `platform::process`
   must resolve the `.cmd` shim (or `node` + script) — `CreateProcess` will not run `.ps1`.
+
+## Required run flags (from CLAUDE.md 2026-12-04; flag names confirmed present in `--help` above)
+
+- **Claude:** `--permission-mode acceptEdits --permission-prompts none --verbose --allowedTools "<list>"`.
+  Since v2.1.302 `-p` starts in Manual mode, so without these, edits are silently denied (behaviour
+  not yet tested here).
+- **Codex:** `exec --json --sandbox workspace-write -C <worktree> -` (prompt on stdin).
+- **Cursor:** `-p --force --trust --output-format stream-json --workspace <worktree>`. On Windows the
+  launcher runs PowerShell 5.1, which strips `"` from arguments: send prompts on stdin or by file.
+- **All:** prompts via stdin or temp file, never as a large argv string.
+
+## Claude Code — recorded behaviour (2.1.336, 2026-12-04)
+
+Captured with three tiny headless runs on the user's account (approved); scrubbed fixtures in
+`crates/providers/tests/fixtures/claude/`.
+
+- `auth status --json` → `{"loggedIn": bool, "authMethod", "apiProvider", "email", "orgId", ...}`;
+  exit 0 logged in, 1 logged out. Swarm reads only `loggedIn` and never stores the rest.
+- stream-json lines: `system/init` (has `session_id`), `assistant` (`message.content[]` of `text` /
+  `tool_use{name,input}`), `user` (tool results), `rate_limit_event`
+  (`rate_limit_info.status` = `allowed` normally; `resetsAt` unix seconds; `unifiedWindows` with
+  5h/7d `utilization`), `system/post_turn_summary`, `system/task_summary`, `result`.
+- `result` may be followed by more lines (`task_summary`). Fields used: `is_error`, `subtype`,
+  `result`, `session_id`, `total_cost_usd`, `usage{input_tokens, output_tokens,
+  cache_read_input_tokens}`, `structured_output`, `permission_denials[]`, `api_error_status`.
+- `--json-schema` result carries `structured_output` (and the same JSON as text in `result`).
+- Not observed live (handled from documentation / shapes): a rejected `rate_limit_event`,
+  `system/api_retry` with `error: "rate_limit"`, 429 results.
+- `CLAUDE_CONFIG_DIR` isolation re-confirmed: a fresh profile reports logged out and the CLI writes
+  `.claude.json` inside it.
+
+## Codex CLI — recorded behaviour (0.174.0, 2026-12-04)
+
+Captured with four tiny runs on the user's account (approved) plus one with an empty `CODEX_HOME`;
+scrubbed fixtures in `crates/providers/tests/fixtures/codex/`.
+
+- `codex login status`: "Logged in using ChatGPT" exit 0; "Not logged in" exit 1. Swarm reads the
+  text ("not logged in" checked first), on either stream.
+- `exec` JSONL: `thread.started{thread_id}` (= session id for resume), `turn.started`,
+  `item.started`/`item.completed{item{id,type,...}}` with types `agent_message{text}`,
+  `command_execution{command,aggregated_output,exit_code,status}`, `file_change{changes[{path,kind}]}`,
+  `error{message}` (non-fatal: ignored config, WebSocket→HTTPS fallback), then
+  `turn.completed{usage{input_tokens,cached_input_tokens,cache_write_input_tokens,output_tokens,
+  reasoning_output_tokens}}` or `turn.failed{error{message}}`. Top-level `error{message}` lines:
+  `Reconnecting... n/5 (...)` while retrying, then the final error. No cost is reported.
+- `--output-schema <file>`: the answer is the final `agent_message` text (a JSON string); there is
+  no separate field. Swarm writes the schema to `<profile>/run-files/` for the run, deletes it after.
+- `exec resume [OPTIONS] <id> -`: no `--sandbox`/`-C`; use `-c sandbox_mode=workspace-write` and
+  run with the worktree as cwd. `--json`/`--output-schema`/`-m` go after `resume`. Keeps the thread id.
+- A profile whose config asks a human for approval makes `exec` reject every request (stderr
+  warning); Swarm passes `-c approval_policy=never` (the sandbox still applies). `-c` values that
+  are not valid TOML are taken as raw strings, so no quotes are needed.
+- Empty `CODEX_HOME`: `exec` retries 5× per transport with 401, then `turn.failed`, exit 1
+  (~25 s). Swarm reports "not logged in: ...".
+- Not observed live: a usage-limit message (handled by text: "usage limit" / "rate limit" / 429 /
+  "too many requests"; reset time unknown → M1.16).
+- Not yet run live through `driver::run` (unquoted `-c approval_policy=never` and the run-file
+  schema path were checked by `--help` and unit tests only) → M1.17.
+
+## Cursor Agent — recorded behaviour (2026.12.02-8b70b6c, 2026-12-04)
+
+Captured with four tiny runs on the user's account (approved; machine's default profile) plus a
+logged-out run; scrubbed fixtures in `crates/providers/tests/fixtures/cursor/`. The public docs
+(`cursor.com/docs/cli/...`) redirect to `docs.grok.com` as of this date, so these recordings are
+the source of truth.
+
+- `status --format json`: pretty-printed `{"status", "isAuthenticated", "hasAccessToken",
+  "hasRefreshToken", "userInfo"{email,...} | "message"}`; exit 0 either way. Swarm reads only
+  `isAuthenticated`.
+- Prompt on stdin works only through the `node` entry (`versions\<v>\node.exe index.js`); the
+  PowerShell launcher `cursor-agent.ps1` does not forward stdin → "Error: No prompt provided for
+  print mode". `platform::program` already bypasses the launcher.
+- stream-json lines: `system/init{apiKeySource,cwd,session_id,model,permissionMode}`,
+  `user` (prompt echo), `thinking{subtype: delta|completed}`, `assistant{message.content[{type:text}]}`,
+  `tool_call{subtype: started|completed, call_id, tool_call{<name>ToolCall{args, result{success|...}}}}`
+  (seen: `globToolCall{globPattern}`, `grepToolCall{pattern,path}`, `editToolCall{path}`),
+  `result{subtype,is_error,result,session_id,request_id,duration_ms,usage{inputTokens,outputTokens,
+  cacheReadTokens,cacheWriteTokens,reasoningTokens}}`. No cost. `result` is all assistant text
+  concatenated.
+- `call_id` values contain a newline; ids are matched, never shown.
+- `--resume <session_id>` with the prompt on stdin continues the chat; same session id.
+- No JSON-schema flag. `--output-format json` prints only the `result` object. Swarm adds the
+  schema to the prompt and parses `result` (whole text, or one code fence).
+- `permissionMode` reports `default` even with `--force`; the edit ran without prompts.
+- Logged out: no stdout, stderr `Error: Authentication required. Please run 'agent login' ...`,
+  exit 1. The login check happens before the prompt is read.
+- Not observed live: usage limits, admin-disabled headless, rejected tool calls (handled by shape:
+  stderr `Error:` lines, `is_error` results, non-`success` tool results → warnings).
+
+## Antigravity CLI (`agy`) — recorded behaviour (1.5.24, 2026-12-04)
+
+Installed at `%LOCALAPPDATA%\agy\bin\agy.exe` (native binary, no shim). Captured with tiny runs
+on the user's signed-in account (approved); scrubbed fixtures in
+`crates/providers/tests/fixtures/antigravity/`.
+
+- **Login is machine-wide on Windows.** Stored in Windows Credential Manager under the fixed
+  target `gemini:antigravity`. Overriding `HOME`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA`
+  together still shows the account; no variable or flag for the credential store was found. So:
+  one Antigravity account per OS user. `HOME`/`USERPROFILE` do move state
+  (`.gemini\antigravity-cli\` conversations, logs, `.gemini\config\`).
+- No `login`/`status` subcommands. Sign in by running `agy` interactively. Login check:
+  `agy usage --json` → `{"status":"SUCCESS","response":"<table>","command":{"data":{"groups":[{name,
+  buckets:[{id,window:"weekly"|"5h",remaining_fraction,reset_time}]}]}}}` (also the quota
+  source for headroom). Logged-out shape not observed (cannot log out one profile).
+- `-p`/`--print` takes the prompt as its **value** (`-p -` is the literal prompt "-"; `-p` last
+  errors "flag needs an argument"). For stdin use `--input-format stream-json` (with
+  `--output-format stream-json`, no `-p`): one NDJSON line per turn,
+  `{"event":"user","message":{"role":"user","content":"..."}}`. A UTF-8 BOM is rejected
+  ("invalid character '\ufeff'") — PowerShell 5.1 pipes add one, so test from bash.
+- Output: `init{conversation_id, init{cwd, tools[], permission_mode:"request-review"}}`,
+  `step_update{conversation_id, step_index, state: ACTIVE|DONE|ERROR, step_type:
+  user_input|agent_response|tool|system_message|finish, text_delta, usage, tool_name,
+  tool_info{name, parameters{Path|CommandLine...}, output, error{type,message}}}`,
+  `result{conversation_id, status: SUCCESS|ERROR, response, error, finished_reason,
+  structured_output, json_schema, num_turns, usage{input_tokens,output_tokens,thinking_tokens,
+  cache_read_tokens,total_tokens}, denied_actions[{action,display_name}]}`. No cost.
+- `--json-schema <inline or file>` → `result.structured_output`; `response` holds the raw text.
+- `--conversation <id>` resumes; same id; `num_turns` counts the whole conversation.
+- **Headless denies shell commands** even with `--mode accept-edits`: the step goes `ERROR`
+  ("user denied permission to run command"), the result is still `SUCCESS` with empty
+  `response`, `denied_actions:[{"action":"command","display_name":"Bash"}]`, exit 0, and stderr
+  says `jetski: no output produced — ... Add an allow-rule under permissions.allow in
+  settings.json ... or --dangerously-skip-permissions`. Swarm reports this as a failure.
+- Stdin errors: `result.status:"ERROR"` with `error`, exit 1, `error: ...` on stderr.
+- Not observed: usage-limit errors (handled by text: quota / RESOURCE_EXHAUSTED / 429 / rate
+  limit), the non-TTY stdout hangs reported for some versions (none seen with 1.5.24; the
+  driver deadline covers it).
+
