@@ -13,8 +13,9 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent, preview, recover, run as run_inbox, task, watch};
+use swarm_cli::{Cli, agent, doctor, preview, recover, run as run_inbox, task, watch};
 use swarm_core::{AgentId, ProviderKind};
+use swarm_engine::doctor::run_doctor;
 use swarm_platform::process::EndReason;
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
@@ -34,6 +35,15 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check Git, Roblox tools and agent CLI installations.
+    Doctor {
+        /// Game repository in which to check Roblox tools (default: current folder).
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage agents (one provider CLI account each).
     #[command(subcommand)]
     Agent(AgentCommand),
@@ -246,15 +256,17 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> anyhow::Result<ExitCode> {
-    let app = match args.data_dir {
-        Some(dir) => {
-            let dir = std::path::absolute(&dir)
-                .with_context(|| format!("invalid data folder {dir:?}"))?;
-            AppDirs::new(dir, &std::env::temp_dir())?
-        }
-        None => AppDirs::from_env()?,
+    let open_cli = || -> anyhow::Result<Cli> {
+        let app = match args.data_dir {
+            Some(dir) => {
+                let dir = std::path::absolute(&dir)
+                    .with_context(|| format!("invalid data folder {dir:?}"))?;
+                AppDirs::new(dir, &std::env::temp_dir())?
+            }
+            None => AppDirs::from_env()?,
+        };
+        Cli::open(app, swarm_cli::real_providers())
     };
-    let mut cli = Cli::open(app, swarm_cli::real_providers())?;
     let mut out = std::io::stdout();
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
@@ -262,15 +274,26 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
             .build()
     };
     match args.command {
+        Command::Doctor { repo, json } => {
+            let report = runtime()?
+                .block_on(async { run_doctor(repo.as_deref(), cancel_on_ctrl_c()).await });
+            doctor::print(&report, json, &mut out)?;
+            return Ok(if report.git_failed() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            });
+        }
         Command::Watch { interval_ms, once } => {
             watch::run(
-                &cli.store,
+                &open_cli()?.store,
                 Duration::from_millis(interval_ms),
                 once,
                 &mut out,
             )?;
         }
         Command::Task(command) => {
+            let mut cli = open_cli()?;
             return runtime()?.block_on(task_command(&mut cli, command, &mut out));
         }
         Command::Run {
@@ -281,6 +304,7 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
             timeout_mins,
             orchestrator_timeout_mins,
         } => {
+            let mut cli = open_cli()?;
             let repo =
                 std::path::absolute(&repo).with_context(|| format!("invalid repo {repo:?}"))?;
             let root = match worktree_root {
@@ -302,53 +326,56 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                 run_inbox::run(&mut cli, &opts, cancel_on_ctrl_c(), &mut out).await
             })?;
         }
-        Command::Agent(command) => match command {
-            AgentCommand::Add {
-                provider,
-                id,
-                name,
-                cap,
-                model,
-                orchestrator,
-            } => {
-                let opts = agent::AddOptions {
-                    id,
+        Command::Agent(command) => {
+            let mut cli = open_cli()?;
+            match command {
+                AgentCommand::Add {
                     provider,
+                    id,
                     name,
-                    concurrency_cap: cap,
+                    cap,
                     model,
                     orchestrator,
-                };
-                agent::add(&mut cli, opts, &mut out)?;
-            }
-            AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
-            AgentCommand::Usage { json } => agent::usage(&cli, json, &mut out)?,
-            AgentCommand::Status { id, json } => {
-                runtime()?.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
-            }
-            AgentCommand::Remove {
-                id,
-                keep_profile,
-                yes,
-            } => {
-                if !yes && !keep_profile && !confirm_remove(&cli, &id)? {
-                    writeln!(out, "Nothing removed.")?;
-                    return Ok(ExitCode::FAILURE);
+                } => {
+                    let opts = agent::AddOptions {
+                        id,
+                        provider,
+                        name,
+                        concurrency_cap: cap,
+                        model,
+                        orchestrator,
+                    };
+                    agent::add(&mut cli, opts, &mut out)?;
                 }
-                agent::remove(&cli, &id, keep_profile, &mut out)?;
+                AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
+                AgentCommand::Usage { json } => agent::usage(&cli, json, &mut out)?,
+                AgentCommand::Status { id, json } => {
+                    runtime()?.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
+                }
+                AgentCommand::Remove {
+                    id,
+                    keep_profile,
+                    yes,
+                } => {
+                    if !yes && !keep_profile && !confirm_remove(&cli, &id)? {
+                        writeln!(out, "Nothing removed.")?;
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    agent::remove(&cli, &id, keep_profile, &mut out)?;
+                }
+                AgentCommand::Orchestrator { id, none: _ } => {
+                    agent::set_orchestrator(&mut cli, id.as_ref(), &mut out)?;
+                }
+                AgentCommand::Login {
+                    id,
+                    force,
+                    timeout_mins,
+                } => {
+                    let timeout = Duration::from_secs(timeout_mins.max(1).saturating_mul(60));
+                    return runtime()?.block_on(login_command(&cli, &id, force, timeout));
+                }
             }
-            AgentCommand::Orchestrator { id, none: _ } => {
-                agent::set_orchestrator(&mut cli, id.as_ref(), &mut out)?;
-            }
-            AgentCommand::Login {
-                id,
-                force,
-                timeout_mins,
-            } => {
-                let timeout = Duration::from_secs(timeout_mins.max(1).saturating_mul(60));
-                return runtime()?.block_on(login_command(&cli, &id, force, timeout));
-            }
-        },
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

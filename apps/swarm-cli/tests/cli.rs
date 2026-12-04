@@ -39,6 +39,58 @@ struct Output {
 }
 
 #[tokio::test]
+async fn doctor_reports_tool_status_and_only_requires_git() {
+    let dir = DataDir::new("doctor");
+    let bin = dir.0.join("bin");
+    let repo = dir.0.join("game repo");
+    let data = dir.0.join("unused data");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+
+    let run = |json: bool| {
+        let mut spec = ProcessSpec::new(env!("CARGO_BIN_EXE_swarm-cli"), Duration::from_secs(20))
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("doctor")
+            .arg("--repo")
+            .arg(&repo)
+            .env("PATH", &bin);
+        if json {
+            spec = spec.arg("--json");
+        }
+        process::run_collect(spec, CancellationToken::new())
+    };
+
+    let (outcome, lines) = run(true).await.unwrap();
+    assert_eq!(outcome.exit_code, Some(1), "{lines:?}");
+    let stdout = lines
+        .iter()
+        .filter(|line| line.stream == Stream::Stdout)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let report: swarm_engine::doctor::DoctorReport = serde_json::from_str(&stdout).unwrap();
+    assert!(report.git_failed());
+    assert_eq!(report.problem_count(), 8);
+
+    let fake = swarm_testkit::fake_agent_exe().expect("build swarm-testkit --bins before testing");
+    let git = bin.join(format!("git{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(fake, git).unwrap();
+    // The fake answers --version successfully, but its banner is not a Git version.
+    let (outcome, lines) = run(false).await.unwrap();
+    assert_eq!(outcome.exit_code, Some(0), "{lines:?}");
+    assert!(lines.iter().any(|line| {
+        line.stream == Stream::Stdout && line.text.starts_with("git") && line.text.contains("warn")
+    }));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.stream == Stream::Stdout && line.text == "8 problems")
+    );
+    assert!(!data.exists());
+}
+
+#[tokio::test]
 async fn agent_usage_shows_totals_and_estimated_dollars() {
     use swarm_core::AgentId;
     use swarm_store::{DB_FILE, Store, UsageRecord};

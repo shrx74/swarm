@@ -7,6 +7,7 @@ pub mod cancel;
 pub mod checks;
 pub mod conflicts;
 pub mod dispatch;
+pub mod doctor;
 pub mod merge;
 pub mod orchestrator;
 pub mod ownership;

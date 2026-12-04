@@ -13,6 +13,11 @@ This guide covers using Swarm on Windows with a Rojo game repository and any mix
 
 To build a zip yourself from a checkout, run `.\scripts\package.ps1` (or `./scripts/package.sh` on Linux/macOS).
 
+Run `swarm-cli doctor` to check Git (2.38 or newer), the Roblox tools, and the agent CLIs.
+Use `--repo <path>` to check Roblox tools from your game checkout so Rokit can find its
+`rokit.toml`. Use `--json` for a machine-readable report. Missing tools and warnings appear
+in the report. The command exits with code 1 if Git is missing, too old, or fails to run.
+
 ## 1. Build and run
 
 Build both binaries from the repository root:
