@@ -115,6 +115,7 @@ fn config(s: &Setup) -> RunnerConfig {
         profile: ProjectProfile::without_checks("test"),
         run_timeout: Duration::from_secs(60),
         orchestrator_timeout: Duration::from_secs(30),
+        max_retries: 2,
     }
 }
 
@@ -243,7 +244,17 @@ fn planner(
         ]
     })
     .to_string();
-    agent(&s.app, "planner", &["--structured", &plan])
+    // Plans every task; passes every review (the runner reviews planned subtasks before merge).
+    agent(
+        &s.app,
+        "planner",
+        &[
+            "--structured",
+            &plan,
+            "--structured-if",
+            r#"reviewing a completed subtask={"verdict":"pass","reasons":[]}"#,
+        ],
+    )
 }
 
 #[tokio::test]
