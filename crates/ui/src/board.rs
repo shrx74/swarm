@@ -1,9 +1,11 @@
 //! Task board: columns by state, cards, and the selected-task side panel.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use swarm_core::TaskId;
-use swarm_engine::{EventRow, TaskRow};
+use swarm_engine::preview::{previewable_state, profile_has_rojo};
+use swarm_engine::{EventRow, ProjectProfile, TaskRow};
 
 use crate::events;
 use crate::truncate_chars;
@@ -24,6 +26,114 @@ pub enum BoardAction {
     Accept(TaskId),
     /// Discard a held or failed attempt (worktree deleted).
     Discard(TaskId),
+    /// Start Rojo preview for the selected task.
+    StartPreview(TaskId),
+    /// Stop Rojo preview for the selected task.
+    StopPreview(TaskId),
+}
+
+/// How the Preview button should look for the selected task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewButtonState {
+    /// Button label (`Preview` or `Stop preview (:34873)`).
+    pub label: String,
+    /// Whether the button can be clicked.
+    pub enabled: bool,
+    /// Tooltip when disabled (or extra hint while enabled).
+    pub tooltip: Option<String>,
+    /// Whether a preview is currently serving this task.
+    pub running: bool,
+}
+
+/// Decide the Preview button label/enabled state for a task.
+pub fn preview_button_state(
+    task: &TaskRow,
+    profile_path: &str,
+    active_port: Option<u16>,
+) -> PreviewButtonState {
+    if let Some(port) = active_port {
+        return PreviewButtonState {
+            label: format!("Stop preview (:{port})"),
+            enabled: true,
+            tooltip: None,
+            running: true,
+        };
+    }
+
+    let mut reasons = Vec::new();
+    if !previewable_state(&task.state) {
+        reasons.push("preview needs a running, reviewing, or held task".to_owned());
+    }
+    if !task.has_worktree {
+        reasons.push("task has no worktree".to_owned());
+    }
+    if !profile_path_has_rojo(profile_path) {
+        reasons.push("set a project profile that runs Rojo".to_owned());
+    }
+
+    if reasons.is_empty() {
+        PreviewButtonState {
+            label: "Preview".into(),
+            enabled: true,
+            tooltip: None,
+            running: false,
+        }
+    } else {
+        PreviewButtonState {
+            label: "Preview".into(),
+            enabled: false,
+            tooltip: Some(reasons.join("; ")),
+            running: false,
+        }
+    }
+}
+
+/// Whether `path` loads as a project profile that includes a Rojo check.
+pub fn profile_path_has_rojo(path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    match ProjectProfile::load(path) {
+        Ok(profile) => profile_has_rojo(&profile),
+        Err(_) => false,
+    }
+}
+
+/// Tracks which tasks currently have a Rojo preview port.
+#[derive(Debug, Clone, Default)]
+pub struct PreviewPanelState {
+    ports: BTreeMap<TaskId, u16>,
+    /// Last preview failure/status message for the selected task.
+    last_message: Option<(TaskId, String)>,
+}
+
+impl PreviewPanelState {
+    /// Apply a preview event from the engine.
+    pub fn apply_preview(&mut self, task: TaskId, port: Option<u16>, message: String) {
+        match port {
+            Some(port) => {
+                self.ports.insert(task, port);
+            }
+            None => {
+                self.ports.remove(&task);
+            }
+        }
+        self.last_message = Some((task, message));
+    }
+
+    /// Port for `task` if a preview is serving.
+    pub fn port_for(&self, task: TaskId) -> Option<u16> {
+        self.ports.get(&task).copied()
+    }
+
+    /// Message for `task`, if the last preview event was about it.
+    pub fn message_for(&self, task: TaskId) -> Option<&str> {
+        self.last_message
+            .as_ref()
+            .filter(|(id, _)| *id == task)
+            .map(|(_, msg)| msg.as_str())
+    }
 }
 
 /// Which recover button to show, and its label.
@@ -217,6 +327,8 @@ pub fn show_detail_panel(
     events: &[EventRow],
     selected: Option<TaskId>,
     recover: &mut RecoverPanelState,
+    preview: &PreviewPanelState,
+    profile_path: &str,
 ) -> Option<BoardAction> {
     let id = selected?;
     let mut action = None;
@@ -227,7 +339,7 @@ pub fn show_detail_panel(
             ui.separator();
             match tasks.iter().find(|t| t.id == id) {
                 Some(task) => {
-                    ui.label(format!("id: {}", task.id.0));
+                    ui.label(format!("id: {}", task.id));
                     ui.label(format!("state: {}", task.state));
                     if let Some(agent) = &task.agent_id {
                         ui.label(format!("agent: {agent}"));
@@ -241,12 +353,15 @@ pub fn show_detail_panel(
                     ui.add_space(4.0);
                     ui.label("prompt:");
                     ui.label(&task.prompt);
+                    if let Some(next) = show_preview_button(ui, task, preview, profile_path) {
+                        action = Some(next);
+                    }
                     if let Some(next) = show_recover_buttons(ui, task, recover) {
                         action = Some(next);
                     }
                 }
                 None => {
-                    ui.weak(format!("Task {} is gone.", id.0));
+                    ui.weak(format!("Task {} is gone.", id));
                     recover.clear_confirm();
                 }
             }
@@ -265,6 +380,39 @@ pub fn show_detail_panel(
                 }
             });
         });
+    action
+}
+
+fn show_preview_button(
+    ui: &mut egui::Ui,
+    task: &TaskRow,
+    preview: &PreviewPanelState,
+    profile_path: &str,
+) -> Option<BoardAction> {
+    let state = preview_button_state(task, profile_path, preview.port_for(task.id));
+    ui.add_space(8.0);
+    ui.heading("Preview");
+    ui.separator();
+    let mut action = None;
+    let response = ui.add_enabled(state.enabled, egui::Button::new(&state.label));
+    if let Some(tip) = &state.tooltip {
+        response.clone().on_disabled_hover_text(tip);
+    }
+    if response.clicked() {
+        action = Some(if state.running {
+            BoardAction::StopPreview(task.id)
+        } else {
+            BoardAction::StartPreview(task.id)
+        });
+    }
+    if let Some(msg) = preview.message_for(task.id) {
+        let color = if msg == "stopped" || msg.starts_with("serving on port ") {
+            egui::Color32::from_rgb(140, 140, 140)
+        } else {
+            egui::Color32::from_rgb(180, 180, 100)
+        };
+        ui.colored_label(color, msg);
+    }
     action
 }
 
@@ -317,7 +465,21 @@ fn show_recover_buttons(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+
+    fn task(state: &str, has_worktree: bool) -> TaskRow {
+        TaskRow {
+            id: TaskId(7),
+            prompt: "preview me".into(),
+            state: state.into(),
+            reason: None,
+            agent_id: None,
+            branch: None,
+            has_worktree,
+        }
+    }
 
     #[test]
     fn recover_buttons_match_held_and_failed() {
@@ -339,5 +501,72 @@ mod tests {
         assert!(recover_buttons_for_state("merged").is_empty());
         assert_eq!(RecoverButton::SubmitAgain.label(), "Submit again");
         assert_eq!(RecoverButton::Requeue.label(), "Requeue");
+    }
+
+    #[test]
+    fn preview_button_disabled_without_worktree_or_rojo_profile() {
+        let running = task("running", false);
+        let state = preview_button_state(&running, "", None);
+        assert!(!state.enabled);
+        assert_eq!(state.label, "Preview");
+        assert!(
+            state
+                .tooltip
+                .as_deref()
+                .is_some_and(|t| t.contains("worktree") && t.contains("Rojo")),
+            "{:?}",
+            state.tooltip
+        );
+
+        let queued = task("queued", true);
+        let state = preview_button_state(&queued, "", None);
+        assert!(!state.enabled);
+        assert!(
+            state
+                .tooltip
+                .as_deref()
+                .is_some_and(|t| t.contains("running, reviewing, or held")),
+            "{:?}",
+            state.tooltip
+        );
+    }
+
+    #[test]
+    fn preview_button_shows_stop_label_with_port() {
+        let running = task("running", true);
+        let state = preview_button_state(&running, "", Some(34873));
+        assert!(state.enabled);
+        assert!(state.running);
+        assert_eq!(state.label, "Stop preview (:34873)");
+    }
+
+    #[test]
+    fn preview_button_enabled_for_held_task_with_worktree_and_rojo_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "swarm-ui-preview-profile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roblox.toml");
+        std::fs::write(
+            &path,
+            r#"version = 1
+name = "roblox"
+[[checks]]
+program = "rojo"
+args = ["build", "default.project.json"]
+"#,
+        )
+        .unwrap();
+        let held = task("held", true);
+        let state = preview_button_state(&held, path.to_str().unwrap_or(""), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(state.enabled, "{:?}", state.tooltip);
+        assert_eq!(state.label, "Preview");
+        assert!(!state.running);
     }
 }
