@@ -57,6 +57,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "task_plans",
         sql: include_str!("../migrations/0007_task_plans.sql"),
     },
+    Migration {
+        version: 8,
+        name: "effort_tiers",
+        sql: include_str!("../migrations/0008_effort_tiers.sql"),
+    },
 ];
 
 /// Schema version this build writes.
@@ -225,8 +230,65 @@ mod tests {
     #[test]
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
-        assert_eq!(latest_version(), 7);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("task_plans"));
+        assert_eq!(latest_version(), 8);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("effort_tiers"));
+    }
+
+    #[test]
+    fn effort_migration_preserves_v7_tasks_and_usage() {
+        use swarm_core::{AgentId, EffortTier};
+
+        use crate::{Store, TriageKind, UsageRecord};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::configure(&conn).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..7], 1).unwrap();
+        let mut store = Store { conn };
+        let task = store.add_task("existing task").unwrap();
+        let agent = AgentId::new("worker").unwrap();
+        store
+            .conn
+            .execute("UPDATE tasks SET triage = 'simple' WHERE id = 1", [])
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO run_usage (id, task_id, agent_id, recorded_at_ms, input_tokens)
+             VALUES (15, 1, 'worker', 10, 42)",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8]);
+        assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
+        assert_eq!(
+            store.task_triage(task.id).unwrap(),
+            Some(TriageKind::Simple)
+        );
+        assert_eq!(store.selected_task_tier(task.id).unwrap(), None);
+        assert_eq!(store.task_tier(task.id).unwrap(), EffortTier::Standard);
+        store
+            .record_run(task.id, &agent, EffortTier::Heavy, &UsageRecord::default())
+            .unwrap();
+        let runs = store.runs_for_task(task.id).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].agent, agent);
+        assert_eq!(runs[0].tier, None);
+        assert_eq!(runs[0].usage.input_tokens, Some(42));
+        assert_eq!(runs[1].tier, Some(EffortTier::Heavy));
+        assert_eq!(runs[1].usage, UsageRecord::default());
+        assert_eq!(
+            store.usage_for_task(task.id).unwrap(),
+            [runs[0].usage.clone()]
+        );
+        assert_eq!(store.agent_usage_totals(&agent).unwrap().runs, 1);
+        let ids: (i64, i64) = store
+            .conn
+            .query_row("SELECT min(id), max(id) FROM run_usage", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(ids, (15, 16));
     }
 
     #[test]
@@ -249,8 +311,11 @@ mod tests {
             .unwrap();
         assert_eq!(store.schema_version().unwrap(), 4);
 
-        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [5, 6, 7]);
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(
+            migrate(&mut store.conn, MIGRATIONS, 2).unwrap(),
+            [5, 6, 7, 8]
+        );
+        assert_eq!(store.schema_version().unwrap(), 8);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         assert_eq!(store.agent(&agent).unwrap(), Some(worker));
         assert_eq!(store.events_for_task(task.id).unwrap(), [event]);

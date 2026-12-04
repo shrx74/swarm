@@ -29,3 +29,13 @@ timeout_seconds = 60
 program = "rojo"
 args = ["build", "default.project.json", "--output", ".swarm-check.rbxl"]
 timeout_seconds = 120
+
+[effort]
+heavy_paths = [
+    "src/server/Data/**",
+    "src/server/DataStores/**",
+    "src/server/Purchases/**",
+    "src/server/Remotes/**",
+    "src/shared/Remotes/**",
+]
+heavy_keywords = ["DataStore", "MarketplaceService", "ProcessReceipt", "RemoteEvent", "RemoteFunction"]

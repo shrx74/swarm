@@ -154,10 +154,19 @@ impl Provider for AntigravityProvider {
         .collect();
         // The driver's deadline is the authority; this lets agy stop cleanly at the same time.
         args.push(format!("{}s", request.timeout.as_secs().max(1)).into());
-        if let Some(model) = &self.model {
+        if let Some(model) = self
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+        {
             args.push("--model".into());
             args.push(model.into());
         }
+        args.extend(
+            crate::tiers::tier_args_for(self.kind(), request.tier, self.model.as_deref())
+                .into_iter()
+                .map(OsString::from),
+        );
         if let Some(session) = &request.resume {
             args.push("--conversation".into());
             args.push(session.as_str().into());

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use swarm_core::SessionId;
+use swarm_core::{EffortTier, SessionId};
 use swarm_providers::RunStatus;
 
 use crate::orchestrator::{Answer, Orchestrator, OrchestratorError, strip_fence};
@@ -124,7 +124,9 @@ async fn ask(
     schema: Value,
     resume: Option<SessionId>,
 ) -> Result<Answer, OrchestratorError> {
-    let answer = orchestrator.ask(prompt, Some(schema), resume).await?;
+    let answer = orchestrator
+        .ask(prompt, Some(schema), resume, EffortTier::Heavy)
+        .await?;
     match answer.status {
         RunStatus::Success => Ok(answer),
         RunStatus::RateLimited { reset_at } => Err(OrchestratorError::RateLimited { reset_at }),

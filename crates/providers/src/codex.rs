@@ -160,10 +160,19 @@ impl Provider for CodexProvider {
                 .map(OsString::from),
             ),
         }
-        if let Some(model) = &self.model {
+        if let Some(model) = self
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+        {
             args.push("-m".into());
             args.push(model.into());
         }
+        args.extend(
+            crate::tiers::tier_args_for(self.kind(), request.tier, self.model.as_deref())
+                .into_iter()
+                .map(OsString::from),
+        );
         let mut files = Vec::new();
         if let Some(schema) = &request.output_schema {
             args.push("--output-schema".into());

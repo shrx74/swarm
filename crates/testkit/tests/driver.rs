@@ -49,6 +49,7 @@ fn setup(tag: &str, args: &[&str]) -> Setup {
 
 fn request(s: &Setup, prompt: &str) -> RunRequest {
     RunRequest {
+        tier: swarm_core::EffortTier::Standard,
         prompt: prompt.to_owned(),
         worktree: s.worktree.clone(),
         read_only: false,

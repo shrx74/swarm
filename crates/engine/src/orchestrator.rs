@@ -1,10 +1,10 @@
 //! Talking to the orchestrator agent: cheap triage and validated plans.
 //!
-//! Triage is one short call answered with one word (`simple` or `multi`); a task starting with
+//! Triage is one short call answered with the task kind and effort tier; a task starting with
 //! `!quick` or `!plan` skips the call. Planning asks for JSON matching
 //! [`swarm_core::plan_json_schema`], validates it with [`swarm_core::parse_plan`] and, when the
 //! answer is missing or invalid, re-asks once in the same conversation with the exact problems.
-//! A second bad answer fails visibly. Decisions come from typed fields only: the triage word is
+//! A second bad answer fails visibly. Decisions come from typed fields only: the triage answer is
 //! matched exactly, never searched for in free text.
 
 use std::future::Future;
@@ -56,7 +56,7 @@ pub enum Triage {
 pub enum TriageSource {
     /// The user's `!quick` / `!plan` prefix.
     Override,
-    /// The orchestrator's one-word answer.
+    /// The orchestrator's classification.
     Orchestrator,
 }
 
@@ -65,6 +65,8 @@ pub enum TriageSource {
 pub struct TriageDecision {
     /// Simple or multi.
     pub triage: Triage,
+    /// Effort selected for the task before applying project rules.
+    pub tier: EffortTier,
     /// Who decided.
     pub source: TriageSource,
     /// The task text to work on (an override prefix removed).
@@ -93,6 +95,7 @@ pub trait Orchestrator {
         prompt: String,
         schema: Option<serde_json::Value>,
         resume: Option<SessionId>,
+        tier: EffortTier,
     ) -> impl Future<Output = Result<Answer, ProviderError>> + Send;
 }
 
@@ -114,8 +117,10 @@ pub enum OrchestratorError {
     /// The run did not succeed (timeout, cancel, CLI error).
     #[error("the orchestrator run did not finish: {0}")]
     RunFailed(String),
-    /// Two answers in a row were not `simple` or `multi`.
-    #[error("triage answer was not `simple` or `multi`: {answer:?}")]
+    /// Two answers in a row failed triage validation.
+    #[error(
+        "invalid triage answer (expected simple or multi, optionally followed by an effort tier): {answer:?}"
+    )]
     BadTriage {
         /// The last answer (clipped).
         answer: String,
@@ -206,11 +211,18 @@ pub fn override_of(task: &str) -> Option<(Triage, &str)> {
 /// The triage word, if the whole answer is exactly `simple` or `multi` (case, surrounding
 /// whitespace, quotes, backticks and a final full stop are ignored).
 pub fn parse_triage_word(answer: &str) -> Option<Triage> {
-    let word = answer
+    parse_kind(trim_triage(answer))
+}
+
+fn trim_triage(answer: &str) -> &str {
+    answer
         .trim()
         .trim_matches(|c: char| c == '`' || c == '"' || c == '\'' || c == '*')
         .trim_end_matches('.')
-        .trim();
+        .trim()
+}
+
+fn parse_kind(word: &str) -> Option<Triage> {
     if word.eq_ignore_ascii_case("simple") {
         Some(Triage::Simple)
     } else if word.eq_ignore_ascii_case("multi") {
@@ -220,42 +232,73 @@ pub fn parse_triage_word(answer: &str) -> Option<Triage> {
     }
 }
 
-const TRIAGE_REASK: &str =
-    "That was not a valid answer. Reply with exactly one word: simple or multi.";
+fn parse_triage(answer: &str) -> Option<(Triage, EffortTier)> {
+    let text = trim_triage(answer);
+    if text.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut words = text.split_whitespace();
+    let kind = parse_kind(words.next()?)?;
+    let tier = match words.next() {
+        Some(word) => word.parse().ok()?,
+        None => EffortTier::Standard,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    Some((kind, tier))
+}
+
+const TRIAGE_REASK: &str = "That was not a valid answer. Reply on one line with a kind \
+    (simple or multi), a space, and an effort tier (light, standard, or heavy).";
 
 /// Decide whether `task` is simple or needs a plan. Overrides make no call at all.
 pub async fn triage(
     orchestrator: &impl Orchestrator,
     task: &str,
 ) -> Result<TriageDecision, OrchestratorError> {
-    if let Some((triage, rest)) = override_of(task) {
+    let overrides = overrides_of(task);
+    if let Some(triage) = overrides.triage {
         return Ok(TriageDecision {
             triage,
             source: TriageSource::Override,
-            task: rest.to_owned(),
+            tier: overrides.tier.unwrap_or_default(),
+            task: overrides.rest.to_owned(),
         });
     }
-    let prompt = render_triage(&TriageInput { task })?;
-    let first = succeeded(orchestrator.ask(prompt, None, None).await?)?;
+    let prompt = render_triage(&TriageInput {
+        task: overrides.rest,
+    })?;
+    let first = succeeded(
+        orchestrator
+            .ask(prompt, None, None, EffortTier::Light)
+            .await?,
+    )?;
     let first_text = first.text.clone().unwrap_or_default();
-    let decided = match parse_triage_word(&first_text) {
-        Some(triage) => triage,
+    let (kind, tier) = match parse_triage(&first_text) {
+        Some(decision) => decision,
         None => {
             let again = succeeded(
                 orchestrator
-                    .ask(TRIAGE_REASK.to_owned(), None, first.session_id.clone())
+                    .ask(
+                        TRIAGE_REASK.to_owned(),
+                        None,
+                        first.session_id.clone(),
+                        EffortTier::Light,
+                    )
                     .await?,
             )?;
             let text = again.text.unwrap_or_default();
-            parse_triage_word(&text).ok_or_else(|| OrchestratorError::BadTriage {
+            parse_triage(&text).ok_or_else(|| OrchestratorError::BadTriage {
                 answer: clip(&text, 200),
             })?
         }
     };
     Ok(TriageDecision {
-        triage: decided,
+        triage: kind,
+        tier: overrides.tier.unwrap_or(tier),
         source: TriageSource::Orchestrator,
-        task: task.trim().to_owned(),
+        task: overrides.rest.to_owned(),
     })
 }
 
@@ -266,7 +309,11 @@ pub async fn plan(
 ) -> Result<PlanOutcome, OrchestratorError> {
     let schema = swarm_core::plan_json_schema();
     let prompt = render_plan(input)?;
-    let first = succeeded(orchestrator.ask(prompt, Some(schema.clone()), None).await?)?;
+    let first = succeeded(
+        orchestrator
+            .ask(prompt, Some(schema.clone()), None, EffortTier::Heavy)
+            .await?,
+    )?;
     let reason = match plan_from(&first) {
         Ok(plan) => {
             return Ok(PlanOutcome {
@@ -282,7 +329,11 @@ pub async fn plan(
          object matching the schema, nothing else."
     );
     let session = first.session_id.clone();
-    let second = succeeded(orchestrator.ask(reask, Some(schema), session).await?)?;
+    let second = succeeded(
+        orchestrator
+            .ask(reask, Some(schema), session, EffortTier::Heavy)
+            .await?,
+    )?;
     match plan_from(&second) {
         Ok(plan) => Ok(PlanOutcome {
             plan,
@@ -715,6 +766,7 @@ impl Orchestrator for CliOrchestrator<'_> {
         prompt: String,
         schema: Option<serde_json::Value>,
         resume: Option<SessionId>,
+        tier: EffortTier,
     ) -> Result<Answer, ProviderError> {
         let checkout = &self.checkout;
         let mut store = Store::open(&checkout.pool.db).map_err(worktree_error)?;
@@ -724,6 +776,7 @@ impl Orchestrator for CliOrchestrator<'_> {
             .as_mut()
             .ok_or_else(|| worktree_error("missing checkout"))?;
         let request = RunRequest {
+            tier,
             prompt,
             worktree: entry.worktree.path.clone(),
             read_only: true,
@@ -736,6 +789,13 @@ impl Orchestrator for CliOrchestrator<'_> {
         let cancel = self.cancel.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
         let summary = driver::run(self.provider, self.ctx, request, events, cancel).await;
+        crate::dispatch::record_run(
+            &store,
+            checkout.task,
+            checkout.agent,
+            tier,
+            summary.as_ref().ok().and_then(|run| run.usage.clone()),
+        );
         // Finish both steps even when the provider fails, times out, or is cancelled.
         let inspection = self.inspect(&mut store, &entry.worktree).await;
         match checkout
@@ -858,6 +918,31 @@ mod tests {
                 rest: "",
             }
         );
+    }
+
+    #[test]
+    fn triage_accepts_two_words_or_the_legacy_kind() {
+        assert_eq!(
+            parse_triage("simple light"),
+            Some((Triage::Simple, EffortTier::Light))
+        );
+        assert_eq!(
+            parse_triage(" `MuLTi HeAvY` "),
+            Some((Triage::Multi, EffortTier::Heavy))
+        );
+        assert_eq!(
+            parse_triage("simple."),
+            Some((Triage::Simple, EffortTier::Standard))
+        );
+        for bad in [
+            "simple light more",
+            "multi medium",
+            "simple\nlight",
+            "light",
+            "simple: light",
+        ] {
+            assert_eq!(parse_triage(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

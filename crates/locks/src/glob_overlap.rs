@@ -8,7 +8,7 @@ use crate::LockError;
 
 /// A normalized, validated path glob compiled with [`globset`].
 #[derive(Debug, Clone)]
-pub(crate) struct CompiledGlob {
+pub struct CompiledGlob {
     pattern: String,
     matcher: GlobMatcher,
     has_wildcards: bool,
@@ -16,7 +16,7 @@ pub(crate) struct CompiledGlob {
 
 impl CompiledGlob {
     /// Normalize and compile `raw` into a [`CompiledGlob`].
-    pub(crate) fn parse(raw: &str) -> Result<Self, LockError> {
+    pub fn parse(raw: &str) -> Result<Self, LockError> {
         let pattern = normalize_pattern(raw)?;
         let glob = GlobBuilder::new(&pattern)
             .literal_separator(true)
@@ -34,12 +34,12 @@ impl CompiledGlob {
     }
 
     /// The normalized glob pattern (forward slashes, no leading `./` or trailing `/`).
-    pub(crate) fn pattern(&self) -> &str {
+    pub fn pattern(&self) -> &str {
         &self.pattern
     }
 
     /// Returns `true` if `self` and `other` can match at least one common path.
-    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+    pub fn overlaps(&self, other: &Self) -> bool {
         if self.pattern == other.pattern {
             return true;
         }

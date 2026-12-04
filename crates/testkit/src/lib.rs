@@ -127,6 +127,11 @@ impl Provider for FakeProvider {
             "--usage".into(),
             "120,30".into(),
         ];
+        args.extend(
+            swarm_providers::tier_args_for(self.kind, request.tier, None)
+                .into_iter()
+                .map(OsString::from),
+        );
         args.extend(self.extra_args.iter().map(OsString::from));
         Invocation {
             args,

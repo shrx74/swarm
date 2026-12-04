@@ -127,6 +127,13 @@ In the desktop app, type into the **Task** box at the top of the board: `Enter` 
 - **Plain text:** the orchestrator makes one short classification call (`simple` or `multi`).
 - **`!quick` prefix:** skips triage and runs as `simple`.
 - **`!plan` prefix:** skips triage and runs as `multi`.
+- **`!light` and `!heavy` prefixes** choose the worker's effort. Combine either with `!quick` or `!plan` in either order, for example `!quick !light fix the label`.
+
+Triage chooses Light, Standard, or Heavy for the worker in the same call. Without triage or an
+explicit tier, workers start at Standard. Triage itself uses Light. Planning, review, and every
+worker retry use Heavy. Project profiles can also require Heavy for whole words in the task text or for
+planned subtasks whose owned paths overlap configured globs. These rules take precedence over
+`!light`. The event log records the selected tier and any escalation.
 
 A **simple** task goes straight to one free agent with no plan and no AI review; project checks and the simple-task safety net still run before merge. A **multi** task is planned by the orchestrator into child subtasks — each with owned file globs, dependencies, resources and acceptance criteria — which then run in parallel whenever their dependencies are merged and their locks do not overlap.
 

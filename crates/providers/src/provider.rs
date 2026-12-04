@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use swarm_core::{ProviderKind, SessionId, Timestamp};
+use swarm_core::{EffortTier, ProviderKind, SessionId, Timestamp};
 use swarm_platform::process::{OutputLine, ProcessOutcome, StdinSource};
 use swarm_platform::profiles::Profile;
 
@@ -17,6 +17,8 @@ use crate::event::{AgentEvent, RunStatus, Usage};
 /// What to run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRequest {
+    /// Effort settings for this invocation.
+    pub tier: EffortTier,
     /// Full, standalone instructions for the agent.
     pub prompt: String,
     /// The worktree the agent works in.
