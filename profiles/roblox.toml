@@ -1,5 +1,31 @@
-# Roblox (Rojo) project profile. Filled in at M6.
+# Roblox (Rojo) project profile.
+# See docs/roblox.md for tool installation, expected layout, and Studio workflow.
 version = 1
 name = "roblox"
-checks = []
 resources = ["studio"]
+
+# Static analysis for Luau scripts in src/ — catches undefined globals, unused variables,
+# shadowed locals, and Roblox API misuse before review or merge.
+# Install with Rokit (`rokit add Kampfkarren/selene`) or Aftman (`aftman add Kampfkarren/selene`).
+[[checks]]
+program = "selene"
+args = ["src"]
+timeout_seconds = 60
+
+# Formatting check for Luau scripts in src/ — verifies code matches the project's stylua.toml
+# without modifying files.
+# Install with Rokit (`rokit add JohnnyMorganz/StyLua`) or Aftman (`aftman add JohnnyMorganz/StyLua`).
+[[checks]]
+program = "stylua"
+args = ["--check", "src"]
+timeout_seconds = 60
+
+# Full Rojo place build — proves default.project.json and the src/ tree still assemble into a
+# valid .rbxl place file.
+# Install with Rokit (`rokit add rojo-rbx/rojo`) or Aftman (`aftman add rojo-rbx/rojo`).
+# IMPORTANT: add `.swarm-check.rbxl` to your game repository's `.gitignore` so the build
+# artifact is never treated as an untracked change or committed.
+[[checks]]
+program = "rojo"
+args = ["build", "default.project.json", "--output", ".swarm-check.rbxl"]
+timeout_seconds = 120
