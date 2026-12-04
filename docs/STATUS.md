@@ -38,6 +38,8 @@ _Last updated: 2026-12-04_
   the merge queue. End-to-end test with `fake-agent`: two tasks submitted, both run, both pass
   checks and merge in order (the second rebases onto the first), linear history, worktrees and
   branches gone; failing checks leave `main` untouched and keep the output on the task.
+- **M2.10 (CLI)** `swarm-cli task requeue`, `task accept`, and `task discard --yes` recover
+  held or failed tasks.
 - **M3.1** Lock manager: path-glob + named-resource acquire/release with conflict detail.
 - **M3.2** `engine::schedule::pick`: pure, in queue order; lock manager decides overlap; a
   blocked task does not block later ones; preferred agent; deterministic agent choice.
@@ -132,4 +134,4 @@ _Last updated: 2026-12-04_
 - `git` is layer 2 (above `platform`, which it uses for every git command). Crates that are still
   stubs add their real dependencies when they get code.
 - **M0.10** everything through M4.3 is on `main`; CI is green on Windows and Ubuntu.
-- Held and failed tasks have no recovery command yet (M2.10): inspect the worktree by hand.
+- **M2.10** Desktop app recovery buttons are in progress.
