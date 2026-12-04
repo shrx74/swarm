@@ -41,6 +41,8 @@
 //!                          logs in (exit 0), anything else exits 1 (needs a terminal to matter)
 //!   serve <PROJECT>       accept Rojo arguments. A JSON project with `fakeAgentSleepMs`
 //!                         binds `servePort` on localhost and stays up for that many ms.
+//!   run <FILE>            accept Lune arguments (`lune run <file>`). Emits `run <file>` and
+//!                         exits 1 (with stderr) if the file contains `FAIL`.
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -181,6 +183,16 @@ fn main() -> ExitCode {
                         }
                     }
                     sleep_ms = ms;
+                }
+            }
+            "run" => {
+                if let Some(path) = args.next() {
+                    let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                    say.push(format!("run {path}"));
+                    if contents.contains("FAIL") {
+                        stderr_lines.push(format!("failed {path}"));
+                        exit_code = 1;
+                    }
                 }
             }
             "usage" => {

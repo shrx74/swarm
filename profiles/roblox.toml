@@ -29,3 +29,30 @@ timeout_seconds = 60
 program = "rojo"
 args = ["build", "default.project.json", "--output", ".swarm-check.rbxl"]
 timeout_seconds = 120
+
+# Optional: Luau type checking with luau-lsp and a generated Rojo sourcemap.
+# Opt-in — uncomment to enable once your repo is set up:
+# 1. Install luau-lsp with Rokit: `rokit add JohnnyMorganz/luau-lsp`
+# 2. Download Roblox's `globalTypes.d.luau` from the JohnnyMorganz/luau-lsp releases / repo
+#    into the root of your game repository.
+# 3. Add `.swarm-sourcemap.json` to your game repository's `.gitignore` (Swarm also excludes
+#    it from diffs and commits).
+# Note: these flags come from luau-lsp's documentation and have not yet been verified here.
+# [[checks]]
+# program = "luau-lsp"
+# args = ["analyze", "--sourcemap=.swarm-sourcemap.json", "--definitions=globalTypes.d.luau", "src"]
+# timeout_seconds = 180
+# prepare = [
+#   { program = "rojo", args = ["sourcemap", "default.project.json", "--output", ".swarm-sourcemap.json"] },
+# ]
+
+# Optional: Lune runner for pure-logic Luau tests (no Roblox Studio required).
+# Opt-in — uncomment to enable once you have spec files under tests/:
+# Install Lune with Rokit (`rokit add lune-org/lune`) or Aftman (`aftman add lune-org/lune`).
+# Swarm discovers matching files recursively under `dir` (sorted, skipping `.git`) and runs
+# `lune run <file>` for each. Missing `dir` or zero matching files passes with a note.
+# [[lune_tests]]
+# dir = "tests"
+# pattern = "*.spec.luau"
+# program = "lune"
+# timeout_seconds = 60

@@ -42,10 +42,46 @@ Add the check build output to your game repository's `.gitignore`:
 
 ```gitignore
 .swarm-check.rbxl
+.swarm-sourcemap.json
 ```
 
 Swarm runs checks inside each task's git worktree and verifies ownership against the git diff.
-Ignoring `.swarm-check.rbxl` keeps the temporary build artifact out of diffs and commits.
+Ignoring `.swarm-check.rbxl` (and `.swarm-sourcemap.json` if you enable `luau-lsp`) keeps
+temporary check artifacts out of diffs and commits.
+
+## Optional: Luau type checking with `luau-lsp`
+
+`profiles/roblox.toml` includes a commented-out `luau-lsp analyze` check that first generates a
+Rojo sourcemap into `.swarm-sourcemap.json` via a `prepare` step.
+
+To turn it on:
+
+1. Install `luau-lsp` with Rokit: `rokit add JohnnyMorganz/luau-lsp`.
+2. Download Roblox's `globalTypes.d.luau` from the
+   [JohnnyMorganz/luau-lsp](https://github.com/JohnnyMorganz/luau-lsp) releases / repository into
+   the root of your game repo.
+3. Uncomment the `luau-lsp` `[[checks]]` block in your copy of `profiles/roblox.toml`.
+
+Swarm excludes `.swarm-sourcemap.json` as a scratch file so it never counts as an agent edit and
+is never committed. Note that the `luau-lsp` flags in `profiles/roblox.toml` come from
+`luau-lsp`'s documentation and have not yet been verified live here.
+
+## Optional: Pure-logic tests with Lune
+
+`profiles/roblox.toml` includes a commented-out `[[lune_tests]]` section for running standalone
+Luau unit tests outside Roblox Studio.
+
+To turn it on:
+
+1. Install Lune with Rokit: `rokit add lune-org/lune`.
+2. Put your test files under `tests/` (matching `*.spec.luau` by default; nested folders are
+   supported).
+3. Uncomment the `[[lune_tests]]` block in your copy of `profiles/roblox.toml` (adjust `dir`,
+   `pattern`, `program`, or `timeout_seconds` as needed).
+
+At check time, Swarm discovers matching files recursively under `dir` in sorted order (skipping
+`.git`) and runs `lune run <file>` for each. Any non-zero exit fails the gate; a missing `dir` or
+zero matching files passes with a note.
 
 ## Working with Roblox Studio
 

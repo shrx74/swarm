@@ -6,9 +6,13 @@ use crate::GitError;
 use crate::run::git;
 
 /// Files Swarm itself writes into a worktree (a Rojo preview project, the `rojo build` check
-/// output). They are never an agent's change: not listed by [`changed_paths`] and never
-/// committed.
-pub const SWARM_SCRATCH_FILES: &[&str] = &[".swarm-preview.project.json", ".swarm-check.rbxl"];
+/// output, the `rojo sourcemap` scratch file). They are never an agent's change: not listed by
+/// [`changed_paths`] and never committed.
+pub const SWARM_SCRATCH_FILES: &[&str] = &[
+    ".swarm-preview.project.json",
+    ".swarm-check.rbxl",
+    ".swarm-sourcemap.json",
+];
 
 /// Exclude scratch files, including Rojo previews beside nested project files.
 pub(crate) fn pathspec_without_scratch() -> Vec<std::ffi::OsString> {
@@ -175,6 +179,16 @@ R  old.txt -> new.txt
                 "old.txt".to_owned(),
                 "new.txt".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn scratch_files_exclude_sourcemap() {
+        assert!(SWARM_SCRATCH_FILES.contains(&".swarm-sourcemap.json"));
+        let args = pathspec_without_scratch();
+        assert!(
+            args.iter()
+                .any(|arg| arg == ":(top,exclude,literal).swarm-sourcemap.json")
         );
     }
 }
