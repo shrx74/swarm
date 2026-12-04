@@ -479,6 +479,11 @@ mod tests {
             agent_id: None,
             branch: None,
             has_worktree,
+            parent_id: None,
+            subtask_title: None,
+            depends_on: Vec::new(),
+            owns: Vec::new(),
+            resources: Vec::new(),
         }
     }
 

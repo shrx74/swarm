@@ -10,6 +10,7 @@ mod board;
 mod diff;
 mod events;
 mod input;
+mod live_map;
 mod output;
 mod run_bar;
 mod timeline;
@@ -35,6 +36,14 @@ pub use diff::{
     DiffLineKind, DiffPanelState, classify_diff_line, diff_line_color, show_diff_panel,
 };
 pub use events::{EVENT_MESSAGE_CHARS, event_kinds, filter_events, format_event_line};
+pub use live_map::{
+    AGENT_HEIGHT, AGENT_WIDTH, AgentNode, AgentNodeState, CANVAS_PADDING, COL_GAP, COL_WIDTH,
+    ColumnHeader, ConnectorEdge, DependencyEdge, LOCK_TAG_MAX_CHARS, LiveMapAction, LiveMapLayout,
+    MAX_VISIBLE_LOCK_TAGS, Point, Rect, TASK_GAP, TASK_HEIGHT, TASK_HEIGHT_WITH_TAGS, TIER_GAP,
+    TaskNode, TaskNodeState, UNASSIGNED_HEADER_HEIGHT, agent_state_color, agent_state_label,
+    compute_layout, derive_agent_state, format_lock_tags, parse_task_state, shorten_glob,
+    show_live_map_panel, task_state_color, task_state_label,
+};
 pub use output::{
     OutputPanelState, format_output_line, output_line_color, selected_output_agent,
     should_follow_bottom, visible_output_lines,
@@ -245,7 +254,7 @@ impl SwarmApp {
     fn refresh_open_dashboard_tab(&mut self) {
         let now = Instant::now();
         match self.central_tab {
-            CentralTab::Board => {}
+            CentralTab::Board | CentralTab::LiveMap => {}
             CentralTab::Usage => {
                 if self.usage_panel.should_refresh(now, false) {
                     self.usage_panel.mark_requested(now);
@@ -270,7 +279,7 @@ impl SwarmApp {
         self.central_tab = tab;
         let now = Instant::now();
         match tab {
-            CentralTab::Board => {}
+            CentralTab::Board | CentralTab::LiveMap => {}
             CentralTab::Usage => {
                 self.usage_panel.mark_requested(now);
                 self.send_command(Command::RefreshUsage);
@@ -428,6 +437,12 @@ impl eframe::App for SwarmApp {
                     self.select_central_tab(CentralTab::Board);
                 }
                 if ui
+                    .selectable_label(self.central_tab == CentralTab::LiveMap, "Live Map")
+                    .clicked()
+                {
+                    self.select_central_tab(CentralTab::LiveMap);
+                }
+                if ui
                     .selectable_label(self.central_tab == CentralTab::Usage, "Usage")
                     .clicked()
                 {
@@ -447,6 +462,31 @@ impl eframe::App for SwarmApp {
                         board::show_board(ui, &self.tasks, &mut self.selected_task)
                     {
                         self.handle_board_action(action);
+                    }
+                }
+                CentralTab::LiveMap => {
+                    if let Some(action) = show_live_map_panel(
+                        ui,
+                        &self.agents,
+                        &self.tasks,
+                        &self.events,
+                        &self.agents_panel.login_status,
+                        self.selected_task,
+                    ) {
+                        match action {
+                            LiveMapAction::SelectTask { task, agent_id } => {
+                                self.selected_task = Some(task);
+                                self.handle_board_action(BoardAction::Select(Some(task)));
+                                if let Some(agent_id) = agent_id {
+                                    self.output_panel.selected_agent = Some(agent_id);
+                                    self.output_panel.follow_bottom = true;
+                                }
+                            }
+                            LiveMapAction::SelectAgent(agent_id) => {
+                                self.output_panel.selected_agent = Some(agent_id);
+                                self.output_panel.follow_bottom = true;
+                            }
+                        }
                     }
                 }
                 CentralTab::Usage => {
@@ -487,6 +527,11 @@ mod tests {
             agent_id: None,
             branch: None,
             has_worktree: false,
+            parent_id: None,
+            subtask_title: None,
+            depends_on: Vec::new(),
+            owns: Vec::new(),
+            resources: Vec::new(),
         }
     }
 

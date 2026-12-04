@@ -381,6 +381,7 @@ mod tests {
             output_tokens: 5,
             cache_read_tokens: 0,
             cost_usd_micros: 12_350,
+            rate_limited_until_ms: None,
         }
     }
 
