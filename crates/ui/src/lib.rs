@@ -26,7 +26,7 @@ pub use agents::{
 pub use board::{
     BOARD_STATES, BoardAction, CARD_PROMPT_CHARS, DISCARD_CONFIRM, PreviewButtonState,
     PreviewPanelState, RecoverButton, RecoverPanelState, group_tasks_by_state,
-    preview_button_state, profile_path_has_rojo, recover_buttons_for_state,
+    preview_button_state, recover_buttons_for_state,
 };
 pub use diff::{
     DiffLineKind, DiffPanelState, classify_diff_line, diff_line_color, show_diff_panel,
@@ -178,6 +178,9 @@ impl SwarmApp {
                 } => {
                     self.preview_panel.apply_preview(task, port, message);
                 }
+                Event::PreviewAvailable { rojo } => {
+                    self.preview_panel.apply_preview_available(rojo);
+                }
                 Event::Error(message) => {
                     self.last_error = Some(message);
                 }
@@ -307,7 +310,6 @@ impl eframe::App for SwarmApp {
             self.selected_task,
             &mut self.recover_panel,
             &self.preview_panel,
-            &self.run_bar.profile,
         ) {
             self.handle_board_action(action);
         }

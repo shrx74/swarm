@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::checks::ProjectProfile;
 use crate::preview::{
-    DEFAULT_PROJECT_FILE, PortPool, PreviewServer, previewable_state, start_managed, stop_managed,
+    DEFAULT_PROJECT_FILE, PortPool, PreviewServer, previewable_state, profile_has_rojo,
+    start_managed, stop_managed,
 };
 use crate::runner::{Runner, RunnerAgent, RunnerConfig};
 
@@ -146,7 +147,7 @@ pub enum Command {
     StartPreview {
         /// Task whose worktree should be served.
         task: TaskId,
-        /// Rojo executable name or path; blank uses `"rojo"`.
+        /// Rojo program to run. Empty string means the engine's default (`"rojo"` on `PATH`).
         rojo: String,
     },
     /// Stop a task's preview server and free its port.
@@ -343,6 +344,13 @@ pub enum Event {
         port: Option<u16>,
         /// Human-readable status (`serving on port …`, `stopped`, …).
         message: String,
+    },
+    /// Whether the loaded project profile runs Rojo (so the app may offer Preview).
+    ///
+    /// Emitted when [`Command::StartRunner`] loads a profile (including `None` → no checks).
+    PreviewAvailable {
+        /// `true` when the profile's checks include a `rojo` program.
+        rojo: bool,
     },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
@@ -959,6 +967,11 @@ fn start_runner(
                 emit(
                     ctx.event_tx,
                     ctx.waker,
+                    Event::PreviewAvailable { rojo: false },
+                );
+                emit(
+                    ctx.event_tx,
+                    ctx.waker,
                     Event::RunnerState {
                         running: false,
                         message: format!("could not load profile: {err}"),
@@ -969,6 +982,13 @@ fn start_runner(
         },
         None => ProjectProfile::without_checks("none"),
     };
+    emit(
+        ctx.event_tx,
+        ctx.waker,
+        Event::PreviewAvailable {
+            rojo: profile_has_rojo(&profile),
+        },
+    );
 
     // Fast path only: build agent handles without login checks (those run on the runner thread).
     let agents =
@@ -3858,8 +3878,7 @@ mod tests {
         let Event::Preview { task, port, .. } = wait_for(
             &handle,
             |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
-        )
-        else {
+        ) else {
             panic!("expected stopped Preview");
         };
         assert_eq!(task, task_id);
@@ -3946,6 +3965,73 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         }
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_runner_emits_preview_available_for_rojo_and_non_rojo_profiles() {
+        let dir = temp_data_dir("preview-avail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+
+        let with_rojo = dir.join("with-rojo.toml");
+        std::fs::write(
+            &with_rojo,
+            r#"version = 1
+name = "roblox"
+[[checks]]
+program = "rojo"
+args = ["build", "default.project.json"]
+"#,
+        )
+        .unwrap();
+        let without_rojo = dir.join("without-rojo.toml");
+        std::fs::write(
+            &without_rojo,
+            r#"version = 1
+name = "plain"
+[[checks]]
+program = "selene"
+args = ["src"]
+"#,
+        )
+        .unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        // No agents → StartRunner fails after the profile load, but PreviewAvailable still fires.
+        handle
+            .send(Command::StartRunner {
+                repo: repo.clone(),
+                target: "main".into(),
+                profile: Some(with_rojo),
+                worktree_root: None,
+            })
+            .unwrap();
+        let Event::PreviewAvailable { rojo } =
+            wait_for(&handle, |e| matches!(e, Event::PreviewAvailable { .. }))
+        else {
+            panic!("expected PreviewAvailable for rojo profile");
+        };
+        assert!(rojo);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: Some(without_rojo),
+                worktree_root: None,
+            })
+            .unwrap();
+        let Event::PreviewAvailable { rojo } =
+            wait_for(&handle, |e| matches!(e, Event::PreviewAvailable { .. }))
+        else {
+            panic!("expected PreviewAvailable for non-rojo profile");
+        };
+        assert!(!rojo);
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
