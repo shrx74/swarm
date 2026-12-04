@@ -9,7 +9,10 @@ mod agents;
 mod board;
 mod events;
 mod input;
+mod output;
+mod run_bar;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use swarm_core::TaskId;
@@ -21,6 +24,11 @@ pub use agents::{
 };
 pub use board::{BOARD_STATES, CARD_PROMPT_CHARS, group_tasks_by_state};
 pub use events::{EVENT_MESSAGE_CHARS, event_kinds, filter_events, format_event_line};
+pub use output::{
+    OutputPanelState, format_output_line, output_line_color, selected_output_agent,
+    should_follow_bottom, visible_output_lines,
+};
+pub use run_bar::{RunBarState, optional_path, validate_start};
 pub use swarm_engine::ProviderFactory;
 
 /// Architectural layer of this crate (used by layering tests).
@@ -81,6 +89,7 @@ struct SwarmApp {
     agents: Vec<AgentRow>,
     tasks: Vec<TaskRow>,
     events: Vec<EventRow>,
+    agent_output: BTreeMap<String, Vec<EventRow>>,
     task_input: String,
     last_error: Option<String>,
     focus_task_input: bool,
@@ -89,6 +98,8 @@ struct SwarmApp {
     event_filter_selected_task: bool,
     event_follow_top: bool,
     agents_panel: AgentsPanelState,
+    run_bar: RunBarState,
+    output_panel: OutputPanelState,
 }
 
 impl SwarmApp {
@@ -98,6 +109,7 @@ impl SwarmApp {
             agents: Vec::new(),
             tasks: Vec::new(),
             events: Vec::new(),
+            agent_output: BTreeMap::new(),
             task_input: String::new(),
             last_error: None,
             focus_task_input: true,
@@ -106,6 +118,8 @@ impl SwarmApp {
             event_filter_selected_task: false,
             event_follow_top: true,
             agents_panel: AgentsPanelState::default(),
+            run_bar: RunBarState::default(),
+            output_panel: OutputPanelState::default(),
         }
     }
 
@@ -119,7 +133,9 @@ impl SwarmApp {
                     self.agents = snapshot.agents;
                     self.tasks = snapshot.tasks;
                     self.events = snapshot.events;
+                    self.agent_output = snapshot.agent_output;
                     self.agents_panel.prune_login_status(&self.agents);
+                    self.output_panel.prune(&self.agents);
                     if let Some(id) = self.selected_task
                         && !self.tasks.iter().any(|t| t.id == id)
                     {
@@ -129,6 +145,9 @@ impl SwarmApp {
                 Event::TaskQueued(_) => {}
                 Event::LoginStatus { id, status } => {
                     self.agents_panel.set_login_status(id, status);
+                }
+                Event::RunnerState { running, message } => {
+                    self.run_bar.set_runner_state(running, message);
                 }
                 Event::Error(message) => {
                     self.last_error = Some(message);
@@ -164,6 +183,10 @@ impl SwarmApp {
         }
     }
 
+    fn send_command(&mut self, command: Command) {
+        self.send_commands(vec![command]);
+    }
+
     fn shutdown_engine(&mut self) {
         if let Some(engine) = self.engine.take() {
             engine.shutdown();
@@ -196,6 +219,9 @@ impl eframe::App for SwarmApp {
         self.drain_events();
 
         self.show_error_banner(ui);
+        if let Some(command) = run_bar::show_run_bar(ui, &mut self.run_bar) {
+            self.send_command(command);
+        }
         let agent_commands = agents::show_agents(ui, &self.agents, &mut self.agents_panel);
         self.send_commands(agent_commands);
         events::show_event_log(
@@ -207,6 +233,7 @@ impl eframe::App for SwarmApp {
             &mut self.event_follow_top,
         );
         board::show_detail_panel(ui, &self.tasks, &self.events, self.selected_task);
+        output::show_output_panel(ui, &self.agents, &self.agent_output, &mut self.output_panel);
 
         egui::CentralPanel::default().show(ui, |ui| {
             if input::show_task_input(ui, &mut self.task_input, &mut self.focus_task_input) {
