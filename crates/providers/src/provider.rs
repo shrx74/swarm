@@ -36,6 +36,32 @@ pub struct Invocation {
     pub args: Vec<OsString>,
     /// What the CLI reads on stdin.
     pub stdin: StdinSource,
+    /// Files the CLI reads by path (e.g. a JSON schema). The driver writes each one to the
+    /// agent's profile folder for the length of the run and puts its path in place of the
+    /// argument equal to its placeholder.
+    pub files: Vec<RunFile>,
+}
+
+impl Invocation {
+    /// An invocation with no run files.
+    pub fn new(args: Vec<OsString>, stdin: StdinSource) -> Self {
+        Self {
+            args,
+            stdin,
+            files: Vec::new(),
+        }
+    }
+}
+
+/// A file a run needs on disk, referenced from the arguments by a placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFile {
+    /// The argument to replace with the file's path. Must occur exactly once.
+    pub placeholder: String,
+    /// File extension, without the dot (e.g. `json`).
+    pub extension: String,
+    /// What to write.
+    pub contents: String,
 }
 
 /// Result of a login check.
@@ -63,6 +89,16 @@ pub trait EventParser: Send {
     fn finish(&mut self, outcome: &ProcessOutcome) -> Vec<AgentEvent>;
 }
 
+/// Whether a provider's login can be kept apart per profile folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginIsolation {
+    /// Each profile folder holds its own login (two accounts can run side by side).
+    PerProfile,
+    /// The login lives outside the profile (e.g. the OS credential store), shared by every
+    /// profile of this provider for the OS user: only one agent of this provider makes sense.
+    MachineWide,
+}
+
 /// One agent CLI.
 pub trait Provider: Send + Sync {
     /// Which provider this is.
@@ -75,8 +111,14 @@ pub trait Provider: Send + Sync {
     /// own login (e.g. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HOME` + `USERPROFILE`).
     fn profile_env(&self, profile: &Profile) -> Vec<(OsString, OsString)>;
 
-    /// Arguments that start the CLI's interactive login. Run in a terminal by the caller.
+    /// Arguments that start the CLI's interactive login. Run in a terminal by the caller. Empty
+    /// means "run the CLI with no arguments and sign in there".
     fn login_command(&self) -> Vec<OsString>;
+
+    /// Whether [`profile_env`](Self::profile_env) really separates logins.
+    fn login_isolation(&self) -> LoginIsolation {
+        LoginIsolation::PerProfile
+    }
 
     /// Arguments for a quick, non-interactive login check.
     fn login_check_command(&self) -> Vec<OsString>;

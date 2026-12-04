@@ -14,11 +14,13 @@ use swarm_platform::process::{
 };
 use swarm_platform::profiles::Profile;
 use swarm_platform::program::{self, Launch, ResolveError};
+use swarm_platform::prompt_file::PromptFile;
+use swarm_platform::pty::{self, PtyError, PtyInput, PtySession, PtySpec};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, RunStatus, Usage};
-use crate::provider::{LoginStatus, Provider, RunRequest};
+use crate::provider::{Invocation, LoginStatus, Provider, RunRequest};
 
 /// Errors that stop a run or check before it produces a result.
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +34,12 @@ pub enum ProviderError {
     /// The request itself is unusable (e.g. the worktree does not exist).
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The interactive login terminal could not be started.
+    #[error(transparent)]
+    Pty(#[from] PtyError),
+    /// A file the run needs (e.g. a JSON schema) could not be written.
+    #[error("could not write a run file: {0}")]
+    RunFile(#[source] std::io::Error),
 }
 
 /// Everything needed to start one agent's CLI: its profile and the resolved program.
@@ -102,6 +110,42 @@ pub async fn check_login(
     })
 }
 
+/// A provider login running in a pseudo-terminal: show `output` in a terminal view, send the
+/// person's keystrokes through `input`, then `session.wait(..)` and confirm with
+/// [`check_login`].
+#[derive(Debug)]
+pub struct LoginSession {
+    /// The running login (wait for it; dropping it kills the CLI).
+    pub session: PtySession,
+    /// Keystrokes and resizes.
+    pub input: PtyInput,
+    /// Raw terminal output (escape sequences included).
+    pub output: mpsc::Receiver<Vec<u8>>,
+}
+
+/// Start the provider's interactive login for this agent's profile in a pseudo-terminal of
+/// `rows` × `cols`. The profile environment is set and the profile folder is the working
+/// directory, so the login lands in this profile only (unless the provider is
+/// [`LoginIsolation::MachineWide`](crate::LoginIsolation::MachineWide)).
+pub fn start_login(
+    provider: &dyn Provider,
+    ctx: &AgentContext,
+    rows: u16,
+    cols: u16,
+) -> Result<LoginSession, ProviderError> {
+    let mut spec = PtySpec::from_launch(ctx.launch.clone())
+        .args(provider.login_command())
+        .cwd(ctx.profile.dir.clone())
+        .size(rows, cols);
+    spec.env_set.extend(provider.profile_env(&ctx.profile));
+    let (session, input, output) = pty::spawn(spec)?;
+    Ok(LoginSession {
+        session,
+        input,
+        output,
+    })
+}
+
 /// Run one request, streaming events to `events`. A closed receiver is fine.
 pub async fn run(
     provider: &dyn Provider,
@@ -116,7 +160,9 @@ pub async fn run(
             request.worktree
         )));
     }
-    let invocation = provider.run(&request);
+    let mut invocation = provider.run(&request);
+    // Kept alive until the process has ended; each file is deleted on drop.
+    let _run_files = write_run_files(&ctx.profile, &mut invocation)?;
     let mut spec =
         base_spec(provider, ctx, invocation.args, request.timeout).cwd(request.worktree.clone());
     spec.stdin = invocation.stdin;
@@ -145,6 +191,35 @@ pub async fn run(
         tracker.observe(event).await;
     }
     Ok(tracker.finish(outcome).await)
+}
+
+/// Folder inside a profile where run files live (never the worktree, so agents cannot commit
+/// them).
+pub const RUN_FILES_DIR: &str = "run-files";
+
+fn write_run_files(
+    profile: &Profile,
+    invocation: &mut Invocation,
+) -> Result<Vec<PromptFile>, ProviderError> {
+    let dir = profile.dir.join(RUN_FILES_DIR);
+    let mut written = Vec::with_capacity(invocation.files.len());
+    for file in std::mem::take(&mut invocation.files) {
+        let mut slots = invocation
+            .args
+            .iter_mut()
+            .filter(|a| a.as_os_str() == file.placeholder.as_str());
+        let (Some(slot), None) = (slots.next(), slots.next()) else {
+            return Err(ProviderError::InvalidRequest(format!(
+                "run file placeholder {:?} must appear exactly once in the arguments",
+                file.placeholder
+            )));
+        };
+        let guard = PromptFile::create_with_extension(&dir, &file.extension, &file.contents)
+            .map_err(ProviderError::RunFile)?;
+        *slot = guard.path().as_os_str().to_owned();
+        written.push(guard);
+    }
+    Ok(written)
 }
 
 /// Forwards events, remembers what the final event needs, and holds back any `Finished` the

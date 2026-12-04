@@ -1,6 +1,450 @@
-//! Project Swarm headless CLI. (M0 skeleton.)
+//! Project Swarm headless CLI.
 #![forbid(unsafe_code)]
 
-fn main() {
-    println!("swarm-cli {} (M0 skeleton)", env!("CARGO_PKG_VERSION"));
+use std::io::{IsTerminal as _, Write as _};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use clap::{Parser, Subcommand};
+use crossterm::event::{self, Event};
+use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
+use swarm_cli::login::{self, LoginInput};
+use swarm_cli::{Cli, agent, task};
+use swarm_core::{AgentId, ProviderKind};
+use swarm_platform::process::EndReason;
+use swarm_platform::profiles::AppDirs;
+use swarm_providers::driver::AgentContext;
+use swarm_providers::{LoginIsolation, LoginStatus};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Parser)]
+#[command(name = "swarm-cli", version, about = "Project Swarm, headless")]
+struct Args {
+    /// Swarm's data folder (default: SWARM_HOME, else the per-user data folder).
+    #[arg(long, global = true, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Manage agents (one provider CLI account each).
+    #[command(subcommand)]
+    Agent(AgentCommand),
+    /// The task inbox.
+    #[command(subcommand)]
+    Task(TaskCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskCommand {
+    /// Queue a task and return immediately. Does not start an agent.
+    Submit {
+        /// The task. Several words are joined. Omit with --stdin to read stdin.
+        #[arg(required_unless_present = "stdin", num_args = 1..)]
+        prompt: Vec<String>,
+        /// Read the task text from stdin.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// List tasks, oldest first.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dispatch the oldest queued task to one logged-in agent.
+    Run {
+        /// Agent id.
+        agent: AgentId,
+        /// Game repo to branch the worktree from.
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Folder for worktrees (default: C:\swarm-wt, or /tmp/swarm-wt).
+        #[arg(long, value_name = "PATH")]
+        worktree_root: Option<PathBuf>,
+        /// Give up on the agent after this many minutes.
+        #[arg(long, default_value_t = 30)]
+        timeout_mins: u64,
+    },
+    /// Merge a reviewed task: rebase on the target, run the project checks, fast-forward.
+    Merge {
+        /// Task id, e.g. t7.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+        /// Main checkout of the game repo (must be on the target branch, no tracked changes).
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Branch to merge into.
+        #[arg(long, default_value = "main")]
+        target: String,
+        /// Project profile (TOML) with the checks to run. Without it no checks run.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
+        /// Folder the worktrees live in (default: C:\swarm-wt, or /tmp/swarm-wt).
+        #[arg(long, value_name = "PATH")]
+        worktree_root: Option<PathBuf>,
+    },
+    /// Cancel a task: a queued one never starts; a running one has its agent killed.
+    Cancel {
+        /// Task id, e.g. t7.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommand {
+    /// Add an agent: claude, codex, antigravity (agy) or cursor.
+    Add {
+        /// Provider CLI.
+        provider: ProviderKind,
+        /// Unique id, e.g. claude-1 (letters, digits, '-', '_').
+        id: AgentId,
+        /// Name shown in the UI.
+        #[arg(long)]
+        name: Option<String>,
+        /// Runs that may share this login at once (1-16).
+        #[arg(long, default_value_t = 1)]
+        cap: u8,
+        /// Model override (default: the account's default model).
+        #[arg(long)]
+        model: Option<String>,
+        /// Make this agent the orchestrator.
+        #[arg(long)]
+        orchestrator: bool,
+    },
+    /// List agents.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show per-agent token totals and estimated cost.
+    Usage {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign an agent in, in this terminal.
+    Login {
+        /// Agent id.
+        id: AgentId,
+        /// Log in again even if already logged in.
+        #[arg(long)]
+        force: bool,
+        /// Give up after this many minutes.
+        #[arg(long, default_value_t = 15)]
+        timeout_mins: u64,
+    },
+    /// Ask each provider CLI whether its agent is logged in.
+    Status {
+        /// Only this agent.
+        id: Option<AgentId>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an agent and delete its profile folder (and the login inside it).
+    Remove {
+        /// Agent id.
+        id: AgentId,
+        /// Keep the profile folder.
+        #[arg(long)]
+        keep_profile: bool,
+        /// Don't ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    match run(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Args) -> anyhow::Result<ExitCode> {
+    let app = match args.data_dir {
+        Some(dir) => {
+            let dir = std::path::absolute(&dir)
+                .with_context(|| format!("invalid data folder {dir:?}"))?;
+            AppDirs::new(dir, &std::env::temp_dir())?
+        }
+        None => AppDirs::from_env()?,
+    };
+    let mut cli = Cli::open(app, swarm_cli::real_providers())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut out = std::io::stdout();
+    match args.command {
+        Command::Task(command) => {
+            return runtime.block_on(task_command(&mut cli, command, &mut out));
+        }
+        Command::Agent(command) => match command {
+            AgentCommand::Add {
+                provider,
+                id,
+                name,
+                cap,
+                model,
+                orchestrator,
+            } => {
+                let opts = agent::AddOptions {
+                    id,
+                    provider,
+                    name,
+                    concurrency_cap: cap,
+                    model,
+                    orchestrator,
+                };
+                agent::add(&mut cli, opts, &mut out)?;
+            }
+            AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
+            AgentCommand::Usage { json } => agent::usage(&cli, json, &mut out)?,
+            AgentCommand::Status { id, json } => {
+                runtime.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
+            }
+            AgentCommand::Remove {
+                id,
+                keep_profile,
+                yes,
+            } => {
+                if !yes && !keep_profile && !confirm_remove(&cli, &id)? {
+                    writeln!(out, "Nothing removed.")?;
+                    return Ok(ExitCode::FAILURE);
+                }
+                agent::remove(&cli, &id, keep_profile, &mut out)?;
+            }
+            AgentCommand::Login {
+                id,
+                force,
+                timeout_mins,
+            } => {
+                let timeout = Duration::from_secs(timeout_mins.max(1).saturating_mul(60));
+                return runtime.block_on(login_command(&cli, &id, force, timeout));
+            }
+        },
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn task_command(
+    cli: &mut Cli,
+    command: TaskCommand,
+    out: &mut std::io::Stdout,
+) -> anyhow::Result<ExitCode> {
+    match command {
+        TaskCommand::Submit { prompt, stdin } => {
+            let text = if stdin {
+                if !prompt.is_empty() {
+                    bail!("pass the task as arguments or --stdin, not both");
+                }
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                buf
+            } else {
+                prompt.join(" ")
+            };
+            task::submit(cli, &text, out)?;
+        }
+        TaskCommand::List { json } => task::list(cli, json, out)?,
+        TaskCommand::Cancel { id } => {
+            task::cancel(cli, id, out)?;
+        }
+        TaskCommand::Merge {
+            id,
+            repo,
+            target,
+            profile,
+            worktree_root,
+        } => {
+            let repo =
+                std::path::absolute(&repo).with_context(|| format!("invalid repo {repo:?}"))?;
+            let root = match worktree_root {
+                Some(path) => std::path::absolute(&path)
+                    .with_context(|| format!("invalid worktree folder {path:?}"))?,
+                None => swarm_git::default_root(),
+            };
+            let opts = task::MergeOptions {
+                repo: &repo,
+                target: &target,
+                profile: profile.as_deref(),
+                worktree_root: &root,
+            };
+            task::merge(cli, id, &opts, out).await?;
+        }
+        TaskCommand::Run {
+            agent,
+            repo,
+            worktree_root,
+            timeout_mins,
+        } => {
+            let repo =
+                std::path::absolute(&repo).with_context(|| format!("invalid repo {repo:?}"))?;
+            let root = match worktree_root {
+                Some(path) => std::path::absolute(&path)
+                    .with_context(|| format!("invalid worktree folder {path:?}"))?,
+                None => swarm_git::default_root(),
+            };
+            let timeout = Duration::from_secs(timeout_mins.max(1).saturating_mul(60));
+            task::run_one(cli, &agent, &repo, &root, timeout, out).await?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn confirm_remove(cli: &Cli, id: &AgentId) -> anyhow::Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("removing an agent deletes its profile folder and login; pass --yes to confirm");
+    }
+    print!(
+        "Remove agent {} and delete its profile folder {:?} (the login in it is lost)? [y/N] ",
+        id.as_str(),
+        cli.app.profile_dir(id)
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
+}
+
+async fn login_command(
+    cli: &Cli,
+    id: &AgentId,
+    force: bool,
+    timeout: Duration,
+) -> anyhow::Result<ExitCode> {
+    let record = cli
+        .store
+        .agent(id)?
+        .with_context(|| format!("no agent named {:?}", id.as_str()))?;
+    let provider = cli.provider(record.provider, record.model.as_deref());
+    let profile = cli.app.ensure_profile(id, record.provider)?;
+    let ctx = AgentContext::resolve(provider.as_ref(), profile)?;
+    let name = record.provider.display_name();
+
+    if !force && login::check(provider.as_ref(), &ctx).await? == LoginStatus::LoggedIn {
+        println!(
+            "{} is already logged in. Use --force to log in again.",
+            id.as_str()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("logging in needs an interactive terminal");
+    }
+    println!(
+        "Logging in {} ({name}). Follow the prompts; press {ABORT_HINT} to give up.",
+        id.as_str()
+    );
+    if record.provider == ProviderKind::Antigravity {
+        println!("agy has no login command: sign in inside agy, then exit it.");
+    }
+    if provider.login_isolation() == LoginIsolation::MachineWide {
+        println!("Note: {name} keeps its login per OS user, not per agent.");
+    }
+    println!();
+
+    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (tx, rx) = mpsc::channel(256);
+    let stop = Arc::new(AtomicBool::new(false));
+    let raw = RawMode::enable()?;
+    let reader = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || read_keys(&tx, &stop))
+    };
+    let mut stdout = std::io::stdout();
+    let result = login::drive(
+        provider.as_ref(),
+        &ctx,
+        (rows, cols),
+        rx,
+        &mut stdout,
+        timeout,
+    )
+    .await;
+    stop.store(true, Ordering::Relaxed);
+    let _ = reader.join();
+    drop(raw);
+    println!();
+
+    let (outcome, status) = result?;
+    match outcome.end {
+        EndReason::Cancelled => println!("Login stopped."),
+        EndReason::TimedOut => println!("Login timed out."),
+        EndReason::Exited => {}
+    }
+    match status {
+        LoginStatus::LoggedIn => {
+            println!("{} is logged in.", id.as_str());
+            Ok(ExitCode::SUCCESS)
+        }
+        LoginStatus::LoggedOut => {
+            println!("{} is not logged in.", id.as_str());
+            Ok(ExitCode::FAILURE)
+        }
+        LoginStatus::Unknown { reason } => {
+            println!(
+                "Could not tell whether {} is logged in: {reason}",
+                id.as_str()
+            );
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Forward key presses until `stop` is set or the login has gone.
+fn read_keys(tx: &mpsc::Sender<LoginInput>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        match event::poll(Duration::from_millis(100)) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => return,
+        }
+        let msg = match event::read() {
+            Ok(Event::Key(key)) => match map_key(&key) {
+                KeyAction::Send(bytes) => LoginInput::Keys(bytes),
+                KeyAction::Abort => LoginInput::Abort,
+                KeyAction::Ignore => continue,
+            },
+            Ok(Event::Paste(text)) => LoginInput::Keys(text.into_bytes()),
+            Ok(Event::Resize(cols, rows)) => LoginInput::Resize { rows, cols },
+            Ok(_) => continue,
+            Err(_) => return,
+        };
+        if tx.blocking_send(msg).is_err() {
+            return;
+        }
+    }
+}
+
+/// Raw keyboard mode for the length of a login; restored on drop, also on error.
+struct RawMode;
+
+impl RawMode {
+    fn enable() -> anyhow::Result<Self> {
+        // Any crossterm command turns on escape-sequence output on older Windows consoles.
+        crossterm::execute!(std::io::stdout(), crossterm::cursor::Show)?;
+        crossterm::terminal::enable_raw_mode()
+            .context("could not switch the terminal to raw mode")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
 }

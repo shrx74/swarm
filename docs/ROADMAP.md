@@ -1,0 +1,88 @@
+# Roadmap
+
+Rebuilt 2026-12-04 from `docs/STATUS.md` and the milestones in `CLAUDE.md` (the previous copy was
+deleted). One item per branch: `feature/<item-id>-short-name`. Status lives in `docs/STATUS.md`;
+add newly found work here instead of growing the current change.
+
+Legend: [x] done · [ ] open
+
+## M0 — Workspace skeleton ✅
+- [x] M0.1–M0.9: Cargo workspace (edition 2024, resolver 3), all crates and apps compiling,
+  `unsafe_code` forbidden, clippy denies `unwrap`/`expect`/`panic`/`todo`/indexing outside tests,
+  layering test, `fake-agent` binary with end-to-end tests, provider flags in `docs/providers.md`,
+  CI workflow.
+- [ ] M0.10 Merge the stacked M0.7 → M0.9 branches into `main` and get CI green on GitHub.
+
+## M1 — Providers and logins (in progress)
+- [x] M1.1 Core types (Agent, Provider kind, ids, errors)
+- [x] M1.2 Process runner (deadline, capped output, process-tree kill)
+- [x] M1.3 Launch resolution (npm `.cmd` shims → `node <script>`, Cursor versions folder)
+- [x] M1.4 Profile folders (per-agent, never under `%TEMP%`, deletion never follows links)
+- [x] M1.5 Atomic file writes (Windows rename retries)
+- [x] M1.6 Provider trait + driver
+- [x] M1.7 Claude Code adapter
+- [x] M1.8 Codex adapter
+- [x] M1.9 Cursor Agent adapter (`USERPROFILE` + `HOME` + `APPDATA` isolation)
+- [x] M1.10 Antigravity (`agy`) adapter (one account per OS user)
+- [x] M1.11 Interactive login in a pseudo-terminal (ConPTY)
+- [x] M1.12 SQLite store, migrations, agents table
+- [x] M1.13 `swarm-cli agent add | list | login | status | remove` (`--data-dir`, `--json`; login
+  in a raw-mode terminal, Ctrl+] aborts; remove asks or needs `--yes`)
+- [x] M1.14 Login-status check for every provider through its own CLI (`claude auth status`,
+  `codex login status`, `cursor-agent status`, `agy usage --json`)
+- [ ] M1.15 Prove isolation with two real Claude logins side by side; record in `providers.md`
+- [x] M1.16 Block a second `agy` agent on the same OS user with a clear message (done in M1.13)
+
+## M2 — One task end to end
+- [x] M2.1 Tasks table + task states (queued / running / reviewing / merged / failed / held)
+- [x] M2.2 `swarm-cli task submit` — returns instantly; inbox you can spam
+- [x] M2.3 Worktree manager: create on a short path outside the repo, `core.longpaths`, lock while
+  running, unlock + remove after, retry deletes on Windows file locks, never junctions
+- [x] M2.4 Dispatch one task to one idle agent; prompt on stdin; stream events to the event log
+- [x] M2.5 Ownership check on the real diff (stray files → hold the task); Swarm makes the commit
+- [x] M2.6 Project checks from the profile (exit code gate)
+- [x] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved
+- [x] M2.8 Deadlines and cancel (kill the whole tree), failure output kept on the task
+- [x] M2.9 End-to-end test with `fake-agent`: submit → run → check → merge
+
+## M3 — Parallel
+- [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
+- [x] M3.2 Scheduler: idle agent + ready task + no lock overlap (pure `engine::schedule::pick`; not
+  wired into a run loop yet)
+- [ ] M3.3 Per-account concurrency cap (default 1). `pick` takes the cap but only assigns `Idle`
+  agents, so a `Busy` agent under its cap gets nothing; fix that here. Cap is per account, not
+  per agent.
+- [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
+- [ ] M3.4b Prefer the agent with the most headroom in `pick` (uses M3.4 totals / `agy usage`)
+- [ ] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent
+- [ ] M3.6 `swarm-cli watch`: live board of all tasks and agents
+- [ ] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
+
+## M4 — Orchestrator
+- [ ] M4.1 Pick the orchestrator agent (setting, default a Claude)
+- [ ] M4.2 Cheap triage: one-word `simple | multi`; `!quick` / `!plan` overrides
+- [x] M4.3 Plan type, JSON schema (`schemars`) and validation (`swarm_core::parse_plan`)
+- [ ] M4.3b Structured-output call per provider + re-ask once on invalid. Check the generated
+  schema against each CLI's rules (Codex `--output-schema` strict mode wants every property
+  required and `additionalProperties: false`; optional fields may need `null` unions).
+- [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
+- [ ] M4.5 Review step for planned tasks: diff vs acceptance list
+- [ ] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
+- [ ] M4.7 Safety net for "simple" tasks that touch too many files or locked files
+- [ ] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
+
+## M5 — Desktop app (egui)
+- [ ] M5.1 App shell, engine runs off the UI thread
+- [ ] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
+- [ ] M5.3 Task input + board
+- [ ] M5.4 Live output per agent
+- [ ] M5.5 Diff viewer
+- [ ] M5.6 Event log (every dispatch, lock, merge, retry)
+
+## M6 — Roblox and polish
+- [ ] M6.1 Roblox profile: `selene`, `stylua --check`, `rojo build`
+- [ ] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time)
+- [ ] M6.3 Optional per-task Rojo preview port
+- [ ] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
+- [ ] M6.5 Rate-limit failover polish (reset times, backoff)
+- [ ] M6.6 Packaging and first real week of use on the game; collect pain points here

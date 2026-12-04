@@ -1,0 +1,103 @@
+//! List paths changed in a worktree (vs HEAD), including untracked files.
+
+use std::path::{Path, PathBuf};
+
+use crate::GitError;
+use crate::run::git;
+
+/// Every path that differs from `HEAD` in `worktree`, including untracked files.
+///
+/// Paths use forward slashes and are relative to the worktree root. `.git` itself is never
+/// listed (git does not report it as a worktree path).
+pub async fn changed_paths(worktree: &Path) -> Result<Vec<String>, GitError> {
+    if !worktree.is_absolute() {
+        return Err(GitError::NotAbsolute(worktree.to_path_buf()));
+    }
+    // Named + untracked; ignore what is already committed.
+    let text = git(
+        worktree,
+        &[
+            "status".into(),
+            "--porcelain=v1".into(),
+            "-uall".into(),
+            "--ignore-submodules=all".into(),
+        ],
+    )
+    .await?;
+    Ok(parse_porcelain(&text))
+}
+
+/// Paths relative to `worktree` as [`PathBuf`]s (still relative; callers join if needed).
+pub async fn changed_path_bufs(worktree: &Path) -> Result<Vec<PathBuf>, GitError> {
+    Ok(changed_paths(worktree)
+        .await?
+        .into_iter()
+        .map(PathBuf::from)
+        .collect())
+}
+
+fn parse_porcelain(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        // XY<space>path  or  XY<space>old -> new
+        let rest = &line[3..];
+        if let Some((from, to)) = rest.split_once(" -> ") {
+            push_unique(&mut out, normalize_status_path(from));
+            push_unique(&mut out, normalize_status_path(to));
+        } else {
+            push_unique(&mut out, normalize_status_path(rest));
+        }
+    }
+    out
+}
+
+fn normalize_status_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        // git quotes with C-style escapes when needed; for our tests plain paths are enough.
+        trimmed[1..trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+    } else {
+        trimmed.to_owned()
+    };
+    unquoted.replace('\\', "/")
+}
+
+fn push_unique(out: &mut Vec<String>, path: String) {
+    if path.is_empty() {
+        return;
+    }
+    if !out.iter().any(|p| p == &path) {
+        out.push(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_lists_modified_untracked_and_renames() {
+        let text = "\
+M  src/a.luau
+?? note.txt
+R  old.txt -> new.txt
+";
+        let paths = parse_porcelain(text);
+        assert_eq!(
+            paths,
+            vec![
+                "src/a.luau".to_owned(),
+                "note.txt".to_owned(),
+                "old.txt".to_owned(),
+                "new.txt".to_owned(),
+            ]
+        );
+    }
+}

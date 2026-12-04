@@ -1,0 +1,60 @@
+# Status
+
+_Last updated: 2026-12-04_
+
+## Done
+- **M0 — workspace skeleton (M0.1–M0.9 all done).** Cargo workspace (edition 2024, resolver 3) with crates `core`,
+  `platform`, `git`, `providers`, `locks`, `store`, `engine`, `ui`, `testkit` and apps `swarm`,
+  `swarm-cli`. All empty but compiling; `unsafe_code` forbidden; clippy denies
+  `unwrap`/`expect`/`panic`/`todo`/indexing outside tests. `fake-agent` binary in `testkit` with
+  end-to-end tests. Provider flags recorded in `docs/providers.md`.
+- **M1.1–M1.14.** Core types, process runner, launch resolution, profile folders, atomic writes,
+  provider trait + driver, Claude / Codex / Cursor / Antigravity adapters, interactive login,
+  SQLite store and agents table, `swarm-cli agent add|list|login|status|remove` (also blocks a
+  second agy agent). **M1.14** login-status check through each CLI (`claude auth status --json`,
+  `codex login status`, `cursor-agent status --format json`, `agy usage --json`), used by
+  `agent status` and after login. The M1 stack is not merged to `main`.
+- **M2.1** Tasks table and task states (`queued` / `running` / `reviewing` / `merged` / `failed` /
+  `held`). Transitions go through the state machine; a refused change is not written.
+- **M2.2** `swarm-cli task submit` queues a task and returns without starting an agent. `task list`
+  shows the inbox.
+- **M2.3** Worktree manager: short path outside the repo, `core.longpaths`, lock while the agent
+  runs, unlock, remove with retries, refuse symlinks and junctions.
+- **M2.4** `dispatch_one` gives the oldest queued task to one idle agent (prompt on stdin) and
+  writes the event log. `swarm-cli task run` is the command. The worktree stays until merge.
+- **M2.5** After a successful run, Swarm diffs the worktree: paths outside `owns` (or `.git` /
+  lock files) hold the task; otherwise Swarm commits on the task branch. Empty `owns` = simple
+  task (anything except never-valid paths).
+- **M2.6** Project profile checks library (`ProjectProfile` / `run_checks`); empty checks pass;
+  non-zero / timeout / cancel fail the gate. Not wired into dispatch yet (merge does that in M2.7).
+- **M2.8** `task cancel`, store cancel flag + `last_output`, dispatch watches cancel and keeps a
+  failure tail; timeouts kill the process tree.
+- **M2.7** Merge queue (`engine::MergeQueue`): one merge at a time; rebase the task branch onto
+  the latest target in its own worktree, run the profile checks there, fast-forward the main
+  checkout (must be on the target, no tracked changes). Target moved during checks → rebase and
+  re-check (capped, then held). Conflict / dirty main → held; failed checks → failed with output
+  kept. After merge the worktree and branch are removed; a failed removal is logged.
+- **M2.9** `swarm-cli task merge <id> --repo <path> [--profile <toml>] [--target main]` runs
+  the merge queue. End-to-end test with `fake-agent`: two tasks submitted, both run, both pass
+  checks and merge in order (the second rebases onto the first), linear history, worktrees and
+  branches gone; failing checks leave `main` untouched and keep the output on the task.
+- **M3.1** Lock manager: path-glob + named-resource acquire/release with conflict detail.
+- **M3.2** `engine::schedule::pick`: pure, in queue order; lock manager decides overlap; a
+  blocked task does not block later ones; preferred agent; deterministic agent choice.
+- **M3.4** Usage per run in `run_usage` (migration 5), recorded by dispatch from the final
+  event; per-agent totals; `swarm-cli agent usage [--json]` (cost labelled as an estimate).
+- **M4.3** `swarm_core::Plan` + `plan_json_schema()` + `parse_plan()`: rejects unknown
+  fields and reports every problem at once (ids, deps, cycles, paths, empty owns/acceptance,
+  identical owns between independent subtasks); at most 64 subtasks.
+
+## In progress
+- **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
+  Needs two signed-in accounts, so it was not done here.
+- **M2 done** (one task end to end, run and merge as separate CLI steps). Next: M3.
+- Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
+
+## Known gaps
+- `git` is layer 2 (above `platform`, which it uses for every git command). Crates that are still
+  stubs add their real dependencies when they get code.
+- CI has not run on GitHub yet; branches M0.7 → M0.8 → M0.9 are stacked and unmerged.
+- Gemini profile isolation and login check unverified (see `providers.md`).

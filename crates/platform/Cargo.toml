@@ -15,7 +15,11 @@ dunce.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 swarm-core.workspace = true
+portable-pty.workspace = true
 process-wrap.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true

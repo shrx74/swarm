@@ -77,6 +77,12 @@ pub enum AgentEvent {
         /// Message for the event log.
         message: String,
     },
+    /// Something the CLI flagged that does not by itself fail the run (a config warning, a
+    /// transport reconnect).
+    Warning {
+        /// Message for the event log.
+        message: String,
+    },
     /// A stdout line that is not the CLI's JSON (kept for the log, never interpreted).
     Unparsed {
         /// The raw line.

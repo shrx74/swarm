@@ -10,11 +10,27 @@ use swarm_core::{ProviderKind, SessionId, Timestamp};
 use swarm_platform::process::{OutputLine, ProcessOutcome, StdinSource, Stream};
 use swarm_platform::profiles::Profile;
 use swarm_providers::{
-    AgentEvent, EventParser, Invocation, LoginStatus, Provider, RunRequest, RunStatus, Usage,
+    AgentEvent, EventParser, Invocation, LoginStatus, Provider, RunFile, RunRequest, RunStatus,
+    Usage,
 };
 
 /// Name of the fake agent executable built by this crate.
 pub const FAKE_AGENT_BIN: &str = "fake-agent";
+
+/// Path of the built `fake-agent`, for tests in other packages (Cargo gives `CARGO_BIN_EXE_*`
+/// only to this package's own tests). Binaries land in the profile folder (`target/debug`);
+/// test executables sit a few folders below it (`deps/`, or `build/<pkg>/<hash>/out/` with
+/// Cargo's newer build-dir layout), so look upward. `cargo test --workspace` builds it. `None`
+/// if it has not been built.
+pub fn fake_agent_exe() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = format!("{FAKE_AGENT_BIN}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .take(6)
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
+}
 
 /// A [`Provider`] for the `fake-agent` binary. `extra_args` script its behaviour per test
 /// (e.g. `--rate-limit`, `--say hi`, `--sleep-ms 500`).
@@ -26,6 +42,8 @@ pub struct FakeProvider {
     pub extra_args: Vec<String>,
     /// Which provider kind to report (the fake stands in for any of them).
     pub kind: ProviderKind,
+    /// Run files for every run (their placeholders go in `extra_args`).
+    pub files: Vec<RunFile>,
 }
 
 impl FakeProvider {
@@ -35,6 +53,7 @@ impl FakeProvider {
             exe: exe.into(),
             extra_args: Vec::new(),
             kind: ProviderKind::Claude,
+            files: Vec::new(),
         }
     }
 
@@ -66,7 +85,7 @@ impl Provider for FakeProvider {
     }
 
     fn login_command(&self) -> Vec<OsString> {
-        vec!["--login".into()]
+        vec!["--login-interactive".into()]
     }
 
     fn login_check_command(&self) -> Vec<OsString> {
@@ -109,6 +128,7 @@ impl Provider for FakeProvider {
         Invocation {
             args,
             stdin: StdinSource::Bytes(request.prompt.clone().into_bytes()),
+            files: self.files.clone(),
         }
     }
 

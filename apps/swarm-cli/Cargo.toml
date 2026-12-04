@@ -10,3 +10,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+serde_json.workspace = true
+swarm-core.workspace = true
+swarm-engine.workspace = true
+swarm-git.workspace = true
+swarm-platform.workspace = true
+swarm-providers.workspace = true
+swarm-store.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+dunce.workspace = true
+swarm-core.workspace = true
+swarm-store.workspace = true
+swarm-testkit.workspace = true

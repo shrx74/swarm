@@ -13,11 +13,14 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use swarm_platform::process::{ProcessSpec, Stream, run_collect};
+#[cfg(windows)]
+use swarm_platform::process::Stream;
+use swarm_platform::process::{ProcessSpec, run_collect};
 use swarm_platform::program::{ResolveError, resolve_in};
 use tokio_util::sync::CancellationToken;
 
 /// Arguments that `cmd.exe` or PowerShell would re-interpret.
+#[cfg(windows)]
 const HOSTILE_ARGS: &[&str] = &[
     "two words",
     "\"quoted\"",
@@ -39,6 +42,7 @@ fn spaced_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[cfg(windows)]
 fn path_with(first: &Path) -> OsString {
     let mut dirs = vec![first.to_path_buf()];
     dirs.extend(std::env::split_paths(

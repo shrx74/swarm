@@ -17,12 +17,15 @@
 //!   --prompt-stdin         read the prompt from stdin instead of `-p`
 //!   --session <ID>         emit a `session` event with this conversation id
 //!   --say <TEXT>           emit a `text` event (repeatable)
+//!   --cat <PATH>           emit a `text` event with the file's contents (`<unreadable>` if not)
 //!   --usage <IN>,<OUT>     emit a `usage` event before the result
 //!   --structured <JSON>    put this raw JSON value in the result as `structured`
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
 //!   --echo-prompt          use the prompt as the result text
 //!   --crash                exit with code 3 right after the session/text events, no result
 //!   --login                create `$FAKE_AGENT_HOME/logged-in`, then exit
+//!   --login-interactive    print `tty=<bool>` and `Paste the code:`, read a line; `letmein`
+//!                          logs in (exit 0), anything else exits 1 (needs a terminal to matter)
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -93,10 +96,16 @@ fn main() -> ExitCode {
             "--prompt-stdin" => prompt_stdin = true,
             "--session" => session = args.next(),
             "--say" => say.push(args.next().unwrap_or_default()),
+            "--cat" => say.push(
+                args.next()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_else(|| "<unreadable>".into()),
+            ),
             "--usage" => usage = args.next(),
             "--structured" => structured = args.next(),
             "--crash" => crash = true,
             "--echo-prompt" => echo_prompt = true,
+            "--login-interactive" => return interactive_login(),
             "--login-status" | "--login" => {
                 let marker = std::env::var_os("FAKE_AGENT_HOME")
                     .map(|h| std::path::PathBuf::from(h).join("logged-in"));
@@ -227,4 +236,33 @@ fn main() -> ExitCode {
         )),
     }
     ExitCode::from(exit_code)
+}
+
+fn interactive_login() -> ExitCode {
+    use std::io::IsTerminal;
+    let Some(home) = std::env::var_os("FAKE_AGENT_HOME") else {
+        let _ = writeln!(std::io::stderr().lock(), "FAKE_AGENT_HOME is not set");
+        return ExitCode::from(1);
+    };
+    {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "tty={}", std::io::stdin().is_terminal());
+        let _ = write!(out, "Paste the code: ");
+        let _ = out.flush();
+    }
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    let mut out = std::io::stdout().lock();
+    if line.trim() == "letmein" {
+        if std::fs::write(std::path::PathBuf::from(home).join("logged-in"), "yes").is_err() {
+            return ExitCode::from(1);
+        }
+        let _ = writeln!(out, "Logged in.");
+        let _ = out.flush();
+        ExitCode::SUCCESS
+    } else {
+        let _ = writeln!(out, "Wrong code.");
+        let _ = out.flush();
+        ExitCode::from(1)
+    }
 }

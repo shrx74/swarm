@@ -1,0 +1,360 @@
+//! Give the oldest queued task to one idle agent.
+//!
+//! The caller has already decided the agent is idle (logged in and not busy). This starts a
+//! worktree, locks it, runs the agent with the prompt on stdin, writes the events, then
+//! unlocks. On success, Swarm checks ownership on the real diff and makes the commit. The
+//! worktree stays until a later merge removes it.
+//!
+//! The run stops at `timeout`, when `cancel` fires, or when another process asks through the
+//! store ([`Store::request_cancel`]); each kills the agent's whole process tree. A run that does
+//! not succeed keeps the tail of the agent's output on the task.
+
+use std::time::Duration;
+
+use swarm_core::{AgentId, TaskId, TaskState};
+use swarm_git::{CommitOutcome, Worktree, Worktrees, changed_paths, commit_all};
+use swarm_providers::driver::{self, AgentContext};
+use swarm_providers::{AgentEvent, Provider, RunRequest, RunStatus};
+use swarm_store::{Store, StoreError, TaskRun, UsageRecord};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::cancel;
+use crate::ownership::{self, OwnershipError};
+
+/// An agent that is logged in and free. Dispatch does not check the login again.
+pub struct IdleAgent<'a> {
+    /// Which agent.
+    pub id: &'a AgentId,
+    /// Its CLI adapter.
+    pub provider: &'a dyn Provider,
+    /// Profile and resolved program.
+    pub context: &'a AgentContext,
+}
+
+/// What one dispatch did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dispatched {
+    /// The task.
+    pub task: TaskId,
+    /// The agent it was given to.
+    pub agent: AgentId,
+    /// Worktree, when one was created.
+    pub worktree: Option<Worktree>,
+    /// State after the run (or after a failed start).
+    pub state: TaskState,
+}
+
+/// Why dispatch could not record what happened.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    /// The database rejected a write.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// Git failed before the task could be marked failed.
+    #[error(transparent)]
+    Git(#[from] swarm_git::GitError),
+    /// An owns glob was invalid.
+    #[error(transparent)]
+    Ownership(#[from] OwnershipError),
+}
+
+/// Dispatch the oldest queued task to `agent`. `Ok(None)` when the inbox is empty.
+///
+/// `owns` are path globs the task may change. Empty means any path except `.git` and lock files
+/// (simple tasks before a plan exists).
+pub async fn dispatch_one(
+    store: &mut Store,
+    agent: &IdleAgent<'_>,
+    worktrees: &Worktrees,
+    repo: &std::path::Path,
+    owns: &[String],
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Option<Dispatched>, EngineError> {
+    let Some(queued) = store
+        .tasks()?
+        .into_iter()
+        .find(|task| task.state() == &TaskState::Queued)
+    else {
+        return Ok(None);
+    };
+    let id = queued.id;
+    let prompt = queued.prompt.clone();
+    store.transition_task(id, TaskState::Running)?;
+    store.add_event(
+        "dispatch",
+        Some(id),
+        Some(agent.id),
+        &format!("started on {}", agent.id),
+    )?;
+
+    let worktree = match worktrees.create(repo, id).await {
+        Ok(worktree) => worktree,
+        Err(err) => return fail(store, id, agent.id, None, &err.to_string()),
+    };
+    store.set_task_run(&TaskRun {
+        task: id,
+        agent: AgentId::clone(agent.id),
+        worktree: worktree.path.clone(),
+        branch: worktree.branch.clone(),
+        session_id: None,
+    })?;
+    store.add_event(
+        "worktree",
+        Some(id),
+        Some(agent.id),
+        &format!("{} {}", worktree.branch, worktree.path.display()),
+    )?;
+
+    if let Err(err) = worktrees.lock(&worktree).await {
+        return fail(store, id, agent.id, Some(&worktree), &err.to_string());
+    }
+    store.add_event("lock", Some(id), Some(agent.id), "worktree locked")?;
+
+    let (tx, collector) = collect_events();
+    let run_token = cancel.child_token();
+    let run = driver::run(
+        agent.provider,
+        agent.context,
+        RunRequest {
+            prompt,
+            worktree: worktree.path.clone(),
+            resume: None,
+            output_schema: None,
+            timeout,
+        },
+        tx,
+        run_token.clone(),
+    );
+    let run = cancel::watch(run, &run_token, cancel::CANCEL_POLL, || {
+        store.cancel_requested(id).unwrap_or(false)
+    })
+    .await;
+    let events = collector.await.unwrap_or_default();
+    record_agent_events(store, id, agent.id, &events)?;
+    if run_token.is_cancelled() && !cancel.is_cancelled() {
+        store.add_event(
+            "cancel",
+            Some(id),
+            Some(agent.id),
+            "cancel requested; process tree killed",
+        )?;
+    }
+
+    match worktrees.unlock(&worktree).await {
+        Ok(()) => store.add_event("unlock", Some(id), Some(agent.id), "worktree unlocked")?,
+        Err(err) => store.add_event("unlock", Some(id), Some(agent.id), &err.to_string())?,
+    };
+
+    let summary = match run {
+        Ok(summary) => summary,
+        Err(err) => {
+            store.set_task_output(id, &cancel::failure_output(&events, None))?;
+            return fail(store, id, agent.id, Some(&worktree), &err.to_string());
+        }
+    };
+    if let Some(session) = &summary.session_id {
+        store.set_task_session(id, session)?;
+    }
+    store.add_event(
+        "finished",
+        Some(id),
+        Some(agent.id),
+        &finish_message(&summary.status, summary.final_text.as_deref()),
+    )?;
+    if let Some(usage) = events
+        .last()
+        .filter(|event| event.is_finished())
+        .and_then(|event| agent.provider.usage(event))
+        .filter(|usage| !usage.is_empty())
+    {
+        let usage = UsageRecord {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cost_usd_micros: usage.cost_usd_micros,
+        };
+        let (kind, message) = match store.record_usage(id, agent.id, &usage) {
+            Ok(()) => ("usage", "usage was recorded".to_owned()),
+            Err(err) => ("warning", format!("could not record usage: {err}")),
+        };
+        // Usage and its log entry must never block the task's state transition.
+        let _ = store.add_event(kind, Some(id), Some(agent.id), &message);
+    }
+
+    if !matches!(summary.status, RunStatus::Success) {
+        let output = cancel::failure_output(&events, summary.final_text.as_deref());
+        store.set_task_output(id, &output)?;
+        let state = task_state(&summary.status);
+        store.transition_task(id, state.clone())?;
+        return Ok(Some(Dispatched {
+            task: id,
+            agent: AgentId::clone(agent.id),
+            worktree: Some(worktree),
+            state,
+        }));
+    }
+
+    finish_success(store, agent.id, &worktree, owns).await
+}
+
+async fn finish_success(
+    store: &mut Store,
+    agent: &AgentId,
+    worktree: &Worktree,
+    owns: &[String],
+) -> Result<Option<Dispatched>, EngineError> {
+    let id = worktree.task;
+    let changed = match changed_paths(&worktree.path).await {
+        Ok(paths) => paths,
+        Err(err) => return fail(store, id, agent, Some(worktree), &err.to_string()),
+    };
+    store.add_event(
+        "diff",
+        Some(id),
+        Some(agent),
+        &format!("{} path(s) changed", changed.len()),
+    )?;
+
+    let stray = ownership::stray_paths(&changed, owns)?;
+    if !stray.is_empty() {
+        let reason = ownership::hold_reason(&stray);
+        store.add_event("ownership", Some(id), Some(agent), &reason)?;
+        let state = TaskState::Held {
+            reason: reason.clone(),
+        };
+        store.transition_task(id, state.clone())?;
+        return Ok(Some(Dispatched {
+            task: id,
+            agent: agent.clone(),
+            worktree: Some(worktree.clone()),
+            state,
+        }));
+    }
+
+    let message = format!("swarm: {id}");
+    match commit_all(&worktree.path, &message).await {
+        Ok(CommitOutcome::Empty) => {
+            store.add_event("commit", Some(id), Some(agent), "nothing to commit")?;
+        }
+        Ok(CommitOutcome::Committed { sha }) => {
+            store.add_event(
+                "commit",
+                Some(id),
+                Some(agent),
+                &format!("swarm commit {sha}"),
+            )?;
+        }
+        Err(err) => return fail(store, id, agent, Some(worktree), &err.to_string()),
+    }
+
+    let state = TaskState::Reviewing;
+    store.transition_task(id, state.clone())?;
+    Ok(Some(Dispatched {
+        task: id,
+        agent: agent.clone(),
+        worktree: Some(worktree.clone()),
+        state,
+    }))
+}
+
+fn collect_events() -> (
+    mpsc::Sender<AgentEvent>,
+    tokio::task::JoinHandle<Vec<AgentEvent>>,
+) {
+    let (tx, mut rx) = mpsc::channel(64);
+    let handle = tokio::spawn(async move {
+        let mut all = Vec::new();
+        while let Some(event) = rx.recv().await {
+            all.push(event);
+        }
+        all
+    });
+    (tx, handle)
+}
+
+fn task_state(status: &RunStatus) -> TaskState {
+    match status {
+        RunStatus::Success => TaskState::Reviewing,
+        RunStatus::TimedOut => TaskState::Failed {
+            reason: "timed out".into(),
+        },
+        RunStatus::Cancelled => TaskState::Failed {
+            reason: "cancelled".into(),
+        },
+        RunStatus::RateLimited { .. } => TaskState::Failed {
+            reason: "rate limited".into(),
+        },
+        RunStatus::Failed { reason } => TaskState::Failed {
+            reason: reason.clone(),
+        },
+    }
+}
+
+fn finish_message(status: &RunStatus, final_text: Option<&str>) -> String {
+    let label = match status {
+        RunStatus::Success => "success",
+        RunStatus::TimedOut => "timed out",
+        RunStatus::Cancelled => "cancelled",
+        RunStatus::RateLimited { .. } => "rate limited",
+        RunStatus::Failed { reason } => return format!("failed: {reason}"),
+    };
+    match final_text {
+        Some(text) if !text.is_empty() => format!("{label}: {text}"),
+        _ => label.to_owned(),
+    }
+}
+
+fn fail(
+    store: &mut Store,
+    task: TaskId,
+    agent: &AgentId,
+    worktree: Option<&Worktree>,
+    reason: &str,
+) -> Result<Option<Dispatched>, EngineError> {
+    let reason = clip(reason);
+    store.add_event("error", Some(task), Some(agent), &reason)?;
+    let state = TaskState::Failed {
+        reason: reason.clone(),
+    };
+    store.transition_task(task, state.clone())?;
+    Ok(Some(Dispatched {
+        task,
+        agent: agent.clone(),
+        worktree: worktree.cloned(),
+        state,
+    }))
+}
+
+fn clip(text: &str) -> String {
+    let text = text.replace('\0', " ");
+    const MAX: usize = 2_000;
+    if text.chars().count() <= MAX {
+        return text;
+    }
+    let mut short: String = text.chars().take(MAX - 1).collect();
+    short.push('…');
+    short
+}
+
+fn record_agent_events(
+    store: &Store,
+    task: TaskId,
+    agent: &AgentId,
+    events: &[AgentEvent],
+) -> Result<(), StoreError> {
+    for event in events {
+        let (kind, message) = match event {
+            AgentEvent::Text { text } => ("text", text.clone()),
+            AgentEvent::ToolUse { name, summary } => ("tool", format!("{name} {summary}")),
+            AgentEvent::Error { message } => ("error", message.clone()),
+            AgentEvent::Stderr { text } => ("warning", text.clone()),
+            AgentEvent::Warning { message } => ("warning", message.clone()),
+            AgentEvent::RateLimited { .. } => ("rate_limit", "rate limited".to_owned()),
+            _ => continue,
+        };
+        store.add_event(kind, Some(task), Some(agent), &message)?;
+    }
+    Ok(())
+}

@@ -329,7 +329,16 @@ pub async fn run(
         source,
     };
     let (end, status) = match waited {
-        Ok(status) => (EndReason::Exited, status.map_err(supervise)?),
+        Ok(status) => {
+            let status = status.map_err(supervise)?;
+            // Windows: the job-object wait already covered the whole tree. Unix: only the
+            // leader was waited for, so wait for the rest of its process group too.
+            #[cfg(unix)]
+            let end = unix_tree::wait_for_group(pid, deadline, &cancel).await;
+            #[cfg(not(unix))]
+            let end = EndReason::Exited;
+            (end, status)
+        }
         Err(reason) => {
             // Kill the whole tree; an "already exited" race is fine.
             let _ = child.start_kill();
@@ -430,6 +439,55 @@ fn spawn(spec: &ProcessSpec) -> std::io::Result<Box<dyn ChildWrapper>> {
     }
     wrapped.wrap(KillOnDrop);
     wrapped.spawn()
+}
+
+/// Unix: the process group outlives its leader when the leader leaves children behind.
+#[cfg(unix)]
+mod unix_tree {
+    use std::time::Duration;
+
+    use nix::errno::Errno;
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    use super::EndReason;
+
+    const POLL: Duration = Duration::from_millis(25);
+
+    /// Wait until no process is left in the group led by `leader` (the leader has exited).
+    /// At the deadline or on cancel, kill the group and say why.
+    pub(super) async fn wait_for_group(
+        leader: Option<u32>,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> EndReason {
+        let Some(group) = leader
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|pid| *pid > 1)
+            .map(Pid::from_raw)
+        else {
+            return EndReason::Exited;
+        };
+        let emptied = async {
+            while alive(group) {
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        let reason = tokio::select! {
+            () = emptied => return EndReason::Exited,
+            () = tokio::time::sleep_until(deadline) => EndReason::TimedOut,
+            () = cancel.cancelled() => EndReason::Cancelled,
+        };
+        let _ = killpg(group, Signal::SIGKILL);
+        reason
+    }
+
+    /// Whether any process is still in `group`. `EPERM` means one exists but is not ours.
+    fn alive(group: Pid) -> bool {
+        !matches!(killpg(group, None), Err(Errno::ESRCH))
+    }
 }
 
 /// Shared byte budget for both output streams.

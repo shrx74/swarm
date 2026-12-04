@@ -1,15 +1,29 @@
 //! Git worktrees, branches, diffs and merges via the git CLI.
 //!
-//! Layer: L1. May depend only on lower layers (see `CLAUDE.md`).
+//! Layer: L2. May depend only on lower layers (see `CLAUDE.md`).
+//! It sits above `platform` because every git command goes through `platform::process`.
 #![forbid(unsafe_code)]
 
+mod commit;
+mod diff;
+mod merge;
+mod run;
+mod worktree;
+
+pub use commit::{CommitOutcome, commit_all};
+pub use diff::{changed_path_bufs, changed_paths};
+pub use merge::{
+    FastForwardOutcome, RebaseOutcome, delete_merged_branch, fast_forward, rebase_onto, rev_parse,
+};
+pub use worktree::{GitError, Worktree, Worktrees, default_root};
+
 /// Architectural layer of this crate (used by layering tests).
-pub const LAYER: u8 = 1;
+pub const LAYER: u8 = 2;
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn layer_is_set() {
-        assert_eq!(super::LAYER, 1);
+        assert_eq!(super::LAYER, 2);
     }
 }

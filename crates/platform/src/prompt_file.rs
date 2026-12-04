@@ -18,6 +18,20 @@ pub struct PromptFile {
 impl PromptFile {
     /// Write `text` to a new, uniquely named `.md` file in `dir` (created if missing).
     pub fn create(dir: &Path, text: &str) -> std::io::Result<Self> {
+        Self::create_with_extension(dir, "md", text)
+    }
+
+    /// Like [`create`](Self::create) with another extension (ASCII letters and digits only;
+    /// anything else becomes `txt`).
+    pub fn create_with_extension(dir: &Path, extension: &str, text: &str) -> std::io::Result<Self> {
+        let extension = if !extension.is_empty()
+            && extension.len() <= 8
+            && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            extension
+        } else {
+            "txt"
+        };
         std::fs::create_dir_all(dir)?;
         for _ in 0..16 {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -25,7 +39,10 @@ impl PromptFile {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(0);
-            let path = dir.join(format!("prompt-{}-{n}-{nanos}.md", std::process::id()));
+            let path = dir.join(format!(
+                "prompt-{}-{n}-{nanos}.{extension}",
+                std::process::id()
+            ));
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -77,6 +94,18 @@ mod tests {
         assert!(!path.exists());
         assert!(b.path().exists());
         drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extension_is_sanitised() {
+        let dir = std::env::temp_dir().join(format!("swarm run files {}", std::process::id()));
+        let json = PromptFile::create_with_extension(&dir, "json", "{}").unwrap();
+        assert_eq!(json.path().extension().unwrap(), "json");
+        let odd = PromptFile::create_with_extension(&dir, "../x", "x").unwrap();
+        assert_eq!(odd.path().extension().unwrap(), "txt");
+        assert_eq!(odd.path().parent().unwrap(), dir);
+        drop((json, odd));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

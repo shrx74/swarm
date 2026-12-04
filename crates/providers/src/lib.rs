@@ -7,15 +7,23 @@
 //! - [`AgentEvent`] / [`Usage`]: provider output, normalised.
 #![forbid(unsafe_code)]
 
+pub mod antigravity;
 pub mod claude;
+pub mod codex;
+pub mod cursor;
 pub mod driver;
 pub mod event;
 pub mod provider;
 
+pub use antigravity::AntigravityProvider;
 pub use claude::ClaudeProvider;
+pub use codex::CodexProvider;
+pub use cursor::CursorProvider;
 pub use driver::{AgentContext, ProviderError, RunSummary};
 pub use event::{AgentEvent, RunStatus, Usage};
-pub use provider::{EventParser, Invocation, LoginStatus, Provider, RunRequest};
+pub use provider::{
+    EventParser, Invocation, LoginIsolation, LoginStatus, Provider, RunFile, RunRequest,
+};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 2;
