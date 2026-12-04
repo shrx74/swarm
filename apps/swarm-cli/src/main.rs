@@ -223,6 +223,15 @@ enum AgentCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Make an agent the orchestrator, or clear the role with --none.
+    Orchestrator {
+        /// Agent id.
+        #[arg(required_unless_present = "none", conflicts_with = "none")]
+        id: Option<AgentId>,
+        /// Clear the orchestrator (no agent has the role).
+        #[arg(long)]
+        none: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -327,6 +336,9 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::FAILURE);
                 }
                 agent::remove(&cli, &id, keep_profile, &mut out)?;
+            }
+            AgentCommand::Orchestrator { id, none: _ } => {
+                agent::set_orchestrator(&mut cli, id.as_ref(), &mut out)?;
             }
             AgentCommand::Login {
                 id,
