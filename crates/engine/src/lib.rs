@@ -20,6 +20,7 @@ pub mod schedule;
 pub mod service;
 pub mod setup;
 pub mod timeline;
+pub mod update;
 pub mod usage;
 
 pub use cancel::{CancelRegistry, RunHandle};
@@ -75,6 +76,7 @@ pub use usage::{
 // Re-export store usage shapes the dashboard views carry so UI/tests need not depend on store.
 pub use setup::{WIZARD_FILE, WIZARD_SETTINGS_VERSION, WizardSettings};
 pub use swarm_store::{UsageBucket, WindowUsage};
+pub use update::{AvailableUpdate, check_for_update, is_newer_stable};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;

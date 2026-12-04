@@ -204,12 +204,22 @@ fn data_folder_must_be_absolute_and_outside_temp() {
 }
 
 #[test]
-fn default_data_folder_is_outside_temp() {
-    // Only meaningful when SWARM_HOME is not set by whoever runs the tests.
-    if std::env::var_os("SWARM_HOME").is_none() {
-        let app = AppDirs::from_env().unwrap();
-        assert!(!app.root().starts_with(std::env::temp_dir()));
-        assert!(app.root().is_absolute());
+fn default_and_legacy_names_are_platform_specific() {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        assert_eq!(swarm_platform::profiles::DATA_DIR_NAME, "Swarm");
+        assert_eq!(
+            swarm_platform::profiles::LEGACY_DATA_DIR_NAME,
+            "Project Swarm"
+        );
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        assert_eq!(swarm_platform::profiles::DATA_DIR_NAME, "swarm");
+        assert_eq!(
+            swarm_platform::profiles::LEGACY_DATA_DIR_NAME,
+            "project-swarm"
+        );
     }
 }
 

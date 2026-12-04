@@ -8,7 +8,7 @@ This guide covers using Swarm on Windows with a Rojo game repository and any mix
 
 1. Download the Windows zip (`swarm-<version>[-<sha>]-windows-x86_64.zip`) and unpack it somewhere permanent (not under `%TEMP%`).
 2. Keep the folder layout as unpacked: `swarm.exe`, `swarm-cli.exe`, `profiles\`, `docs\user-guide.md`, and `README.md` stay together.
-3. Run `swarm.exe` for the desktop app, or `swarm-cli.exe --help` for the headless CLI. Data still defaults to `%LOCALAPPDATA%\Project Swarm` (override with `SWARM_HOME` or `--data-dir`).
+3. Run `swarm.exe` for the desktop app, or `swarm-cli.exe --help` for the headless CLI. Data defaults to `%LOCALAPPDATA%\Swarm` (override with `SWARM_HOME` or `--data-dir`).
 4. You still need the provider CLIs (Claude Code, Codex, Cursor Agent, and/or `agy`) installed and on `PATH`, plus `git`. For Roblox projects, install the tools listed in the Roblox profile (`selene`, `stylua`, `rojo`).
 
 To build a zip yourself from a checkout, run `.\scripts\package.ps1` (or `./scripts/package.sh` on Linux/macOS).
@@ -51,7 +51,7 @@ This produces two executables:
 - `target\release\swarm.exe` — the desktop app (`egui`).
 - `target\release\swarm-cli.exe` — the headless CLI.
 
-Both share the same SQLite database and profile folders, stored in `%LOCALAPPDATA%\Project Swarm` by default. You can override that location with `SWARM_HOME` or `--data-dir <PATH>` (accepted by both `swarm` and `swarm-cli`). Do not put the data folder under `%TEMP%`.
+Both share the same SQLite database and profile folders, stored in `%LOCALAPPDATA%\Swarm` by default. You can override that location with `SWARM_HOME` or `--data-dir <PATH>` (accepted by both `swarm` and `swarm-cli`). Do not put the data folder under `%TEMP%`.
 
 ```powershell
 .\target\release\swarm.exe
@@ -360,3 +360,9 @@ Connect the Rojo plugin in a separate Studio place to the printed `localhost` po
   - Conflict previews (`task conflicts`) are one-shot rather than running periodically in the background.
   - Project checks that fail only after the merge-queue rebase are not automatically retried (the task ends `failed`).
   - Task previews are CLI-only (`swarm-cli task preview`); an app button is not wired yet.
+
+## Updates
+
+- The desktop app checks GitHub Releases for this repository and shows a "new version available" banner when a newer stable release exists.
+- Update checks are best-effort: failures are silent in the UI.
+- Self-update is intentionally off for now (`install-updater = false`): download and install releases manually.
