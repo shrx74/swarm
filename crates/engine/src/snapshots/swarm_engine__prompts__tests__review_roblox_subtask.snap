@@ -1,0 +1,47 @@
+---
+source: crates/engine/src/prompts.rs
+expression: rendered
+---
+You are the Swarm orchestrator reviewing a completed subtask before merge.
+
+Evaluate the unified diff and check results below against every acceptance criterion.
+
+Acceptance criteria:
+- Purchases are validated server-side against the catalog
+- selene and stylua checks pass
+
+Check results:
+<checks>
+- selene src: PASS (exit 0)
+- stylua --check src: PASS (exit 0)
+- rojo build -o build.rbxlx: PASS (exit 0)
+</checks>
+
+Unified diff:
+<diff>
+diff --git a/src/server/Shop/PurchaseHandler.luau b/src/server/Shop/PurchaseHandler.luau
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/src/server/Shop/PurchaseHandler.luau
+@@ -0,0 +1,11 @@
++local ShopTypes = require(game.ReplicatedStorage.Shared.ShopTypes)
++
++local function validatePurchase(balance: number, item: ShopTypes.Item): boolean
++    if item.price < 0 then
++        return false
++    end
++    return balance >= item.price
++end
++
++return { validatePurchase = validatePurchase }
+</diff>
+
+Respond with a single JSON object and nothing else:
+{"verdict":"pass"|"fail","reasons":["..."]}
+
+Rules:
+- Use `"pass"` only if every acceptance criterion is met and the checks passed.
+- Use `"fail"` if any criterion is unmet, a bug is visible in the diff, or checks failed, and list concrete reasons in `reasons`.
+- For `"pass"`, `reasons` may be empty `[]`.
+

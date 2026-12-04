@@ -1,0 +1,142 @@
+---
+source: crates/engine/src/prompts.rs
+expression: rendered
+---
+You are the Swarm orchestrator. Produce a JSON plan for the user task below.
+
+Project profile: roblox
+Project checks:
+- selene src
+- stylua --check src
+- rojo build -o build.rbxlx
+
+Rules:
+- Respond with a single JSON object matching the schema below and nothing else.
+- `owns` and `reads` must be repo-relative globs using forward slashes (no absolute paths, no `..`, no `.git`).
+- Independent subtasks (those with no dependency path between them) must not have overlapping `owns`.
+- If multiple subtasks share a contract or types file, give that file its own subtask first and list it in `depends_on` for the subtasks that use it.
+- Every subtask in a `multi` plan must have at least one entry in `owns` and at least one verifiable item in `acceptance`.
+- Include at most 64 subtasks.
+- Write each subtask `prompt` as standalone instructions so a worker can complete it without seeing the rest of the plan.
+
+JSON Schema:
+```json
+{
+  "$defs": {
+    "PlanKind": {
+      "description": "Whether a plan is a single simple task or a multi-subtask breakdown.",
+      "oneOf": [
+        {
+          "const": "simple",
+          "description": "One subtask; runs checks without an AI review step.",
+          "type": "string"
+        },
+        {
+          "const": "multi",
+          "description": "Structured breakdown with explicit ownership, dependencies, and acceptance checks.",
+          "type": "string"
+        }
+      ]
+    },
+    "Subtask": {
+      "additionalProperties": false,
+      "description": "One unit of work inside a [`Plan`].",
+      "properties": {
+        "acceptance": {
+          "description": "Verifiable acceptance criteria checked during review.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "default": [],
+          "description": "Ids of subtasks in this plan that must merge before this one starts.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "Short identifier unique within the plan (`^[a-z0-9][a-z0-9_-]{0,31}$`).",
+          "type": "string"
+        },
+        "owns": {
+          "description": "Repo-relative paths or globs the subtask is allowed to modify.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "preferred_agent": {
+          "default": null,
+          "description": "Preferred agent name, or `None` when any agent may run it (`\"any\"` or omitted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "description": "Full standalone instructions for the worker agent.",
+          "type": "string"
+        },
+        "reads": {
+          "default": [],
+          "description": "Repo-relative paths or globs the subtask reads for context.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "resources": {
+          "default": [],
+          "description": "Named exclusive resources (for example `\"studio\"`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Short human-readable summary of the subtask.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "prompt",
+        "owns",
+        "acceptance"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Structured output returned by the orchestrator.",
+  "properties": {
+    "kind": {
+      "$ref": "#/$defs/PlanKind",
+      "description": "Whether the task is simple or multi-part."
+    },
+    "subtasks": {
+      "description": "Ordered list of subtasks to execute.",
+      "items": {
+        "$ref": "#/$defs/Subtask"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "kind",
+    "subtasks"
+  ],
+  "title": "Plan",
+  "type": "object"
+}
+```
+
+<task>
+Add a shop with server validation
+</task>
+
