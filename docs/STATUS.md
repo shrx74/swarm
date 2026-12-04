@@ -39,6 +39,13 @@ _Last updated: 2026-12-04_
   checks and merge in order (the second rebases onto the first), linear history, worktrees and
   branches gone; failing checks leave `main` untouched and keep the output on the task.
 - **M3.1** Lock manager: path-glob + named-resource acquire/release with conflict detail.
+- **M3.2** `engine::schedule::pick`: pure, in queue order; lock manager decides overlap; a
+  blocked task does not block later ones; preferred agent; deterministic agent choice.
+- **M3.4** Usage per run in `run_usage` (migration 5), recorded by dispatch from the final
+  event; per-agent totals; `swarm-cli agent usage [--json]` (cost labelled as an estimate).
+- **M4.3** `swarm_core::Plan` + `plan_json_schema()` + `parse_plan()`: rejects unknown
+  fields and reports every problem at once (ids, deps, cycles, paths, empty owns/acceptance,
+  identical owns between independent subtasks); at most 64 subtasks.
 
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.

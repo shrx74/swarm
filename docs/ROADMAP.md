@@ -47,9 +47,13 @@ Legend: [x] done · [ ] open
 
 ## M3 — Parallel
 - [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
-- [ ] M3.2 Scheduler: idle agent + ready task + no lock overlap
-- [ ] M3.3 Per-account concurrency cap (default 1)
-- [ ] M3.4 Record usage/cost per run; prefer the agent with the most headroom
+- [x] M3.2 Scheduler: idle agent + ready task + no lock overlap (pure `engine::schedule::pick`; not
+  wired into a run loop yet)
+- [ ] M3.3 Per-account concurrency cap (default 1). `pick` takes the cap but only assigns `Idle`
+  agents, so a `Busy` agent under its cap gets nothing; fix that here. Cap is per account, not
+  per agent.
+- [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
+- [ ] M3.4b Prefer the agent with the most headroom in `pick` (uses M3.4 totals / `agy usage`)
 - [ ] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent
 - [ ] M3.6 `swarm-cli watch`: live board of all tasks and agents
 - [ ] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
@@ -57,7 +61,10 @@ Legend: [x] done · [ ] open
 ## M4 — Orchestrator
 - [ ] M4.1 Pick the orchestrator agent (setting, default a Claude)
 - [ ] M4.2 Cheap triage: one-word `simple | multi`; `!quick` / `!plan` overrides
-- [ ] M4.3 Plan JSON schema (`schemars`) + structured output per provider; re-ask once on invalid
+- [x] M4.3 Plan type, JSON schema (`schemars`) and validation (`swarm_core::parse_plan`)
+- [ ] M4.3b Structured-output call per provider + re-ask once on invalid. Check the generated
+  schema against each CLI's rules (Codex `--output-schema` strict mode wants every property
+  required and `additionalProperties: false`; optional fields may need `null` unions).
 - [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
 - [ ] M4.5 Review step for planned tasks: diff vs acceptance list
 - [ ] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
