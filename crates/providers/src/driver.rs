@@ -125,7 +125,7 @@ pub async fn run(
     let process_task = tokio::spawn(process::run(spec, line_tx, cancel));
 
     let mut tracker = Tracker::new(events, request.resume.clone());
-    let mut parser = provider.parser();
+    let mut parser = provider.parser(&request);
     while let Some(line) = line_rx.recv().await {
         for event in parser.line(&line) {
             tracker.observe(event).await;

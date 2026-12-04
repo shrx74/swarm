@@ -87,8 +87,9 @@ pub trait Provider: Send + Sync {
     /// How to invoke the CLI for `request` (new run or resume).
     fn run(&self, request: &RunRequest) -> Invocation;
 
-    /// A fresh parser for one run's output.
-    fn parser(&self) -> Box<dyn EventParser>;
+    /// A fresh parser for one run's output (it may need to know what was requested, e.g.
+    /// whether structured output is expected).
+    fn parser(&self, request: &RunRequest) -> Box<dyn EventParser>;
 
     /// If `event` means "usage limit hit", when the limit resets (if known).
     fn detect_rate_limit(&self, event: &AgentEvent) -> Option<Option<Timestamp>> {

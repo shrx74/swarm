@@ -7,10 +7,12 @@
 //! - [`AgentEvent`] / [`Usage`]: provider output, normalised.
 #![forbid(unsafe_code)]
 
+pub mod claude;
 pub mod driver;
 pub mod event;
 pub mod provider;
 
+pub use claude::ClaudeProvider;
 pub use driver::{AgentContext, ProviderError, RunSummary};
 pub use event::{AgentEvent, RunStatus, Usage};
 pub use provider::{EventParser, Invocation, LoginStatus, Provider, RunRequest};

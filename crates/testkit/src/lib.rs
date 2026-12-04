@@ -112,7 +112,7 @@ impl Provider for FakeProvider {
         }
     }
 
-    fn parser(&self) -> Box<dyn EventParser> {
+    fn parser(&self, _request: &RunRequest) -> Box<dyn EventParser> {
         Box::new(FakeParser::default())
     }
 }
