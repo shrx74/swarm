@@ -107,6 +107,12 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Show per-agent token totals and estimated cost.
+    Usage {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Sign an agent in, in this terminal.
     Login {
         /// Agent id.
@@ -188,6 +194,7 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                 agent::add(&mut cli, opts, &mut out)?;
             }
             AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
+            AgentCommand::Usage { json } => agent::usage(&cli, json, &mut out)?,
             AgentCommand::Status { id, json } => {
                 runtime.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
             }

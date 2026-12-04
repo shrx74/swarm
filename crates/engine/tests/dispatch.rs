@@ -16,7 +16,7 @@ use swarm_git::Worktrees;
 use swarm_platform::process::{self, ProcessSpec};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
-use swarm_store::Store;
+use swarm_store::{Store, UsageRecord};
 use swarm_testkit::FakeProvider;
 use tokio_util::sync::CancellationToken;
 
@@ -103,6 +103,8 @@ async fn dispatch_runs_in_a_worktree_and_logs_the_prompt() {
         "working",
         "--write",
         "note.txt=hello",
+        "--usage",
+        "123,45",
     ]);
     let app = AppDirs::new(tmp.0.join("Project Swarm"), &tmp.0.join("pretend temp")).unwrap();
     let id = AgentId::new("fake-1").unwrap();
@@ -150,6 +152,20 @@ async fn dispatch_runs_in_a_worktree_and_logs_the_prompt() {
     assert!(kinds.contains(&"unlock"), "{kinds:?}");
     assert!(kinds.contains(&"diff"), "{kinds:?}");
     assert!(kinds.contains(&"commit"), "{kinds:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "usage" && e.message.contains("recorded"))
+    );
+    assert_eq!(
+        store.usage_for_task(first.id).unwrap(),
+        [UsageRecord {
+            input_tokens: Some(123),
+            output_tokens: Some(45),
+            ..UsageRecord::default()
+        }]
+    );
+    assert_eq!(store.agent_usage_totals(&id).unwrap().runs, 1);
     assert!(
         events
             .iter()
@@ -507,13 +523,18 @@ async fn a_cancel_request_from_another_process_kills_the_run() {
 }
 
 #[tokio::test]
-async fn a_successful_run_keeps_no_failure_output() {
+async fn a_successful_run_with_invalid_usage_keeps_its_state_and_no_failure_output() {
     let tmp = Temp::new("ok output");
     let repo = repo_with_commit(&tmp).await;
     let mut store = Store::open(&tmp.0.join("swarm.db")).unwrap();
     let task = store.add_task("quick").unwrap();
     let exe = swarm_testkit::fake_agent_exe().unwrap();
-    let provider = FakeProvider::new(exe.to_string_lossy().into_owned()).with_args(["--say", "ok"]);
+    let provider = FakeProvider::new(exe.to_string_lossy().into_owned()).with_args([
+        "--say",
+        "ok",
+        "--usage",
+        "9223372036854775808,0",
+    ]);
     let app = AppDirs::new(tmp.0.join("Project Swarm"), &tmp.0.join("pretend temp")).unwrap();
     let id = AgentId::new("fake-1").unwrap();
     let profile = app.ensure_profile(&id, provider.kind).unwrap();
@@ -536,4 +557,12 @@ async fn a_successful_run_keeps_no_failure_output() {
     .unwrap();
     assert_eq!(done.state, TaskState::Reviewing);
     assert_eq!(store.task_output(task.id).unwrap(), None);
+    assert!(store.usage_for_task(task.id).unwrap().is_empty());
+    assert!(
+        store
+            .events_for_task(task.id)
+            .unwrap()
+            .iter()
+            .any(|e| { e.kind == "warning" && e.message.contains("could not record usage") })
+    );
 }

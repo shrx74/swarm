@@ -15,7 +15,7 @@ use swarm_core::{AgentId, TaskId, TaskState};
 use swarm_git::{CommitOutcome, Worktree, Worktrees, changed_paths, commit_all};
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{AgentEvent, Provider, RunRequest, RunStatus};
-use swarm_store::{Store, StoreError, TaskRun};
+use swarm_store::{Store, StoreError, TaskRun, UsageRecord};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -163,6 +163,25 @@ pub async fn dispatch_one(
         Some(agent.id),
         &finish_message(&summary.status, summary.final_text.as_deref()),
     )?;
+    if let Some(usage) = events
+        .last()
+        .filter(|event| event.is_finished())
+        .and_then(|event| agent.provider.usage(event))
+        .filter(|usage| !usage.is_empty())
+    {
+        let usage = UsageRecord {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cost_usd_micros: usage.cost_usd_micros,
+        };
+        let (kind, message) = match store.record_usage(id, agent.id, &usage) {
+            Ok(()) => ("usage", "usage was recorded".to_owned()),
+            Err(err) => ("warning", format!("could not record usage: {err}")),
+        };
+        // Usage and its log entry must never block the task's state transition.
+        let _ = store.add_event(kind, Some(id), Some(agent.id), &message);
+    }
 
     if !matches!(summary.status, RunStatus::Success) {
         let output = cancel::failure_output(&events, summary.final_text.as_deref());
