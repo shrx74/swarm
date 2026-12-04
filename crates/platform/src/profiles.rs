@@ -6,10 +6,13 @@
 //! files inside, except its own marker file `.swarm-profile.json`.
 //!
 //! The data folder is, in order: `SWARM_HOME` if set, else the per-user local data folder
-//! (`%LOCALAPPDATA%\Project Swarm` on Windows, `~/Library/Application Support/Project Swarm` on
-//! macOS, `$XDG_DATA_HOME/project-swarm` or `~/.local/share/project-swarm` on Linux). It is never
-//! allowed inside the temp folder: Codex refuses to work there and temp folders get cleaned.
+//! (`%LOCALAPPDATA%\Swarm` on Windows, `~/Library/Application Support/Swarm` on macOS,
+//! `$XDG_DATA_HOME/swarm` or `~/.local/share/swarm` on Linux). On first start without an
+//! override, an existing legacy folder (`Project Swarm` / `project-swarm`) is renamed into the
+//! new location when possible — see [`resolve_data_root`]. It is never allowed inside the temp
+//! folder: Codex refuses to work there and temp folders get cleaned.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,11 +21,80 @@ use swarm_core::{AgentId, ProviderKind};
 /// Environment variable that overrides the data folder.
 pub const SWARM_HOME_VAR: &str = "SWARM_HOME";
 
+/// Current default data-folder leaf name (Windows / macOS).
+#[cfg(any(windows, target_os = "macos"))]
+pub const DATA_DIR_NAME: &str = "Swarm";
+
+/// Current default data-folder leaf name (Linux / other Unix).
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const DATA_DIR_NAME: &str = "swarm";
+
+/// Pre-M7.2 data-folder leaf name (Windows / macOS).
+#[cfg(any(windows, target_os = "macos"))]
+pub const LEGACY_DATA_DIR_NAME: &str = "Project Swarm";
+
+/// Pre-M7.2 data-folder leaf name (Linux / other Unix).
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const LEGACY_DATA_DIR_NAME: &str = "project-swarm";
+
 /// Name of Swarm's own marker file inside each profile folder.
 pub const MARKER_FILE: &str = ".swarm-profile.json";
 
 /// Current version of the marker file format.
 pub const MARKER_VERSION: u32 = 1;
+
+/// One-time notice from resolving / migrating the data folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataDirNotice {
+    /// Renamed the legacy folder onto the new default path.
+    Migrated {
+        /// Legacy path that was renamed away.
+        from: PathBuf,
+        /// New path now in use.
+        to: PathBuf,
+    },
+    /// Rename failed; Swarm keeps using the legacy folder.
+    MigrationFailed {
+        /// Legacy path still in use.
+        from: PathBuf,
+        /// Intended new path.
+        to: PathBuf,
+        /// Underlying rename error.
+        error: String,
+    },
+    /// Both folders exist; Swarm uses the new one and leaves the old alone.
+    LegacyStillPresent {
+        /// Legacy path still on disk.
+        legacy: PathBuf,
+        /// Path Swarm is using.
+        current: PathBuf,
+    },
+}
+
+impl fmt::Display for DataDirNotice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Migrated { from, to } => write!(
+                f,
+                "moved data folder from {} to {}",
+                from.display(),
+                to.display()
+            ),
+            Self::MigrationFailed { from, to, error } => write!(
+                f,
+                "could not move data folder from {} to {} ({error}); still using the old location. Close any programs using files there, then move the folder by hand (or set {SWARM_HOME_VAR})",
+                from.display(),
+                to.display()
+            ),
+            Self::LegacyStillPresent { legacy, current } => write!(
+                f,
+                "using {} (new default); legacy data folder {} is still present and was not touched — delete it by hand if you no longer need it",
+                current.display(),
+                legacy.display()
+            ),
+        }
+    }
+}
 
 /// Errors locating or managing data and profile folders.
 #[derive(Debug, thiserror::Error)]
@@ -101,17 +173,35 @@ pub struct AppDirs {
 }
 
 impl AppDirs {
-    /// Locate the data folder from `SWARM_HOME` or the OS default, and check it is not in temp.
+    /// Locate the data folder from `SWARM_HOME` or the OS default, migrating a legacy folder
+    /// when needed, and check it is not in temp. Notices are printed to stderr.
     pub fn from_env() -> Result<Self, ProfileError> {
-        let root = match std::env::var_os(SWARM_HOME_VAR).filter(|v| !v.is_empty()) {
-            Some(custom) => PathBuf::from(custom),
-            None => default_root().ok_or(ProfileError::NoDataDir)?,
+        let (dirs, notices) = Self::from_env_with_notices()?;
+        for notice in notices {
+            eprintln!("swarm: {notice}");
+        }
+        Ok(dirs)
+    }
+
+    /// Like [`Self::from_env`], but returns migration notices instead of printing them.
+    pub fn from_env_with_notices() -> Result<(Self, Vec<DataDirNotice>), ProfileError> {
+        let override_dir = std::env::var_os(SWARM_HOME_VAR)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let (root, notices) = if let Some(custom) = override_dir.as_deref() {
+            (custom.to_path_buf(), Vec::new())
+        } else {
+            let preferred = default_root().ok_or(ProfileError::NoDataDir)?;
+            let legacy = legacy_root().ok_or(ProfileError::NoDataDir)?;
+            resolve_data_root(&preferred, &legacy, None, rename_dir)
         };
-        Self::new(root, &std::env::temp_dir())
+        let dirs = Self::new(root, &std::env::temp_dir())?;
+        Ok((dirs, notices))
     }
 
     /// Use `root` as the data folder. `temp` is the temp folder it must not be inside (a
-    /// parameter so tests can use their own temp folders).
+    /// parameter so tests can use their own temp folders). Skips legacy migration — callers that
+    /// pass `--data-dir` or a test root already chose the path.
     pub fn new(root: PathBuf, temp: &Path) -> Result<Self, ProfileError> {
         if !root.is_absolute() {
             return Err(ProfileError::NotAbsolute(root));
@@ -278,13 +368,70 @@ impl AppDirs {
 }
 
 fn default_root() -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?;
-    let name = if cfg!(any(windows, target_os = "macos")) {
-        "Project Swarm"
-    } else {
-        "project-swarm"
-    };
-    Some(base.join(name))
+    Some(dirs::data_local_dir()?.join(DATA_DIR_NAME))
+}
+
+fn legacy_root() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join(LEGACY_DATA_DIR_NAME))
+}
+
+/// Pick the data-folder path, optionally renaming a legacy folder onto the new default.
+///
+/// - `override_dir` set (`SWARM_HOME` / `--data-dir`) → use it; no migration.
+/// - only `preferred` exists (or neither) → use `preferred`.
+/// - only `legacy` exists → try `rename_fn(legacy, preferred)`; on failure keep `legacy`.
+/// - both exist → use `preferred` and warn that `legacy` is still there.
+/// - rename-only migration: never copy, never delete, never merge two folders.
+///
+/// `rename_fn` is injectable so tests can force a rename failure without holding real locks.
+pub fn resolve_data_root(
+    preferred: &Path,
+    legacy: &Path,
+    override_dir: Option<&Path>,
+    rename_fn: fn(&Path, &Path) -> std::io::Result<()>,
+) -> (PathBuf, Vec<DataDirNotice>) {
+    if let Some(custom) = override_dir {
+        return (custom.to_path_buf(), Vec::new());
+    }
+
+    let preferred_exists = preferred.exists();
+    let legacy_exists = legacy.exists();
+
+    if preferred_exists && legacy_exists {
+        return (
+            preferred.to_path_buf(),
+            vec![DataDirNotice::LegacyStillPresent {
+                legacy: legacy.to_path_buf(),
+                current: preferred.to_path_buf(),
+            }],
+        );
+    }
+
+    if preferred_exists || !legacy_exists {
+        return (preferred.to_path_buf(), Vec::new());
+    }
+
+    match rename_fn(legacy, preferred) {
+        Ok(()) => (
+            preferred.to_path_buf(),
+            vec![DataDirNotice::Migrated {
+                from: legacy.to_path_buf(),
+                to: preferred.to_path_buf(),
+            }],
+        ),
+        Err(error) => (
+            legacy.to_path_buf(),
+            vec![DataDirNotice::MigrationFailed {
+                from: legacy.to_path_buf(),
+                to: preferred.to_path_buf(),
+                error: error.to_string(),
+            }],
+        ),
+    }
+}
+
+fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 /// Absolute path without `\\?\` and with `.`/`..` resolved where the folder exists. Missing
@@ -351,6 +498,8 @@ fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
 
     #[test]
@@ -373,8 +522,154 @@ mod tests {
     #[test]
     fn default_root_is_named_for_the_platform() {
         if let Some(root) = default_root() {
-            let name = root.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(name == "Project Swarm" || name == "project-swarm", "{name}");
+            let name = root
+                .file_name()
+                .expect("leaf")
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(name, DATA_DIR_NAME, "{name}");
         }
+        if let Some(root) = legacy_root() {
+            let name = root
+                .file_name()
+                .expect("leaf")
+                .to_string_lossy()
+                .into_owned();
+            assert_eq!(name, LEGACY_DATA_DIR_NAME, "{name}");
+        }
+    }
+
+    fn temp_pair(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir()
+            .join("swarm-data-dir-tests")
+            .join(format!(
+                "{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let preferred = base.join("Swarm");
+        let legacy = base.join("Project Swarm");
+        (base, preferred, legacy)
+    }
+
+    fn ok_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn fail_rename(_from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "simulated rename failure",
+        ))
+    }
+
+    #[test]
+    fn resolve_new_only_uses_preferred() {
+        let (_base, preferred, legacy) = temp_pair("new-only");
+        std::fs::create_dir_all(&preferred).unwrap();
+        std::fs::write(preferred.join("marker.txt"), b"ok").unwrap();
+        let (root, notices) = resolve_data_root(&preferred, &legacy, None, ok_rename);
+        assert_eq!(root, preferred);
+        assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn resolve_neither_uses_preferred() {
+        let (_base, preferred, legacy) = temp_pair("neither");
+        let (root, notices) = resolve_data_root(&preferred, &legacy, None, ok_rename);
+        assert_eq!(root, preferred);
+        assert!(notices.is_empty());
+        assert!(!preferred.exists());
+    }
+
+    #[test]
+    fn resolve_old_only_renames_to_new() {
+        let (_base, preferred, legacy) = temp_pair("old-only");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("db.sqlite"), b"data").unwrap();
+        let profiles = legacy.join("profiles").join("claude-1");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(profiles.join("login.json"), b"{}").unwrap();
+
+        let (root, notices) = resolve_data_root(&preferred, &legacy, None, ok_rename);
+        assert_eq!(root, preferred);
+        assert_eq!(
+            notices,
+            vec![DataDirNotice::Migrated {
+                from: legacy.clone(),
+                to: preferred.clone(),
+            }]
+        );
+        assert!(preferred.join("db.sqlite").is_file());
+        assert!(
+            preferred
+                .join("profiles")
+                .join("claude-1")
+                .join("login.json")
+                .is_file()
+        );
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn resolve_both_uses_new_and_warns() {
+        let (_base, preferred, legacy) = temp_pair("both");
+        std::fs::create_dir_all(&preferred).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(preferred.join("new.txt"), b"n").unwrap();
+        std::fs::write(legacy.join("old.txt"), b"o").unwrap();
+
+        let (root, notices) = resolve_data_root(&preferred, &legacy, None, ok_rename);
+        assert_eq!(root, preferred);
+        assert_eq!(
+            notices,
+            vec![DataDirNotice::LegacyStillPresent {
+                legacy: legacy.clone(),
+                current: preferred.clone(),
+            }]
+        );
+        assert!(legacy.join("old.txt").is_file());
+        assert!(preferred.join("new.txt").is_file());
+    }
+
+    #[test]
+    fn resolve_override_skips_migration() {
+        let (base, preferred, legacy) = temp_pair("override");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep.txt"), b"k").unwrap();
+        let custom = base.join("custom-home");
+        std::fs::create_dir_all(&custom).unwrap();
+
+        let (root, notices) = resolve_data_root(&preferred, &legacy, Some(&custom), ok_rename);
+        assert_eq!(root, custom);
+        assert!(notices.is_empty());
+        assert!(legacy.join("keep.txt").is_file());
+        assert!(!preferred.exists());
+    }
+
+    #[test]
+    fn resolve_rename_failure_keeps_legacy() {
+        let (_base, preferred, legacy) = temp_pair("rename-fail");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("db.sqlite"), b"data").unwrap();
+
+        let (root, notices) = resolve_data_root(&preferred, &legacy, None, fail_rename);
+        assert_eq!(root, legacy);
+        assert_eq!(notices.len(), 1);
+        match notices.first() {
+            Some(DataDirNotice::MigrationFailed { from, to, error }) => {
+                assert_eq!(from, &legacy);
+                assert_eq!(to, &preferred);
+                assert!(error.contains("simulated"), "{error}");
+            }
+            other => panic!("expected MigrationFailed, got {other:?}"),
+        }
+        assert!(legacy.join("db.sqlite").is_file());
+        assert!(!preferred.exists());
     }
 }

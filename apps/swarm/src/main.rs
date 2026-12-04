@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use clap::Parser;
 use swarm_core::ProviderKind;
-use swarm_platform::profiles::AppDirs;
+use swarm_platform::profiles::{AppDirs, DataDirNotice};
 use swarm_providers::{
     AntigravityProvider, ClaudeProvider, CodexProvider, CursorProvider, Provider,
 };
@@ -40,15 +40,20 @@ fn real_providers() -> ProviderFactory {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let app = match args.data_dir {
+    let (app, notices) = match args.data_dir {
         Some(dir) => {
             let dir = std::path::absolute(&dir)
                 .with_context(|| format!("invalid data folder {dir:?}"))?;
-            AppDirs::new(dir, &std::env::temp_dir())?
+            (AppDirs::new(dir, &std::env::temp_dir())?, Vec::new())
         }
-        None => AppDirs::from_env()?,
+        None => AppDirs::from_env_with_notices()?,
     };
-    swarm_ui::run(app.root().to_path_buf(), real_providers())
+    let notice_text: Vec<String> = notices.into_iter().map(format_notice).collect();
+    swarm_ui::run(app.root().to_path_buf(), real_providers(), notice_text)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
+}
+
+fn format_notice(notice: DataDirNotice) -> String {
+    format!("swarm: {notice}")
 }

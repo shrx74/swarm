@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod fs;
+pub mod open_url;
 pub mod process;
 pub mod profiles;
 pub mod program;

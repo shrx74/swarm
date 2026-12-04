@@ -55,7 +55,11 @@ pub enum UiError {
 
 /// Open the Swarm window. Engine work runs on a background thread; this returns when the window
 /// closes (after a bounded engine shutdown).
-pub fn run(data_dir: PathBuf, providers: ProviderFactory) -> Result<(), UiError> {
+pub fn run(
+    data_dir: PathBuf,
+    providers: ProviderFactory,
+    startup_notices: Vec<String>,
+) -> Result<(), UiError> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -70,7 +74,8 @@ pub fn run(data_dir: PathBuf, providers: ProviderFactory) -> Result<(), UiError>
             let ctx = cc.egui_ctx.clone();
             let waker = Box::new(move || ctx.request_repaint());
             match EngineService::start(data_dir, waker, providers) {
-                Ok(engine) => Ok(Box::new(SwarmApp::new(engine)) as Box<dyn eframe::App>),
+                Ok(engine) => Ok(Box::new(SwarmApp::new(engine, startup_notices.clone()))
+                    as Box<dyn eframe::App>),
                 Err(e) => Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
             }
         }),
@@ -100,6 +105,8 @@ struct SwarmApp {
     agent_output: BTreeMap<String, Vec<EventRow>>,
     task_input: String,
     last_error: Option<String>,
+    startup_notices: Vec<String>,
+    update_offer: Option<(String, String)>,
     focus_task_input: bool,
     selected_task: Option<TaskId>,
     event_kind_filter: Option<String>,
@@ -114,7 +121,7 @@ struct SwarmApp {
 }
 
 impl SwarmApp {
-    fn new(engine: EngineHandle) -> Self {
+    fn new(engine: EngineHandle, startup_notices: Vec<String>) -> Self {
         Self {
             engine: Some(engine),
             agents: Vec::new(),
@@ -123,6 +130,8 @@ impl SwarmApp {
             agent_output: BTreeMap::new(),
             task_input: String::new(),
             last_error: None,
+            startup_notices,
+            update_offer: None,
             focus_task_input: true,
             selected_task: None,
             event_kind_filter: None,
@@ -180,6 +189,9 @@ impl SwarmApp {
                 }
                 Event::PreviewAvailable { rojo } => {
                     self.preview_panel.apply_preview_available(rojo);
+                }
+                Event::UpdateAvailable { version, url } => {
+                    self.update_offer = Some((version, url));
                 }
                 Event::Error(message) => {
                     self.last_error = Some(message);
@@ -279,6 +291,46 @@ impl SwarmApp {
             });
         });
     }
+
+    fn show_notice_banner(&mut self, ui: &mut egui::Ui) {
+        if self.startup_notices.is_empty() {
+            return;
+        }
+        egui::Panel::top("notice_banner").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for notice in &self.startup_notices {
+                    ui.colored_label(egui::Color32::from_rgb(220, 190, 90), notice);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Dismiss").clicked() {
+                        self.startup_notices.clear();
+                    }
+                });
+            });
+        });
+    }
+
+    fn show_update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some((version, url)) = self.update_offer.clone() else {
+            return;
+        };
+        egui::Panel::top("update_banner").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(90, 170, 220),
+                    format!("New version available: {version}"),
+                );
+                if ui.button("Open release page").clicked() {
+                    self.send_command(Command::OpenUrl { url: url.clone() });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Dismiss").clicked() {
+                        self.update_offer = None;
+                    }
+                });
+            });
+        });
+    }
 }
 
 impl eframe::App for SwarmApp {
@@ -290,6 +342,8 @@ impl eframe::App for SwarmApp {
         self.drain_events();
 
         self.show_error_banner(ui);
+        self.show_notice_banner(ui);
+        self.show_update_banner(ui);
         if let Some(command) = run_bar::show_run_bar(ui, &mut self.run_bar) {
             self.send_command(command);
         }

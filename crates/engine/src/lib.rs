@@ -17,6 +17,7 @@ pub mod review;
 pub mod runner;
 pub mod schedule;
 pub mod service;
+pub mod update;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
@@ -51,6 +52,7 @@ pub use service::{
     RUNNER_IDLE_POLL, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError,
     Snapshot, TaskRow,
 };
+pub use update::{AvailableUpdate, check_for_update, is_newer_stable};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;

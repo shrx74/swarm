@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use swarm_core::{AgentId, ProviderKind, TaskId, TaskState};
+use swarm_platform::open_url;
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{LoginIsolation, LoginStatus, Provider};
@@ -25,6 +26,7 @@ use crate::preview::{
     start_managed, stop_managed,
 };
 use crate::runner::{Runner, RunnerAgent, RunnerConfig};
+use crate::update;
 
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -154,6 +156,11 @@ pub enum Command {
     StopPreview {
         /// Task whose preview should stop.
         task: TaskId,
+    },
+    /// Open an external URL through the platform opener.
+    OpenUrl {
+        /// URL to open.
+        url: String,
     },
     /// Stop the background thread.
     Shutdown,
@@ -352,6 +359,13 @@ pub enum Event {
         /// `true` when the profile's checks include a `rojo` program.
         rojo: bool,
     },
+    /// New stable app version available.
+    UpdateAvailable {
+        /// Latest release version.
+        version: String,
+        /// Release page URL.
+        url: String,
+    },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -515,6 +529,9 @@ fn engine_thread(
     let mut login_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
+    }
+    if !cfg!(test) {
+        start_update_check(&runtime, &event_tx, &waker);
     }
 
     loop {
@@ -731,6 +748,14 @@ fn engine_thread(
                     }
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::OpenUrl { url }) => match runtime.block_on(open_url::open_url(&url)) {
+                Ok(()) => {}
+                Err(error) => emit(
+                    &event_tx,
+                    &waker,
+                    Event::Error(format!("could not open URL: {error}")),
+                ),
             },
             Ok(Command::LoadDiff { task }) => match store.as_ref() {
                 Some(store) => load_diff(
@@ -2140,6 +2165,29 @@ fn agent_output_from_store(store: &Store) -> Result<BTreeMap<String, Vec<EventRo
         }
     }
     Ok(by_agent)
+}
+
+fn start_update_check(
+    runtime: &tokio::runtime::Runtime,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let event_tx = event_tx.clone();
+    let waker = Arc::clone(waker);
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let repository = env!("CARGO_PKG_REPOSITORY").to_owned();
+    runtime.spawn(async move {
+        if let Some(update) = update::check_for_update(&current_version, &repository).await
+            && event_tx
+                .send(Event::UpdateAvailable {
+                    version: update.version,
+                    url: update.url,
+                })
+                .is_ok()
+        {
+            (waker.as_ref())();
+        }
+    });
 }
 
 fn emit(event_tx: &Sender<Event>, waker: &Arc<dyn Fn() + Send + Sync>, event: Event) {
