@@ -239,6 +239,8 @@ pub struct AgentRow {
     pub cache_read_tokens: u64,
     /// Estimated cost in millionths of a US dollar.
     pub cost_usd_micros: u64,
+    /// When a recorded usage rate limit expires (Unix ms), if currently limited.
+    pub rate_limited_until_ms: Option<u64>,
 }
 
 impl From<&BoardAgent> for AgentRow {
@@ -255,6 +257,7 @@ impl From<&BoardAgent> for AgentRow {
             output_tokens: a.usage.output_tokens,
             cache_read_tokens: a.usage.cache_read_tokens,
             cost_usd_micros: a.usage.cost_usd_micros,
+            rate_limited_until_ms: None,
         }
     }
 }
@@ -276,6 +279,16 @@ pub struct TaskRow {
     pub branch: Option<String>,
     /// Whether the recorded worktree folder still exists on disk.
     pub has_worktree: bool,
+    /// Parent task id when this task is a planned subtask.
+    pub parent_id: Option<TaskId>,
+    /// Short subtask title from the plan, when this task is a planned subtask.
+    pub subtask_title: Option<String>,
+    /// Sibling subtask ids that must merge before this subtask starts.
+    pub depends_on: Vec<TaskId>,
+    /// Repo-relative paths or globs owned by this subtask.
+    pub owns: Vec<String>,
+    /// Named exclusive resources (for example `"studio"`) required by this subtask.
+    pub resources: Vec<String>,
 }
 
 impl From<&BoardTask> for TaskRow {
@@ -288,6 +301,11 @@ impl From<&BoardTask> for TaskRow {
             agent_id: t.agent_id.as_ref().map(|id| id.as_str().to_owned()),
             branch: t.branch.clone(),
             has_worktree: false,
+            parent_id: None,
+            subtask_title: None,
+            depends_on: Vec::new(),
+            owns: Vec::new(),
+            resources: Vec::new(),
         }
     }
 }
@@ -2612,12 +2630,32 @@ fn build_snapshot(store: &Store) -> Result<Snapshot, String> {
         .board_snapshot(SNAPSHOT_EVENT_LIMIT)
         .map_err(|e| e.to_string())?;
     let mut snapshot = Snapshot::from(&board);
+    let now = Timestamp::now();
+    for agent in &mut snapshot.agents {
+        if let Ok(id) = AgentId::new(agent.id.clone()) {
+            agent.rate_limited_until_ms = match store.rate_limit(&id, now) {
+                Ok(limit) => limit.map(|r| r.until.0),
+                Err(err) => return Err(err.to_string()),
+            };
+        }
+    }
     for task in &mut snapshot.tasks {
         task.has_worktree = match store.task_run(task.id) {
             Ok(Some(run)) => run.worktree.is_dir(),
             Ok(None) => false,
             Err(err) => return Err(err.to_string()),
         };
+        match store.subtask_spec(task.id) {
+            Ok(Some(spec)) => {
+                task.parent_id = Some(spec.parent);
+                task.subtask_title = Some(spec.title);
+                task.depends_on = spec.depends_on;
+                task.owns = spec.owns;
+                task.resources = spec.resources;
+            }
+            Ok(None) => {}
+            Err(err) => return Err(err.to_string()),
+        }
     }
     snapshot.agent_output = agent_output_from_store(store)?;
     Ok(snapshot)
@@ -4974,5 +5012,80 @@ args = ["src"]
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_snapshot_includes_rate_limit_and_subtask_metadata() {
+        let mut store = Store::open_in_memory().unwrap();
+        let agent_id = AgentId::new("claude-1").unwrap();
+        store
+            .add_agent(NewAgent::new(agent_id.clone(), ProviderKind::Claude))
+            .unwrap();
+        let now = Timestamp::now();
+        let future = Timestamp(now.0.saturating_add(600_000));
+        store
+            .record_rate_limit(
+                &agent_id,
+                Some(future),
+                now,
+                swarm_store::Backoff::default(),
+            )
+            .unwrap();
+
+        let parent = store.add_task("build shop").unwrap().id;
+        let plan = swarm_core::Plan {
+            kind: swarm_core::PlanKind::Multi,
+            subtasks: vec![
+                swarm_core::Subtask {
+                    id: "s1".into(),
+                    title: "Shared types".into(),
+                    prompt: "Add shared types".into(),
+                    owns: vec!["src/shared/Types.luau".into()],
+                    reads: vec![],
+                    resources: vec![],
+                    depends_on: vec![],
+                    preferred_agent: None,
+                    acceptance: vec!["types compile".into()],
+                },
+                swarm_core::Subtask {
+                    id: "s2".into(),
+                    title: "Shop server".into(),
+                    prompt: "Implement server shop".into(),
+                    owns: vec!["src/server/Shop/**".into()],
+                    reads: vec!["src/shared/Types.luau".into()],
+                    resources: vec!["studio".into()],
+                    depends_on: vec!["s1".into()],
+                    preferred_agent: None,
+                    acceptance: vec!["validated".into()],
+                },
+            ],
+        };
+        let child_ids = store.add_subtasks(parent, &plan).unwrap();
+
+        let snapshot = build_snapshot(&store).unwrap();
+        let agent_row = snapshot.agents.iter().find(|a| a.id == "claude-1").unwrap();
+        assert_eq!(agent_row.rate_limited_until_ms, Some(future.0));
+
+        let s1 = snapshot
+            .tasks
+            .iter()
+            .find(|t| t.id == child_ids[0])
+            .unwrap();
+        assert_eq!(s1.parent_id, Some(parent));
+        assert_eq!(s1.subtask_title.as_deref(), Some("Shared types"));
+        assert!(s1.depends_on.is_empty());
+        assert_eq!(s1.owns, vec!["src/shared/Types.luau"]);
+        assert!(s1.resources.is_empty());
+
+        let s2 = snapshot
+            .tasks
+            .iter()
+            .find(|t| t.id == child_ids[1])
+            .unwrap();
+        assert_eq!(s2.parent_id, Some(parent));
+        assert_eq!(s2.subtask_title.as_deref(), Some("Shop server"));
+        assert_eq!(s2.depends_on, vec![child_ids[0]]);
+        assert_eq!(s2.owns, vec!["src/server/Shop/**"]);
+        assert_eq!(s2.resources, vec!["studio"]);
     }
 }

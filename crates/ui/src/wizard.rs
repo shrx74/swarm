@@ -709,6 +709,7 @@ mod tests {
             output_tokens: 0,
             cache_read_tokens: 0,
             cost_usd_micros: 0,
+            rate_limited_until_ms: None,
         }
     }
 

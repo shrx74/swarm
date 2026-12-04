@@ -20,6 +20,8 @@ pub enum CentralTab {
     /// Task board (default).
     #[default]
     Board,
+    /// Live map of orchestrator, agents, tasks, dependencies, and locks.
+    LiveMap,
     /// Usage dashboard.
     Usage,
     /// Agent-lane timeline.
