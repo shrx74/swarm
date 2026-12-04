@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod effort;
 pub mod error;
 pub mod ids;
 pub mod plan;
@@ -12,6 +13,7 @@ pub mod task;
 pub mod time;
 
 pub use agent::{Agent, AgentState};
+pub use effort::{EffortTier, ParseEffortTierError};
 pub use error::CoreError;
 pub use ids::{AgentId, SessionId, SubtaskId, TaskId};
 pub use plan::{
