@@ -2,6 +2,21 @@
 
 _Last updated: 2026-12-04_
 
+## Overnight report (2026-12-04)
+
+Merge in this order, retargeting each to `main` after the one below it merges:
+#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8 and 9).
+All four passed `cargo fmt`, `cargo clippy -D warnings` (Windows and Linux target) and
+`cargo test --workspace` (last: 55 suites, 472 passed, 0 failed). Fake agents only: no live
+provider, Rojo or Studio run.
+
+- Nothing needed your decision. No agent ran out of usage.
+- Still open: M5.2b (the app's login Check blocks other commands up to 60 s), M6.3c (Preview
+  button in the app), M6.4b (conflict scan on a timer), M4.3c (read-only planning), checks that
+  fail only after the merge-queue rebase are not retried.
+- `swarm-cli task preview` refuses to start while an old `.swarm-preview.project.json` is in
+  the worktree (e.g. after a crash); delete it by hand.
+
 ## Done
 - **M0 — workspace skeleton (M0.1–M0.9 all done).** Cargo workspace (edition 2024, resolver 3) with crates `core`,
   `platform`, `git`, `providers`, `locks`, `store`, `engine`, `ui`, `testkit` and apps `swarm`,

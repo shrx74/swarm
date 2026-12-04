@@ -114,6 +114,28 @@ pub enum Command {
         /// Task id (`TaskId.0`).
         task: u64,
     },
+    /// Throw away a held attempt and queue the task again, or resubmit a failed task.
+    RequeueTask {
+        /// Task to requeue / resubmit.
+        task: TaskId,
+    },
+    /// Send a held result on to verification and merge.
+    AcceptTask {
+        /// Held task to accept.
+        task: TaskId,
+    },
+    /// Throw away the attempt and leave the task failed.
+    DiscardTask {
+        /// Held or failed task to discard.
+        task: TaskId,
+    },
+    /// Remember the repo and worktree root without starting the runner (tests / recovery).
+    SetRepo {
+        /// Main checkout of the game repo.
+        repo: PathBuf,
+        /// Folder for worktrees.
+        worktree_root: PathBuf,
+    },
     /// Stop the background thread.
     Shutdown,
 }
@@ -285,6 +307,13 @@ pub enum Event {
         /// Diff text or a clear unavailable reason.
         body: DiffBody,
     },
+    /// Result of a recover action ([`Command::RequeueTask`] / Accept / Discard).
+    TaskAction {
+        /// Task the action was about.
+        task: TaskId,
+        /// Human-readable outcome (success or why it was refused).
+        message: String,
+    },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -438,6 +467,8 @@ fn engine_thread(
     let mut active_runner: Option<ActiveRunner> = None;
     // Branch the last successfully started runner merges into; DEFAULT_DIFF_TARGET until then.
     let mut merge_target = DEFAULT_DIFF_TARGET.to_owned();
+    // Repo + worktree root from the last successful StartRunner (or SetRepo).
+    let mut runner_paths: Option<RunnerPaths> = None;
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
     }
@@ -523,6 +554,12 @@ fn engine_thread(
                 worktree_root,
             }) => match store.as_ref() {
                 Some(store) => {
+                    let paths = RunnerPaths {
+                        repo: repo.clone(),
+                        worktree_root: worktree_root
+                            .clone()
+                            .unwrap_or_else(swarm_git::default_root),
+                    };
                     let started = start_runner(
                         StartRunnerCtx {
                             store,
@@ -546,6 +583,7 @@ fn engine_thread(
                         } else {
                             target
                         };
+                        runner_paths = Some(paths);
                     }
                 }
                 None => emit(
@@ -564,6 +602,45 @@ fn engine_thread(
                     &runtime,
                     TaskId(task),
                     &merge_target,
+                    &event_tx,
+                    &waker,
+                ),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::SetRepo {
+                repo,
+                worktree_root,
+            }) => {
+                runner_paths = Some(RunnerPaths {
+                    repo,
+                    worktree_root,
+                });
+            }
+            Ok(Command::RequeueTask { task }) => match store.as_mut() {
+                Some(store) => recover_requeue(
+                    store,
+                    &runtime,
+                    runner_paths.as_ref(),
+                    task,
+                    &mut last_snapshot,
+                    &event_tx,
+                    &waker,
+                ),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::AcceptTask { task }) => match store.as_mut() {
+                Some(store) => {
+                    recover_accept(store, task, &mut last_snapshot, &event_tx, &waker);
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::DiscardTask { task }) => match store.as_mut() {
+                Some(store) => recover_discard(
+                    store,
+                    &runtime,
+                    runner_paths.as_ref(),
+                    task,
+                    &mut last_snapshot,
                     &event_tx,
                     &waker,
                 ),
@@ -589,6 +666,13 @@ fn engine_thread(
 struct ActiveRunner {
     cancel: CancellationToken,
     join: JoinHandle<Result<(), String>>,
+}
+
+/// Repo paths remembered from [`Command::StartRunner`] / [`Command::SetRepo`] for recovery.
+#[derive(Debug, Clone)]
+struct RunnerPaths {
+    repo: PathBuf,
+    worktree_root: PathBuf,
 }
 
 struct StartRunnerArgs {
@@ -828,6 +912,101 @@ fn load_diff(
         Err(err) => DiffBody::Unavailable(format!("could not read the task run: {err}")),
     };
     emit(event_tx, waker, Event::Diff { task, body });
+}
+
+const NO_REPO_MESSAGE: &str = "start the runner once so Swarm knows the repo";
+
+fn format_recovered(recovered: &crate::Recovered) -> String {
+    match recovered {
+        crate::Recovered::Requeued(id) => format!("{id} is queued again"),
+        crate::Recovered::Resubmitted { from, new } => {
+            format!("{from} submitted again as {new}")
+        }
+        crate::Recovered::Accepted(id) => {
+            format!("{id} accepted; checks still run before merge")
+        }
+        crate::Recovered::Discarded(id) => format!("{id} discarded"),
+    }
+}
+
+fn emit_task_action(
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+    task: TaskId,
+    message: String,
+) {
+    emit(event_tx, waker, Event::TaskAction { task, message });
+}
+
+fn recover_accept(
+    store: &mut Store,
+    task: TaskId,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let message = match crate::accept(store, task) {
+        Ok(recovered) => format_recovered(&recovered),
+        Err(err) => err.to_string(),
+    };
+    emit_task_action(event_tx, waker, task, message);
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn recover_requeue(
+    store: &mut Store,
+    runtime: &tokio::runtime::Runtime,
+    paths: Option<&RunnerPaths>,
+    task: TaskId,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let Some(paths) = paths else {
+        emit_task_action(event_tx, waker, task, NO_REPO_MESSAGE.into());
+        return;
+    };
+    let worktrees = match swarm_git::Worktrees::new(paths.worktree_root.clone()) {
+        Ok(trees) => trees,
+        Err(err) => {
+            emit_task_action(event_tx, waker, task, err.to_string());
+            return;
+        }
+    };
+    let message = match runtime.block_on(crate::requeue(store, &worktrees, &paths.repo, task)) {
+        Ok(recovered) => format_recovered(&recovered),
+        Err(err) => err.to_string(),
+    };
+    emit_task_action(event_tx, waker, task, message);
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn recover_discard(
+    store: &mut Store,
+    runtime: &tokio::runtime::Runtime,
+    paths: Option<&RunnerPaths>,
+    task: TaskId,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let Some(paths) = paths else {
+        emit_task_action(event_tx, waker, task, NO_REPO_MESSAGE.into());
+        return;
+    };
+    let worktrees = match swarm_git::Worktrees::new(paths.worktree_root.clone()) {
+        Ok(trees) => trees,
+        Err(err) => {
+            emit_task_action(event_tx, waker, task, err.to_string());
+            return;
+        }
+    };
+    let message = match runtime.block_on(crate::discard(store, &worktrees, &paths.repo, task)) {
+        Ok(recovered) => format_recovered(&recovered),
+        Err(err) => err.to_string(),
+    };
+    emit_task_action(event_tx, waker, task, message);
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
 }
 
 /// Truncate `text` to at most [`DIFF_TEXT_CAP`] bytes on a char boundary.
@@ -2676,6 +2855,202 @@ mod tests {
         assert!(
             msg.to_lowercase().contains("no run"),
             "unexpected unavailable message: {msg}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Held task with a real worktree, after SetRepo (cheap StartRunner stand-in).
+    fn setup_held_task(tag: &str) -> (PathBuf, EngineHandle, TaskId, PathBuf) {
+        let dir = temp_data_dir(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktree_root = dir.join("wt-root");
+        std::fs::create_dir_all(&worktree_root).unwrap();
+        let worktree_root = dunce::canonicalize(&worktree_root).unwrap();
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::SetRepo {
+                repo: repo.clone(),
+                worktree_root: worktree_root.clone(),
+            })
+            .unwrap();
+
+        handle
+            .send(Command::SubmitTask("held for recovery".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let trees = swarm_git::Worktrees::new(worktree_root.clone()).unwrap();
+        let wt = runtime.block_on(trees.create(&repo, task_id)).unwrap();
+        std::fs::write(wt.path.join("held.txt"), "held\n").unwrap();
+        run_git(&wt.path, &["add", "held.txt"]);
+        run_git(&wt.path, &["commit", "-m", "held change"]);
+
+        let mut store = Store::open(&dir.join(DB_FILE)).unwrap();
+        store.transition_task(task_id, TaskState::Running).unwrap();
+        store
+            .set_task_run(&TaskRun {
+                task: task_id,
+                agent: AgentId::new("worker").unwrap(),
+                worktree: wt.path.clone(),
+                branch: wt.branch.clone(),
+                session_id: None,
+            })
+            .unwrap();
+        store
+            .transition_task(
+                task_id,
+                TaskState::Held {
+                    reason: "too many files".into(),
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        (dir, handle, task_id, wt.path)
+    }
+
+    #[test]
+    fn accept_task_moves_held_to_reviewing_and_emits_task_action() {
+        let (dir, handle, task_id, _wt) = setup_held_task("accept-cmd");
+
+        handle.send(Command::AcceptTask { task: task_id }).unwrap();
+        let Event::TaskAction { task, message } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert_eq!(task, task_id);
+        assert!(
+            message.contains("accepted") || message.contains(&task_id.to_string()),
+            "{message}"
+        );
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task_id && t.state == "reviewing")),
+        ) else {
+            panic!("expected reviewing snapshot");
+        };
+        let row = snapshot.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(row.state, "reviewing");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requeue_task_queues_again_and_removes_worktree() {
+        let (dir, handle, task_id, wt_path) = setup_held_task("requeue-cmd");
+        assert!(wt_path.is_dir());
+
+        handle.send(Command::RequeueTask { task: task_id }).unwrap();
+        let Event::TaskAction { task, message } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert_eq!(task, task_id);
+        assert!(
+            message.contains("queued again"),
+            "unexpected message: {message}"
+        );
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task_id && t.state == "queued")),
+        ) else {
+            panic!("expected queued snapshot");
+        };
+        assert!(
+            snapshot
+                .tasks
+                .iter()
+                .any(|t| t.id == task_id && t.state == "queued")
+        );
+        assert!(!wt_path.exists(), "worktree should be gone");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_task_fails_the_held_task() {
+        let (dir, handle, task_id, wt_path) = setup_held_task("discard-cmd");
+
+        handle.send(Command::DiscardTask { task: task_id }).unwrap();
+        let Event::TaskAction { task, message } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert_eq!(task, task_id);
+        assert!(message.contains("discarded"), "{message}");
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task_id && t.state == "failed")),
+        ) else {
+            panic!("expected failed snapshot");
+        };
+        let row = snapshot.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(row.state, "failed");
+        assert!(!wt_path.exists());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requeue_before_repo_known_emits_error_task_action() {
+        let dir = temp_data_dir("requeue-no-repo");
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::SubmitTask("no repo yet".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        // Put it in held without a worktree so the only failure is the missing repo.
+        let mut store = Store::open(&dir.join(DB_FILE)).unwrap();
+        store.transition_task(task_id, TaskState::Running).unwrap();
+        store
+            .transition_task(
+                task_id,
+                TaskState::Held {
+                    reason: "stray files".into(),
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        handle.send(Command::RequeueTask { task: task_id }).unwrap();
+        let Event::TaskAction { task, message } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert_eq!(task, task_id);
+        assert!(
+            message.contains("start the runner once so Swarm knows the repo"),
+            "{message}"
         );
 
         handle.shutdown();
