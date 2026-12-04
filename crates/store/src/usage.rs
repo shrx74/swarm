@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rusqlite::{Row, params};
-use swarm_core::{AgentId, TaskId, Timestamp};
+use swarm_core::{AgentId, EffortTier, TaskId, Timestamp};
 
 use crate::migrate::ms_to_sql;
 use crate::{Store, StoreError};
@@ -16,6 +16,15 @@ pub struct UsageRecord {
     pub cache_read_tokens: Option<u64>,
     /// Estimated cost in millionths of a US dollar.
     pub cost_usd_micros: Option<u64>,
+}
+
+/// One provider run and any usage figures it reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRecord {
+    pub agent: AgentId,
+    /// Unknown for runs recorded before effort tiers were introduced.
+    pub tier: Option<EffortTier>,
+    pub usage: UsageRecord,
 }
 
 /// Totals across an agent's recorded runs. Missing figures contribute zero.
@@ -41,10 +50,21 @@ impl Store {
         if *usage == UsageRecord::default() {
             return Ok(());
         }
+        self.record_run(task, agent, EffortTier::Standard, usage)
+    }
+
+    /// Append a provider run even when it reported no usage figures.
+    pub fn record_run(
+        &self,
+        task: TaskId,
+        agent: &AgentId,
+        tier: EffortTier,
+        usage: &UsageRecord,
+    ) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO run_usage (task_id, agent_id, recorded_at_ms, input_tokens,
-                                    output_tokens, cache_read_tokens, cost_usd_micros)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                    output_tokens, cache_read_tokens, cost_usd_micros, effort_tier)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 to_sql("task id", task.0)?,
                 agent.as_str(),
@@ -65,16 +85,44 @@ impl Store {
                     .cost_usd_micros
                     .map(|v| to_sql("cost in USD micros", v))
                     .transpose()?,
+                tier.as_str(),
             ],
         )?;
         Ok(())
     }
 
-    /// Recorded figures for a task, oldest run first.
+    /// Provider runs for a task, oldest record first.
+    pub fn runs_for_task(&self, task: TaskId) -> Result<Vec<RunRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT input_tokens, output_tokens, cache_read_tokens, cost_usd_micros, agent_id,
+                    effort_tier FROM run_usage WHERE task_id = ?1 ORDER BY id",
+        )?;
+        let mut rows = stmt.query([to_sql("task id", task.0)?])?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            let agent = AgentId::new(row.get::<_, String>(4)?)
+                .map_err(|_| StoreError::Corrupt("invalid agent id in run history".into()))?;
+            let tier = row
+                .get::<_, Option<String>>(5)?
+                .map(|value| value.parse())
+                .transpose()
+                .map_err(|err| StoreError::Corrupt(format!("run of {task}: {err}")))?;
+            records.push(RunRecord {
+                agent,
+                tier,
+                usage: read_usage(row)?,
+            });
+        }
+        Ok(records)
+    }
+
+    /// Figures for runs that reported usage, oldest run first.
     pub fn usage_for_task(&self, task: TaskId) -> Result<Vec<UsageRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT input_tokens, output_tokens, cache_read_tokens, cost_usd_micros
-             FROM run_usage WHERE task_id = ?1 ORDER BY id",
+             FROM run_usage WHERE task_id = ?1
+             AND coalesce(input_tokens, output_tokens, cache_read_tokens, cost_usd_micros) IS NOT NULL
+             ORDER BY id",
         )?;
         Ok(stmt
             .query_map([to_sql("task id", task.0)?], read_usage)?

@@ -21,7 +21,8 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use swarm_locks::CompiledGlob;
 use swarm_platform::process::{
     self, EndReason, OutputLimit, OutputLine, ProcessError, ProcessOutcome, ProcessSpec,
 };
@@ -46,6 +47,27 @@ pub struct ProjectProfile {
     checks: Vec<CheckCommand>,
     #[serde(default)]
     resources: Vec<String>,
+    #[serde(default)]
+    effort: EffortRules,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EffortRules {
+    #[serde(default, deserialize_with = "deserialize_heavy_paths")]
+    heavy_paths: Vec<CompiledGlob>,
+    #[serde(default)]
+    heavy_keywords: Vec<String>,
+}
+
+fn deserialize_heavy_paths<'de, D>(deserializer: D) -> Result<Vec<CompiledGlob>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer)?
+        .iter()
+        .map(|path| CompiledGlob::parse(path).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 /// One executable and its arguments as declared in a profile.
@@ -126,6 +148,7 @@ impl ProjectProfile {
             name: name.into(),
             checks: Vec::new(),
             resources: Vec::new(),
+            effort: EffortRules::default(),
         }
     }
 
@@ -139,6 +162,38 @@ impl ProjectProfile {
 
     pub fn resources(&self) -> &[String] {
         &self.resources
+    }
+
+    pub(crate) fn heavy_keyword(&self, task: &str) -> Option<&str> {
+        if self.effort.heavy_keywords.is_empty() {
+            return None;
+        }
+        task.split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .filter(|word| !word.is_empty())
+            .find_map(|word| {
+                let word = word.to_lowercase();
+                self.effort
+                    .heavy_keywords
+                    .iter()
+                    .find(|keyword| word == keyword.to_lowercase())
+                    .map(String::as_str)
+            })
+    }
+
+    pub(crate) fn heavy_path(&self, owns: &[String]) -> Option<&str> {
+        if self.effort.heavy_paths.is_empty() {
+            return None;
+        }
+        owns.iter()
+            // Invalid ownership is rejected by the scheduler.
+            .filter_map(|path| CompiledGlob::parse(path).ok())
+            .find_map(|owned| {
+                self.effort
+                    .heavy_paths
+                    .iter()
+                    .find(|heavy| heavy.overlaps(&owned))
+                    .map(CompiledGlob::pattern)
+            })
     }
 }
 
@@ -309,6 +364,15 @@ mod tests {
         let profile = ProjectProfile::load(path).unwrap();
         assert_eq!(profile.name(), "roblox");
         assert_eq!(profile.resources(), ["studio"]);
+        assert_eq!(
+            profile.heavy_keyword("Update ProcessReceipt"),
+            Some("ProcessReceipt")
+        );
+        assert_eq!(profile.heavy_keyword("Check RemoteEventName"), None);
+        assert_eq!(
+            profile.heavy_path(&["src/server/*/Profile.luau".to_owned()]),
+            Some("src/server/Data/**")
+        );
 
         let checks = profile.checks();
         assert_eq!(checks.len(), 3);
@@ -346,6 +410,8 @@ mod tests {
         for body in [
             "checks = [",
             "rules = []",
+            "rules = []",
+            "checks = []\n[effort]\nheavy_paths = ['../outside']",
             "[[checks]]\nprogram = 'tool'\ntimeout_seconds = 0",
         ] {
             let error = dir.load(&format!("{PROFILE_HEADER}{body}")).unwrap_err();

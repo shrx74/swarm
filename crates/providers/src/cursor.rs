@@ -107,10 +107,19 @@ impl Provider for CursorProvider {
         .map(OsString::from)
         .collect();
         args.push(request.worktree.clone().into_os_string());
-        if let Some(model) = &self.model {
+        if let Some(model) = self
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+        {
             args.push("--model".into());
             args.push(model.into());
         }
+        args.extend(
+            crate::tiers::tier_args_for(self.kind(), request.tier, self.model.as_deref())
+                .into_iter()
+                .map(OsString::from),
+        );
         if let Some(session) = &request.resume {
             args.push("--resume".into());
             args.push(session.as_str().into());

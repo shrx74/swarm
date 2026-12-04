@@ -33,6 +33,7 @@
 //!                          like `--exit-code` when the prompt contains NEEDLE (first wins)
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
 //!   --usage-json <JSON>    print JSON and exit when followed by `usage --json` (agy status)
+//!   --record-argv <FILE>  append the received argv as one JSON line
 //!   --echo-prompt          use the prompt as the result text
 //!   --result-from-file <PATH> use the file's initial contents as the result text
 //!   --crash                exit with code 3 right after the session/text events, no result
@@ -71,7 +72,8 @@ fn emit(line: &str) {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let argv: Vec<_> = std::env::args().skip(1).collect();
+    let mut args = argv.iter().cloned();
     let mut prompt = String::new();
     let mut writes: Vec<(String, String)> = Vec::new();
     let mut sleep_ms: u64 = 0;
@@ -194,6 +196,25 @@ fn main() -> ExitCode {
             "--structured" => structured = args.next(),
             "--crash" => crash = true,
             "--echo-prompt" => echo_prompt = true,
+            "--record-argv" => {
+                let result = args
+                    .next()
+                    .ok_or_else(|| std::io::Error::other("missing argv file"))
+                    .and_then(|path| {
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                    })
+                    .and_then(|mut file| {
+                        let line = format!("{}\n", serde_json::json!(argv));
+                        file.write_all(line.as_bytes())
+                    });
+                if let Err(err) = result {
+                    let _ = writeln!(std::io::stderr().lock(), "could not record argv: {err}");
+                    return ExitCode::from(1);
+                }
+            }
             "--result-from-file" => {
                 result_from_file = args
                     .next()

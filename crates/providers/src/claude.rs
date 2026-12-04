@@ -111,10 +111,19 @@ impl Provider for ClaudeProvider {
             args.push("--allowedTools".into());
             args.push(self.allowed_tools.join(" ").into());
         }
-        if let Some(model) = &self.model {
+        if let Some(model) = self
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+        {
             args.push("--model".into());
             args.push(model.into());
         }
+        args.extend(
+            crate::tiers::tier_args_for(self.kind(), request.tier, self.model.as_deref())
+                .into_iter()
+                .map(OsString::from),
+        );
         if let Some(session) = &request.resume {
             args.push("--resume".into());
             args.push(session.as_str().into());

@@ -32,7 +32,7 @@ pub use output::MAX_TASK_OUTPUT_CHARS;
 pub use plans::{SUBTASK_SPEC_VERSION, SubtaskSpec, TriageKind};
 pub use runs::TaskRun;
 pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};
-pub use usage::{AgentUsageTotals, UsageRecord};
+pub use usage::{AgentUsageTotals, RunRecord, UsageRecord};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 2;

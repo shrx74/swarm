@@ -64,6 +64,7 @@ fn status(events: &[AgentEvent]) -> &RunStatus {
 
 fn request() -> RunRequest {
     RunRequest {
+        tier: swarm_core::EffortTier::Standard,
         prompt: "say \"hi\"\nthen stop".into(),
         worktree: PathBuf::from(r"C:\work tree"),
         read_only: false,
@@ -285,6 +286,8 @@ fn prompt_goes_on_stdin_as_one_json_message() {
             "accept-edits",
             "--print-timeout",
             "600s",
+            "--effort",
+            "medium",
         ]
     );
     assert!(!args(&inv).iter().any(|a| a == "-p" || a == "--print"));
@@ -315,6 +318,8 @@ fn resume_model_and_schema_arguments() {
         [
             "--model",
             "gemini-4-neon-high",
+            "--effort",
+            "medium",
             "--conversation",
             "00000000-0000-4000-8000-000000000005",
             "--json-schema",
