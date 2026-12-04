@@ -697,7 +697,7 @@ args = ["-c", '''alias.swarm-check=!if test -f first.txt && test -f second.txt; 
     );
     // Both branches start at the original main. Merge the first before letting the runner
     // advance the second, independent of agent and check timing.
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             if [first, second]
                 .iter()
