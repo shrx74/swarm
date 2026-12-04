@@ -11,7 +11,8 @@ Legend: [x] done · [ ] open
   `unsafe_code` forbidden, clippy denies `unwrap`/`expect`/`panic`/`todo`/indexing outside tests,
   layering test, `fake-agent` binary with end-to-end tests, provider flags in `docs/providers.md`,
   CI workflow.
-- [ ] M0.10 Merge the stacked M0.7 → M0.9 branches into `main` and get CI green on GitHub.
+- [x] M0.10 Land the stacked branches on `main` and get CI green on GitHub (PR #4, Windows +
+  Ubuntu).
 
 ## M1 — Providers and logins (in progress)
 - [x] M1.1 Core types (Agent, Provider kind, ids, errors)
@@ -49,9 +50,8 @@ Legend: [x] done · [ ] open
 - [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
 - [x] M3.2 Scheduler: idle agent + ready task + no lock overlap (pure `engine::schedule::pick`; not
   wired into a run loop yet)
-- [ ] M3.3 Per-account concurrency cap (default 1). `pick` takes the cap but only assigns `Idle`
-  agents, so a `Busy` agent under its cap gets nothing; fix that here. Cap is per account, not
-  per agent.
+- [x] M3.3 Per-account concurrency cap (default 1): `pick` also gives work to a `Busy` agent
+  still under its cap. One agent = one profile = one login, so the agent's cap is the account's.
 - [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
 - [ ] M3.4b Prefer the agent with the most headroom in `pick` (uses M3.4 totals / `agy usage`)
 - [ ] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent

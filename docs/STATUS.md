@@ -13,7 +13,7 @@ _Last updated: 2026-12-04_
   SQLite store and agents table, `swarm-cli agent add|list|login|status|remove` (also blocks a
   second agy agent). **M1.14** login-status check through each CLI (`claude auth status --json`,
   `codex login status`, `cursor-agent status --format json`, `agy usage --json`), used by
-  `agent status` and after login. The M1 stack is not merged to `main`.
+  `agent status` and after login.
 - **M2.1** Tasks table and task states (`queued` / `running` / `reviewing` / `merged` / `failed` /
   `held`). Transitions go through the state machine; a refused change is not written.
 - **M2.2** `swarm-cli task submit` queues a task and returns without starting an agent. `task list`
@@ -41,6 +41,8 @@ _Last updated: 2026-12-04_
 - **M3.1** Lock manager: path-glob + named-resource acquire/release with conflict detail.
 - **M3.2** `engine::schedule::pick`: pure, in queue order; lock manager decides overlap; a
   blocked task does not block later ones; preferred agent; deterministic agent choice.
+- **M3.3** A `Busy` agent under its concurrency cap can take more work (cap per agent = per
+  login).
 - **M3.4** Usage per run in `run_usage` (migration 5), recorded by dispatch from the final
   event; per-agent totals; `swarm-cli agent usage [--json]` (cost labelled as an estimate).
 - **M4.3** `swarm_core::Plan` + `plan_json_schema()` + `parse_plan()`: rejects unknown
@@ -56,5 +58,5 @@ _Last updated: 2026-12-04_
 ## Known gaps
 - `git` is layer 2 (above `platform`, which it uses for every git command). Crates that are still
   stubs add their real dependencies when they get code.
-- CI has not run on GitHub yet; branches M0.7 → M0.8 → M0.9 are stacked and unmerged.
+- **M0.10** everything through M4.3 is on `main`; CI is green on Windows and Ubuntu.
 - Gemini profile isolation and login check unverified (see `providers.md`).

@@ -1,7 +1,7 @@
 //! Agents and their state machine.
 //!
-//! `LoggedOut → Idle → Busy → Idle`, plus `RateLimited(until)` and `Error`. The scheduler only
-//! assigns work to `Idle` agents. Every change goes through [`Agent::transition`], which refuses
+//! `LoggedOut → Idle → Busy → Idle`, plus `RateLimited(until)` and `Error`. The scheduler
+//! assigns work to `Idle` agents, and to `Busy` ones still under their concurrency cap. Every change goes through [`Agent::transition`], which refuses
 //! moves the state machine does not allow.
 
 use serde::{Deserialize, Serialize};
