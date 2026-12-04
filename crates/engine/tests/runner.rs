@@ -323,6 +323,136 @@ async fn one_agent_takes_queued_tasks_one_after_another() {
 }
 
 #[tokio::test]
+async fn orchestrator_worktree_discards_planning_edits_before_the_task_merges() {
+    let s = setup("planning-isolated").await;
+    let original_readme = std::fs::read(s.repo.join("README")).unwrap();
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan add a.txt").unwrap().id;
+    let plan = one_subtask_plan();
+    let agents = vec![
+        agent(
+            &s.app,
+            "orch",
+            &[
+                "--structured",
+                &plan,
+                "--structured-if",
+                PASS,
+                "--write-if",
+                "Produce a JSON plan::README=from the planner",
+                "--write-if",
+                "Produce a JSON plan::planner-only.txt=scratch",
+            ],
+        ),
+        agent(&s.app, "w1", &["--write", "a.txt=right"]),
+    ];
+    let mut runner = Runner::new(
+        config(&s),
+        agents,
+        Some(AgentId::new("orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let events = kinds(&store, parent);
+    let cwd = events
+        .iter()
+        .filter(|(kind, _)| kind == "worktree")
+        .find_map(|(_, message)| message.strip_prefix("created orchestrator worktree "))
+        .expect("planning worktree was created");
+    let cwd = std::path::Path::new(cwd);
+    assert_ne!(cwd, s.repo);
+    assert!(cwd.starts_with(dunce::canonicalize(&s.worktrees).unwrap()));
+    for file in ["README", "planner-only.txt"] {
+        assert!(
+            events.iter().any(|(kind, message)| {
+                kind == "warning"
+                    && message.contains(file)
+                    && message.contains(cwd.to_string_lossy().as_ref())
+            }),
+            "{events:?}"
+        );
+    }
+    assert!(events.iter().any(|(kind, message)| {
+        kind == "worktree"
+            && message == &format!("orchestrator worktree removed: {}", cwd.display())
+    }));
+    assert!(!cwd.exists());
+    assert_eq!(
+        std::fs::read(s.repo.join("README")).unwrap(),
+        original_readme
+    );
+    assert!(!s.repo.join("planner-only.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("a.txt")).unwrap(),
+        "right"
+    );
+    assert_eq!(
+        *store.task(parent).unwrap().unwrap().state(),
+        TaskState::Merged
+    );
+    assert_eq!(std::fs::read_dir(&s.worktrees).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_is_removed_when_the_runner_cancels_a_review() {
+    let s = setup("cancel-review").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let task = store.add_task("!quick add two files").unwrap().id;
+    let agents = vec![
+        agent(
+            &s.app,
+            "zorch",
+            &["--write", "review-only.txt=scratch", "--sleep-ms", "120000"],
+        ),
+        agent(&s.app, "w1", &["--write", "a.txt=a", "--write", "b.txt=b"]),
+    ];
+    let mut cfg = config(&s);
+    cfg.simple_file_limit = 1;
+    cfg.orchestrator_timeout = Duration::from_secs(120);
+    let cancel = CancellationToken::new();
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        cancel.clone(),
+    )
+    .unwrap();
+
+    let observe = async {
+        let observer = Store::open(&s.db).unwrap();
+        let path = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                for (kind, message) in kinds(&observer, task) {
+                    if kind == "worktree"
+                        && let Some(path) = message.strip_prefix("created orchestrator worktree ")
+                        && PathBuf::from(path).join("review-only.txt").is_file()
+                    {
+                        return PathBuf::from(path);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("reviewer should write into the disposable worktree");
+        cancel.cancel();
+        path
+    };
+    let (result, path) = tokio::join!(runner.run_until_idle(&mut store), observe);
+    result.unwrap();
+
+    assert!(!path.exists());
+    assert!(!s.repo.join("review-only.txt").exists());
+    assert!(kinds(&store, task).iter().any(|(kind, message)| {
+        kind == "worktree"
+            && message == &format!("orchestrator worktree removed: {}", path.display())
+    }));
+}
+
+#[tokio::test]
 async fn a_planned_task_runs_its_subtasks_in_dependency_order_then_closes() {
     let s = setup("plan").await;
     let mut store = Store::open(&s.db).unwrap();

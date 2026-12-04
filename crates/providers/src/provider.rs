@@ -21,6 +21,8 @@ pub struct RunRequest {
     pub prompt: String,
     /// The worktree the agent works in.
     pub worktree: PathBuf,
+    /// Use read-only permissions where the provider supports them. Workers use `false`.
+    pub read_only: bool,
     /// Continue this conversation instead of starting a new one (retries with feedback).
     pub resume: Option<SessionId>,
     /// Ask for a final answer matching this JSON schema (orchestrator plans and verdicts).

@@ -90,6 +90,45 @@ async fn creates_locks_and_removes_outside_the_repo() {
 }
 
 #[tokio::test]
+async fn a_detached_worktree_uses_the_target_tip_and_discards_changes() {
+    let tmp = Temp::new("detached");
+    let repo = repo(&tmp.0).await;
+    let main = swarm_git::rev_parse(&repo, "HEAD").await.unwrap();
+    git(&repo, &["switch", "-c", "target"]).await;
+    std::fs::write(repo.join("README"), "target").unwrap();
+    git(&repo, &["commit", "-am", "target content"]).await;
+    let target = swarm_git::rev_parse(&repo, "HEAD").await.unwrap();
+    git(&repo, &["switch", "main"]).await;
+
+    let trees = Worktrees::new(tmp.0.join("wt")).unwrap();
+    let wt = trees.create_detached(&repo, "target").await.unwrap();
+    assert_eq!(wt.commit, target);
+    assert_eq!(
+        swarm_git::rev_parse(&wt.path, "HEAD").await.unwrap(),
+        target
+    );
+    assert!(
+        std::fs::read_to_string(wt.path.join(".git"))
+            .unwrap()
+            .starts_with("gitdir:")
+    );
+    // A commit on the disposable checkout leaves the target branch at its original tip.
+    std::fs::write(wt.path.join("README"), "changed in detached worktree").unwrap();
+    git(&wt.path, &["commit", "-am", "disposable edit"]).await;
+    assert_eq!(
+        swarm_git::committed_changed_paths(&wt.path, &wt.commit)
+            .await
+            .unwrap(),
+        ["README"]
+    );
+    assert_eq!(swarm_git::rev_parse(&repo, "target").await.unwrap(), target);
+
+    trees.remove_detached(&wt).await.unwrap();
+    assert!(!wt.path.exists());
+    assert_eq!(swarm_git::rev_parse(&repo, "HEAD").await.unwrap(), main);
+}
+
+#[tokio::test]
 async fn a_root_inside_the_repo_is_refused() {
     let tmp = Temp::new("inside");
     let repo = repo(&tmp.0).await;

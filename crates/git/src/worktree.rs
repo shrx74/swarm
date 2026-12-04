@@ -6,9 +6,10 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use swarm_core::TaskId;
+use swarm_core::{TaskId, Timestamp};
 use swarm_platform::process::ProcessError;
 
 /// Where worktrees are created when the caller does not choose a folder.
@@ -34,6 +35,16 @@ pub struct Worktree {
     pub branch: String,
     /// Task it belongs to.
     pub task: TaskId,
+}
+
+/// A temporary checkout of one commit, with no task branch to merge or delete.
+#[derive(Debug)]
+pub struct DetachedWorktree {
+    repo: PathBuf,
+    /// Folder containing the checkout.
+    pub path: PathBuf,
+    /// Commit checked out when the worktree was created.
+    pub commit: String,
 }
 
 /// Creates, locks and removes worktrees under one root.
@@ -85,36 +96,10 @@ impl Worktrees {
     /// Sets `core.longpaths` on the repo first. Refuses a root that is inside the repo or a
     /// repo that is inside the root, and refuses a path that already exists or is a link.
     pub async fn create(&self, repo: &Path, task: TaskId) -> Result<Worktree, GitError> {
-        let repo = absolute_dir(repo)?;
-        std::fs::create_dir_all(&self.root).map_err(|source| GitError::Io {
-            path: self.root.clone(),
-            source,
-        })?;
-        let root = dunce::canonicalize(&self.root).map_err(|source| GitError::Io {
-            path: self.root.clone(),
-            source,
-        })?;
-        if overlaps(&root, &repo) {
-            return Err(GitError::OverlapsRepo {
-                root,
-                repo: repo.clone(),
-            });
-        }
-        let path = root.join(task.to_string());
-        if path.exists() || path.symlink_metadata().is_ok() {
-            refuse_link(&path)?;
-            return Err(GitError::AlreadyExists(path));
-        }
+        let (repo, path) = self.prepare_path(repo, &task.to_string())?;
         let branch = Self::branch_name(task);
         let _turn = self.gate.lock().await;
-        // Write the setting only when it is missing: every write takes `.git/config`'s lock.
-        if !self.longpaths_enabled(&repo).await.unwrap_or(false) {
-            self.git(
-                &repo,
-                &["config".into(), "core.longpaths".into(), "true".into()],
-            )
-            .await?;
-        }
+        self.ensure_longpaths(&repo).await?;
         self.git(
             &repo,
             &[
@@ -136,6 +121,80 @@ impl Worktrees {
             branch,
             task,
         })
+    }
+
+    /// Create a locked, detached checkout at the current tip of the local target branch.
+    pub async fn create_detached(
+        &self,
+        repo: &Path,
+        target: &str,
+    ) -> Result<DetachedWorktree, GitError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "orch-{}-{}-{}",
+            std::process::id(),
+            Timestamp::now().0,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let (repo, path) = self.prepare_path(repo, &name)?;
+        let _turn = self.gate.lock().await;
+        self.ensure_longpaths(&repo).await?;
+        let commit = crate::rev_parse(&repo, &format!("refs/heads/{target}")).await?;
+        self.git(
+            &repo,
+            &[
+                "-c".into(),
+                "core.longpaths=true".into(),
+                "worktree".into(),
+                "add".into(),
+                "--detach".into(),
+                "--lock".into(),
+                "--reason".into(),
+                "swarm orchestrator".into(),
+                "--".into(),
+                path.clone().into(),
+                commit.clone().into(),
+            ],
+        )
+        .await?;
+        refuse_link(&path)?;
+        Ok(DetachedWorktree { repo, path, commit })
+    }
+
+    fn prepare_path(&self, repo: &Path, name: &str) -> Result<(PathBuf, PathBuf), GitError> {
+        let repo = absolute_dir(repo)?;
+        std::fs::create_dir_all(&self.root).map_err(|source| GitError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        let root = dunce::canonicalize(&self.root).map_err(|source| GitError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        if overlaps(&root, &repo) {
+            return Err(GitError::OverlapsRepo {
+                root,
+                repo: repo.clone(),
+            });
+        }
+        let path = root.join(name);
+        if path.exists() || path.symlink_metadata().is_ok() {
+            refuse_link(&path)?;
+            return Err(GitError::AlreadyExists(path));
+        }
+        Ok((repo, path))
+    }
+
+    async fn ensure_longpaths(&self, repo: &Path) -> Result<(), GitError> {
+        // Write the setting only when it is missing: every write takes `.git/config`'s lock.
+        if !self.longpaths_enabled(repo).await.unwrap_or(false) {
+            self.git(
+                repo,
+                &["config".into(), "core.longpaths".into(), "true".into()],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Whether `core.longpaths` is on for `repo`.
@@ -197,40 +256,45 @@ impl Worktrees {
     /// Unlock if needed, then remove the worktree. Retries when the folder is still open.
     /// A symlink or junction is never removed.
     pub async fn remove(&self, wt: &Worktree) -> Result<(), GitError> {
-        refuse_link(&wt.path)?;
+        self.remove_path(&wt.repo, &wt.path).await
+    }
+
+    /// Unlock and discard a detached checkout with the same retries as a task worktree.
+    pub async fn remove_detached(&self, wt: &DetachedWorktree) -> Result<(), GitError> {
+        self.remove_path(&wt.repo, &wt.path).await
+    }
+
+    async fn remove_path(&self, repo: &Path, path: &Path) -> Result<(), GitError> {
+        refuse_link(path)?;
         let _turn = self.gate.lock().await;
         let attempts = self.remove_attempts.max(1);
-        let mut last = self.remove_once(wt).await;
+        let mut last = self.remove_once(repo, path).await;
         for _ in 1..attempts {
             if last.is_ok() {
                 return Ok(());
             }
             tokio::time::sleep(self.remove_wait).await;
-            last = self.remove_once(wt).await;
+            last = self.remove_once(repo, path).await;
         }
         last
     }
 
-    async fn remove_once(&self, wt: &Worktree) -> Result<(), GitError> {
+    async fn remove_once(&self, repo: &Path, path: &Path) -> Result<(), GitError> {
+        refuse_link(path)?;
         let _ = self
             .git(
-                &wt.repo,
-                &[
-                    "worktree".into(),
-                    "unlock".into(),
-                    "--".into(),
-                    wt.path.clone().into(),
-                ],
+                repo,
+                &["worktree".into(), "unlock".into(), "--".into(), path.into()],
             )
             .await;
         self.git(
-            &wt.repo,
+            repo,
             &[
                 "worktree".into(),
                 "remove".into(),
                 "--force".into(),
                 "--".into(),
-                wt.path.clone().into(),
+                path.into(),
             ],
         )
         .await?;
