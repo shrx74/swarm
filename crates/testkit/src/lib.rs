@@ -17,6 +17,21 @@ use swarm_providers::{
 /// Name of the fake agent executable built by this crate.
 pub const FAKE_AGENT_BIN: &str = "fake-agent";
 
+/// Path of the built `fake-agent`, for tests in other packages (Cargo gives `CARGO_BIN_EXE_*`
+/// only to this package's own tests). Binaries land in the profile folder (`target/debug`);
+/// test executables sit a few folders below it (`deps/`, or `build/<pkg>/<hash>/out/` with
+/// Cargo's newer build-dir layout), so look upward. `cargo test --workspace` builds it. `None`
+/// if it has not been built.
+pub fn fake_agent_exe() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = format!("{FAKE_AGENT_BIN}{}", std::env::consts::EXE_SUFFIX);
+    exe.ancestors()
+        .skip(1)
+        .take(6)
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
+}
+
 /// A [`Provider`] for the `fake-agent` binary. `extra_args` script its behaviour per test
 /// (e.g. `--rate-limit`, `--say hi`, `--sleep-ms 500`).
 #[derive(Debug, Clone)]

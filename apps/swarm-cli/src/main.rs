@@ -1,6 +1,314 @@
-//! Project Swarm headless CLI. (M0 skeleton.)
+//! Project Swarm headless CLI.
 #![forbid(unsafe_code)]
 
-fn main() {
-    println!("swarm-cli {} (M0 skeleton)", env!("CARGO_PKG_VERSION"));
+use std::io::{IsTerminal as _, Write as _};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use clap::{Parser, Subcommand};
+use crossterm::event::{self, Event};
+use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
+use swarm_cli::login::{self, LoginInput};
+use swarm_cli::{Cli, agent};
+use swarm_core::{AgentId, ProviderKind};
+use swarm_platform::process::EndReason;
+use swarm_platform::profiles::AppDirs;
+use swarm_providers::driver::AgentContext;
+use swarm_providers::{LoginIsolation, LoginStatus};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Parser)]
+#[command(name = "swarm-cli", version, about = "Project Swarm, headless")]
+struct Args {
+    /// Swarm's data folder (default: SWARM_HOME, else the per-user data folder).
+    #[arg(long, global = true, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Manage agents (one provider CLI account each).
+    #[command(subcommand)]
+    Agent(AgentCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommand {
+    /// Add an agent: claude, codex, antigravity (agy) or cursor.
+    Add {
+        /// Provider CLI.
+        provider: ProviderKind,
+        /// Unique id, e.g. claude-1 (letters, digits, '-', '_').
+        id: AgentId,
+        /// Name shown in the UI.
+        #[arg(long)]
+        name: Option<String>,
+        /// Runs that may share this login at once (1-16).
+        #[arg(long, default_value_t = 1)]
+        cap: u8,
+        /// Model override (default: the account's default model).
+        #[arg(long)]
+        model: Option<String>,
+        /// Make this agent the orchestrator.
+        #[arg(long)]
+        orchestrator: bool,
+    },
+    /// List agents.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign an agent in, in this terminal.
+    Login {
+        /// Agent id.
+        id: AgentId,
+        /// Log in again even if already logged in.
+        #[arg(long)]
+        force: bool,
+        /// Give up after this many minutes.
+        #[arg(long, default_value_t = 15)]
+        timeout_mins: u64,
+    },
+    /// Ask each provider CLI whether its agent is logged in.
+    Status {
+        /// Only this agent.
+        id: Option<AgentId>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an agent and delete its profile folder (and the login inside it).
+    Remove {
+        /// Agent id.
+        id: AgentId,
+        /// Keep the profile folder.
+        #[arg(long)]
+        keep_profile: bool,
+        /// Don't ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    match run(args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Args) -> anyhow::Result<ExitCode> {
+    let app = match args.data_dir {
+        Some(dir) => {
+            let dir = std::path::absolute(&dir)
+                .with_context(|| format!("invalid data folder {dir:?}"))?;
+            AppDirs::new(dir, &std::env::temp_dir())?
+        }
+        None => AppDirs::from_env()?,
+    };
+    let mut cli = Cli::open(app, swarm_cli::real_providers())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut out = std::io::stdout();
+    let Command::Agent(command) = args.command;
+    match command {
+        AgentCommand::Add {
+            provider,
+            id,
+            name,
+            cap,
+            model,
+            orchestrator,
+        } => {
+            let opts = agent::AddOptions {
+                id,
+                provider,
+                name,
+                concurrency_cap: cap,
+                model,
+                orchestrator,
+            };
+            agent::add(&mut cli, opts, &mut out)?;
+        }
+        AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
+        AgentCommand::Status { id, json } => {
+            runtime.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
+        }
+        AgentCommand::Remove {
+            id,
+            keep_profile,
+            yes,
+        } => {
+            if !yes && !keep_profile && !confirm_remove(&cli, &id)? {
+                writeln!(out, "Nothing removed.")?;
+                return Ok(ExitCode::FAILURE);
+            }
+            agent::remove(&cli, &id, keep_profile, &mut out)?;
+        }
+        AgentCommand::Login {
+            id,
+            force,
+            timeout_mins,
+        } => {
+            let timeout = Duration::from_secs(timeout_mins.max(1).saturating_mul(60));
+            return runtime.block_on(login_command(&cli, &id, force, timeout));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn confirm_remove(cli: &Cli, id: &AgentId) -> anyhow::Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("removing an agent deletes its profile folder and login; pass --yes to confirm");
+    }
+    print!(
+        "Remove agent {} and delete its profile folder {:?} (the login in it is lost)? [y/N] ",
+        id.as_str(),
+        cli.app.profile_dir(id)
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
+}
+
+async fn login_command(
+    cli: &Cli,
+    id: &AgentId,
+    force: bool,
+    timeout: Duration,
+) -> anyhow::Result<ExitCode> {
+    let record = cli
+        .store
+        .agent(id)?
+        .with_context(|| format!("no agent named {:?}", id.as_str()))?;
+    let provider = cli.provider(record.provider, record.model.as_deref());
+    let profile = cli.app.ensure_profile(id, record.provider)?;
+    let ctx = AgentContext::resolve(provider.as_ref(), profile)?;
+    let name = record.provider.display_name();
+
+    if !force && login::check(provider.as_ref(), &ctx).await? == LoginStatus::LoggedIn {
+        println!(
+            "{} is already logged in. Use --force to log in again.",
+            id.as_str()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("logging in needs an interactive terminal");
+    }
+    println!(
+        "Logging in {} ({name}). Follow the prompts; press {ABORT_HINT} to give up.",
+        id.as_str()
+    );
+    if record.provider == ProviderKind::Antigravity {
+        println!("agy has no login command: sign in inside agy, then exit it.");
+    }
+    if provider.login_isolation() == LoginIsolation::MachineWide {
+        println!("Note: {name} keeps its login per OS user, not per agent.");
+    }
+    println!();
+
+    let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (tx, rx) = mpsc::channel(256);
+    let stop = Arc::new(AtomicBool::new(false));
+    let raw = RawMode::enable()?;
+    let reader = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || read_keys(&tx, &stop))
+    };
+    let mut stdout = std::io::stdout();
+    let result = login::drive(
+        provider.as_ref(),
+        &ctx,
+        (rows, cols),
+        rx,
+        &mut stdout,
+        timeout,
+    )
+    .await;
+    stop.store(true, Ordering::Relaxed);
+    let _ = reader.join();
+    drop(raw);
+    println!();
+
+    let (outcome, status) = result?;
+    match outcome.end {
+        EndReason::Cancelled => println!("Login stopped."),
+        EndReason::TimedOut => println!("Login timed out."),
+        EndReason::Exited => {}
+    }
+    match status {
+        LoginStatus::LoggedIn => {
+            println!("{} is logged in.", id.as_str());
+            Ok(ExitCode::SUCCESS)
+        }
+        LoginStatus::LoggedOut => {
+            println!("{} is not logged in.", id.as_str());
+            Ok(ExitCode::FAILURE)
+        }
+        LoginStatus::Unknown { reason } => {
+            println!(
+                "Could not tell whether {} is logged in: {reason}",
+                id.as_str()
+            );
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Forward key presses until `stop` is set or the login has gone.
+fn read_keys(tx: &mpsc::Sender<LoginInput>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        match event::poll(Duration::from_millis(100)) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => return,
+        }
+        let msg = match event::read() {
+            Ok(Event::Key(key)) => match map_key(&key) {
+                KeyAction::Send(bytes) => LoginInput::Keys(bytes),
+                KeyAction::Abort => LoginInput::Abort,
+                KeyAction::Ignore => continue,
+            },
+            Ok(Event::Paste(text)) => LoginInput::Keys(text.into_bytes()),
+            Ok(Event::Resize(cols, rows)) => LoginInput::Resize { rows, cols },
+            Ok(_) => continue,
+            Err(_) => return,
+        };
+        if tx.blocking_send(msg).is_err() {
+            return;
+        }
+    }
+}
+
+/// Raw keyboard mode for the length of a login; restored on drop, also on error.
+struct RawMode;
+
+impl RawMode {
+    fn enable() -> anyhow::Result<Self> {
+        // Any crossterm command turns on escape-sequence output on older Windows consoles.
+        crossterm::execute!(std::io::stdout(), crossterm::cursor::Show)?;
+        crossterm::terminal::enable_raw_mode()
+            .context("could not switch the terminal to raw mode")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
 }

@@ -1,0 +1,193 @@
+//! M1.13: the `swarm-cli agent` commands through the real binary (no provider CLI is started).
+
+// Test-only file: helpers may panic on unexpected results.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use swarm_platform::process::{self, ProcessSpec, Stream};
+use tokio_util::sync::CancellationToken;
+
+/// A data folder outside the temp folder (Swarm refuses one inside it).
+struct DataDir(PathBuf);
+
+impl DataDir {
+    fn new(tag: &str) -> Self {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("swarm cli {tag} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Output {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+async fn swarm(data: &DataDir, args: &[&str]) -> Output {
+    let spec = ProcessSpec::new(env!("CARGO_BIN_EXE_swarm-cli"), Duration::from_secs(60))
+        .arg("--data-dir")
+        .arg(&data.0)
+        .args(args);
+    let (outcome, lines) = process::run_collect(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    let pick = |s: Stream| {
+        lines
+            .iter()
+            .filter(|l| l.stream == s)
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Output {
+        code: outcome.exit_code,
+        stdout: pick(Stream::Stdout),
+        stderr: pick(Stream::Stderr),
+    }
+}
+
+#[tokio::test]
+async fn add_list_and_remove_agents() {
+    let data = DataDir::new("flow");
+    let out = swarm(&data, &["agent", "list"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("No agents yet"), "{}", out.stdout);
+
+    let out = swarm(&data, &["agent", "add", "claude", "claude-1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(
+        out.stdout.contains("It is the orchestrator."),
+        "{}",
+        out.stdout
+    );
+    assert!(data.0.join("profiles").join("claude-1").is_dir());
+
+    let out = swarm(
+        &data,
+        &[
+            "agent",
+            "add",
+            "codex",
+            "codex-1",
+            "--cap",
+            "2",
+            "--model",
+            "gpt-5",
+            "--name",
+            "Codex (work)",
+        ],
+    )
+    .await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(!out.stdout.contains("orchestrator"), "{}", out.stdout);
+
+    let out = swarm(&data, &["agent", "list", "--json"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let list: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["id"], "claude-1");
+    assert_eq!(list[0]["orchestrator"], true);
+    assert_eq!(list[1]["name"], "Codex (work)");
+    assert_eq!(list[1]["concurrency_cap"], 2);
+    assert_eq!(list[1]["model"], "gpt-5");
+
+    let out = swarm(&data, &["agent", "list"]).await;
+    assert!(out.stdout.starts_with("ID"), "{}", out.stdout);
+    assert!(out.stdout.contains("orchestrator"), "{}", out.stdout);
+
+    // Without a terminal to confirm in, removing needs --yes.
+    let out = swarm(&data, &["agent", "remove", "codex-1"]).await;
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("--yes"), "{}", out.stderr);
+    assert!(data.0.join("profiles").join("codex-1").is_dir());
+
+    let out = swarm(&data, &["agent", "remove", "codex-1", "--yes"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(!data.0.join("profiles").join("codex-1").exists());
+
+    let out = swarm(&data, &["agent", "remove", "claude-1", "--keep-profile"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("there is none now"), "{}", out.stdout);
+    assert!(data.0.join("profiles").join("claude-1").is_dir());
+
+    let out = swarm(&data, &["agent", "list", "--json"]).await;
+    assert_eq!(out.stdout.trim(), "[]");
+}
+
+#[tokio::test]
+async fn bad_input_is_refused() {
+    let data = DataDir::new("refuse");
+    let out = swarm(&data, &["agent", "add", "claude", "c1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+
+    let out = swarm(&data, &["agent", "add", "codex", "c1"]).await;
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("already exists"), "{}", out.stderr);
+
+    for args in [
+        ["agent", "add", "gemini", "g1"].as_slice(),
+        &["agent", "add", "claude", "bad id"],
+        &["agent", "add", "claude", "c2", "--cap", "0"],
+    ] {
+        let out = swarm(&data, args).await;
+        assert_ne!(out.code, Some(0), "{args:?}");
+    }
+    let out = swarm(&data, &["agent", "add", "claude", "c3", "--model", "--x"]).await;
+    assert_ne!(out.code, Some(0));
+    // A failed add leaves no profile folder behind.
+    let out = swarm(&data, &["agent", "add", "claude", "c4", "--cap", "99"]).await;
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(!data.0.join("profiles").join("c4").exists());
+
+    let out = swarm(&data, &["agent", "remove", "ghost", "--yes"]).await;
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("no agent named"), "{}", out.stderr);
+}
+
+#[tokio::test]
+async fn a_second_machine_wide_agent_is_refused() {
+    let data = DataDir::new("machinewide");
+    let out = swarm(&data, &["agent", "add", "agy", "agy-1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("per OS user"), "{}", out.stdout);
+    let out = swarm(&data, &["agent", "add", "antigravity", "agy-2"]).await;
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("agy-1"), "{}", out.stderr);
+    assert!(!data.0.join("profiles").join("agy-2").exists());
+    // Per-profile providers can have several.
+    for id in ["cursor-1", "cursor-2"] {
+        let out = swarm(&data, &["agent", "add", "cursor", id]).await;
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+    }
+}
+
+#[tokio::test]
+async fn a_data_folder_in_temp_is_refused() {
+    let dir = std::env::temp_dir().join(format!("swarm cli temp {}", std::process::id()));
+    let spec = ProcessSpec::new(env!("CARGO_BIN_EXE_swarm-cli"), Duration::from_secs(60))
+        .arg("--data-dir")
+        .arg(&dir)
+        .args(["agent", "list"]);
+    let (outcome, lines) = process::run_collect(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.exit_code, Some(1));
+    assert!(lines.iter().any(|l| l.text.contains("temp")), "{lines:?}");
+    assert!(!dir.exists());
+}
