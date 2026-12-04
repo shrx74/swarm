@@ -117,6 +117,7 @@ fn config(s: &Setup) -> RunnerConfig {
         orchestrator_timeout: Duration::from_secs(30),
         max_retries: 2,
         simple_file_limit: 20,
+        conflict_scan_every: swarm_engine::DEFAULT_CONFLICT_SCAN_EVERY,
     }
 }
 

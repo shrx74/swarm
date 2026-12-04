@@ -25,15 +25,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_core::{AgentId, AgentState, Subtask, TaskId, TaskState, Timestamp};
-use swarm_git::{Worktrees, branch_changed_paths, branch_diff, rev_parse};
+use swarm_git::{GitError, Worktrees, branch_changed_paths, branch_diff, rev_parse};
 use swarm_locks::{LockGuard, LockManager};
 use swarm_providers::Provider;
 use swarm_providers::driver::AgentContext;
 use swarm_store::{Store, StoreError, SubtaskSpec, TaskRecord, TriageKind};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::checks::{GateStatus, ProjectProfile, run_checks};
+use crate::conflicts::{self, ConflictScanError, ConflictWarning, ConflictWatch};
 use crate::dispatch::{EngineError, IdleAgent, Job, RetryJob, dispatch_task, retry_task};
 use crate::merge::{MergeError, MergeQueue, check_failure};
 use crate::orchestrator::{self, CliOrchestrator, OrchestratorError, Triage, override_of};
@@ -79,6 +81,8 @@ pub struct RunnerConfig {
     /// Most files a simple task may change before it needs the orchestrator's review (or the
     /// person's, when there is no orchestrator).
     pub simple_file_limit: usize,
+    /// How often to preview merges between active task branches and the target.
+    pub conflict_scan_every: Duration,
 }
 
 /// Default for [`RunnerConfig::simple_file_limit`].
@@ -86,6 +90,9 @@ pub const DEFAULT_SIMPLE_FILE_LIMIT: usize = 20;
 
 /// Default for [`RunnerConfig::max_retries`].
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
+
+/// Default for [`RunnerConfig::conflict_scan_every`].
+pub const DEFAULT_CONFLICT_SCAN_EVERY: Duration = Duration::from_secs(2 * 60);
 
 /// Why the runner stopped.
 #[derive(Debug, thiserror::Error)]
@@ -150,6 +157,7 @@ enum Done {
         agent: AgentId,
         headroom: Option<u16>,
     },
+    ConflictScan(Result<Vec<ConflictWarning>, ConflictScanError>),
 }
 
 /// How often each agent's usage headroom is read again (M3.4c).
@@ -198,6 +206,11 @@ pub struct Runner {
     retries: HashMap<TaskId, String>,
     /// Last known usage headroom per agent, and when it was asked for.
     headroom: HashMap<AgentId, (Option<u16>, std::time::Instant)>,
+    conflict_watch: ConflictWatch,
+    /// Last timer tick, or `None` when this Git lacks merge previews.
+    conflict_scan_tick: Option<Instant>,
+    conflict_scan_running: bool,
+    conflict_scan_failed: bool,
     queue: Arc<MergeQueue>,
     worktrees: Arc<Worktrees>,
     cancel: CancellationToken,
@@ -226,6 +239,10 @@ impl Runner {
             approved: HashMap::new(),
             retries: HashMap::new(),
             headroom: HashMap::new(),
+            conflict_watch: ConflictWatch::new(),
+            conflict_scan_tick: Some(Instant::now()),
+            conflict_scan_running: false,
+            conflict_scan_failed: false,
             queue,
             worktrees,
             cancel,
@@ -254,6 +271,13 @@ impl Runner {
             }
             if !report.did_something() {
                 // Something is running: wait for it (or a short tick) instead of spinning.
+                let mut wait = Duration::from_millis(500);
+                if !self.conflict_scan_running
+                    && !self.active.is_empty()
+                    && let Some(tick) = self.conflict_scan_tick
+                {
+                    wait = wait.min(self.cfg.conflict_scan_every.saturating_sub(tick.elapsed()));
+                }
                 tokio::select! {
                     done = self.work.join_next() => {
                         if let Some(done) = done {
@@ -261,7 +285,7 @@ impl Runner {
                             self.finish(store, done, &mut report)?;
                         }
                     }
-                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    () = tokio::time::sleep(wait) => {}
                     () = self.cancel.cancelled() => {}
                 }
             }
@@ -283,6 +307,7 @@ impl Runner {
         self.verify_reviewed(store, &mut report)?;
         self.merge_approved(store)?;
         self.close_parents(store, &mut report)?;
+        self.refresh_conflicts(store)?;
         Ok(report)
     }
 
@@ -328,6 +353,16 @@ impl Runner {
             Done::Headroom { agent, headroom } => {
                 if let Some(entry) = self.headroom.get_mut(&agent) {
                     entry.0 = headroom;
+                }
+            }
+            Done::ConflictScan(result) => {
+                self.conflict_scan_running = false;
+                match result {
+                    Ok(warnings) => {
+                        self.conflict_scan_failed = false;
+                        self.conflict_watch.record(store, &warnings)?;
+                    }
+                    Err(err) => self.log_conflict_scan_error(store, &err)?,
                 }
             }
             Done::Verify { task, result } => {
@@ -439,6 +474,65 @@ impl Runner {
                 }
             });
         }
+    }
+
+    fn refresh_conflicts(&mut self, store: &Store) -> Result<(), StoreError> {
+        let Some(tick) = self.conflict_scan_tick else {
+            return Ok(());
+        };
+        if self.conflict_scan_running || self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let due = tick.elapsed() >= self.cfg.conflict_scan_every;
+        if due {
+            self.conflict_scan_tick = Some(Instant::now());
+        } else if !self.conflict_watch.has_warnings() {
+            return Ok(());
+        }
+
+        match conflicts::active_runs(store) {
+            // Clear the last warnings even if all work ends before the next timer tick.
+            Ok(runs) if runs.is_empty() => self.conflict_watch.record(store, &[])?,
+            Ok(runs) if due => {
+                let repo = self.cfg.repo.clone();
+                let target = self.cfg.target.clone();
+                self.conflict_scan_running = true;
+                self.work.spawn(async move {
+                    let result = conflicts::scan_runs(&runs, &repo, &target)
+                        .await
+                        .map_err(ConflictScanError::from);
+                    Done::ConflictScan(result)
+                });
+            }
+            Ok(_) => {}
+            Err(err) => self.log_conflict_scan_error(store, &err.into())?,
+        }
+        Ok(())
+    }
+
+    fn log_conflict_scan_error(
+        &mut self,
+        store: &Store,
+        err: &ConflictScanError,
+    ) -> Result<(), StoreError> {
+        if matches!(err, ConflictScanError::Git(GitError::MergeTreeVersion(_))) {
+            self.conflict_scan_tick = None;
+            store.add_event(
+                "warning",
+                None,
+                None,
+                &format!("conflict scans disabled: {err}"),
+            )?;
+        } else if !self.conflict_scan_failed {
+            store.add_event(
+                "warning",
+                None,
+                None,
+                &format!("conflict scan failed: {err}"),
+            )?;
+            self.conflict_scan_failed = true;
+        }
+        Ok(())
     }
 
     /// A run that failed, or changed files it does not own, goes back to its agent (with the
