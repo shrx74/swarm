@@ -3,21 +3,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use serde_json::{Value, json};
-use swarm_core::{AgentId, SessionId, Timestamp};
+use swarm_core::{SessionId, Timestamp};
 use swarm_engine::{
     Answer, CliOrchestrator, Orchestrator, OrchestratorError, Review, ReviewError, ReviewInput,
     Verdict, review, review_json_schema,
 };
-use swarm_platform::profiles::AppDirs;
-use swarm_providers::driver::AgentContext;
 use swarm_providers::{ProviderError, RunStatus};
-use swarm_testkit::FakeProvider;
 use tokio_util::sync::CancellationToken;
+
+#[path = "support/orchestrator.rs"]
+mod fixture;
+use fixture::Fixture;
 
 struct Question {
     prompt: String,
@@ -249,32 +248,14 @@ async fn a_retry_without_a_session_keeps_the_review_input() {
     assert!(asked[1].prompt.contains("no JSON review object"));
 }
 
-struct Temp(PathBuf);
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[tokio::test]
 async fn the_cli_orchestrator_reads_a_structured_review_from_the_fake_agent() {
-    let tmp = Temp(std::env::temp_dir().join(format!("swarm review {}", std::process::id())));
-    std::fs::create_dir(&tmp.0).unwrap();
-    let exe = swarm_testkit::fake_agent_exe().expect("fake-agent is not built");
     let body = json!({"verdict": "fail", "reasons": ["Missing balance validation"]});
-    let provider = FakeProvider::new(exe.to_string_lossy().into_owned())
-        .with_args(["--structured", &body.to_string()]);
-    let app = AppDirs::new(tmp.0.join("Project Swarm"), &tmp.0.join("pretend temp")).unwrap();
-    let profile = app
-        .ensure_profile(&AgentId::new("orch").unwrap(), provider.kind)
-        .unwrap();
-    let ctx = AgentContext::resolve(&provider, profile).unwrap();
+    let fixture = Fixture::new("review", &["--structured", &body.to_string()]).await;
     let o = CliOrchestrator::new(
-        &provider,
-        &ctx,
-        tmp.0.clone(),
-        Duration::from_secs(30),
+        &fixture.provider,
+        &fixture.context,
+        fixture.checkout(),
         CancellationToken::new(),
     );
     let out = review(&o, &input(&[]), Some(session())).await.unwrap();

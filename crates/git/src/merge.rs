@@ -51,6 +51,22 @@ pub async fn rev_parse(repo: &Path, rev: &str) -> Result<String, GitError> {
     Ok(out.trim().to_owned())
 }
 
+/// The shared `.git` folder of the repository `path` belongs to (a worktree's main
+/// repository, or the repository itself), canonicalised.
+pub async fn common_git_dir(path: &Path) -> Result<std::path::PathBuf, GitError> {
+    let out = git(
+        path,
+        &[
+            "rev-parse".into(),
+            "--path-format=absolute".into(),
+            "--git-common-dir".into(),
+        ],
+    )
+    .await?;
+    let dir = std::path::PathBuf::from(out.trim());
+    dunce::canonicalize(&dir).map_err(|source| GitError::Io { path: dir, source })
+}
+
 /// Rebase the branch checked out in `worktree` onto `onto`.
 ///
 /// A conflict aborts the rebase so the worktree is left as it was; the conflicting paths are

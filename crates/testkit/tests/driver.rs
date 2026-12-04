@@ -51,6 +51,7 @@ fn request(s: &Setup, prompt: &str) -> RunRequest {
     RunRequest {
         prompt: prompt.to_owned(),
         worktree: s.worktree.clone(),
+        read_only: false,
         resume: None,
         output_schema: None,
         timeout: Duration::from_secs(30),

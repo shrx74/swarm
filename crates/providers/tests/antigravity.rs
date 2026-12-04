@@ -66,6 +66,7 @@ fn request() -> RunRequest {
     RunRequest {
         prompt: "say \"hi\"\nthen stop".into(),
         worktree: PathBuf::from(r"C:\work tree"),
+        read_only: false,
         resume: None,
         output_schema: None,
         timeout: Duration::from_secs(600),

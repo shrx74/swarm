@@ -23,7 +23,11 @@ pub use agents::{
     ADD_CAP_MAX, ADD_CAP_MIN, AgentsPanelState, ValidAddAgent, format_agent_title, format_cost_usd,
     format_load_line, format_usage_line, login_command, validate_add_form,
 };
-pub use board::{BOARD_STATES, BoardAction, CARD_PROMPT_CHARS, group_tasks_by_state};
+pub use board::{
+    BOARD_STATES, BoardAction, CARD_PROMPT_CHARS, DISCARD_CONFIRM, PreviewButtonState,
+    PreviewPanelState, RecoverButton, RecoverPanelState, group_tasks_by_state,
+    preview_button_state, recover_buttons_for_state,
+};
 pub use diff::{
     DiffLineKind, DiffPanelState, classify_diff_line, diff_line_color, show_diff_panel,
 };
@@ -105,6 +109,8 @@ struct SwarmApp {
     run_bar: RunBarState,
     output_panel: OutputPanelState,
     diff_panel: DiffPanelState,
+    recover_panel: RecoverPanelState,
+    preview_panel: PreviewPanelState,
 }
 
 impl SwarmApp {
@@ -126,6 +132,8 @@ impl SwarmApp {
             run_bar: RunBarState::default(),
             output_panel: OutputPanelState::default(),
             diff_panel: DiffPanelState::default(),
+            recover_panel: RecoverPanelState::default(),
+            preview_panel: PreviewPanelState::default(),
         }
     }
 
@@ -147,6 +155,7 @@ impl SwarmApp {
                     {
                         self.selected_task = None;
                         self.diff_panel.clear();
+                        self.recover_panel.clear_confirm();
                     }
                 }
                 Event::TaskQueued(_) => {}
@@ -158,6 +167,19 @@ impl SwarmApp {
                 }
                 Event::Diff { task, body } => {
                     self.diff_panel.apply_event(task, body);
+                }
+                Event::TaskAction { task, message } => {
+                    self.recover_panel.apply_task_action(task, message);
+                }
+                Event::Preview {
+                    task,
+                    port,
+                    message,
+                } => {
+                    self.preview_panel.apply_preview(task, port, message);
+                }
+                Event::PreviewAvailable { rojo } => {
+                    self.preview_panel.apply_preview_available(rojo);
                 }
                 Event::Error(message) => {
                     self.last_error = Some(message);
@@ -175,9 +197,32 @@ impl SwarmApp {
         match action {
             BoardAction::Select(None) => {
                 self.diff_panel.clear();
+                self.recover_panel.clear_confirm();
             }
-            BoardAction::Select(Some(task)) | BoardAction::LoadDiff(task) => {
+            BoardAction::Select(Some(task)) => {
+                self.recover_panel.clear_confirm();
                 self.request_diff(task);
+            }
+            BoardAction::LoadDiff(task) => {
+                self.request_diff(task);
+            }
+            BoardAction::Requeue(task) => {
+                self.send_command(Command::RequeueTask { task });
+            }
+            BoardAction::Accept(task) => {
+                self.send_command(Command::AcceptTask { task });
+            }
+            BoardAction::Discard(task) => {
+                self.send_command(Command::DiscardTask { task });
+            }
+            BoardAction::StartPreview(task) => {
+                self.send_command(Command::StartPreview {
+                    task,
+                    rojo: String::new(),
+                });
+            }
+            BoardAction::StopPreview(task) => {
+                self.send_command(Command::StopPreview { task });
             }
         }
     }
@@ -258,7 +303,16 @@ impl eframe::App for SwarmApp {
             self.selected_task,
             &mut self.event_follow_top,
         );
-        board::show_detail_panel(ui, &self.tasks, &self.events, self.selected_task);
+        if let Some(action) = board::show_detail_panel(
+            ui,
+            &self.tasks,
+            &self.events,
+            self.selected_task,
+            &mut self.recover_panel,
+            &self.preview_panel,
+        ) {
+            self.handle_board_action(action);
+        }
         if let Some(command) = diff::show_diff_panel(ui, &mut self.diff_panel) {
             self.send_command(command);
         }
@@ -300,6 +354,7 @@ mod tests {
             reason: None,
             agent_id: None,
             branch: None,
+            has_worktree: false,
         }
     }
 

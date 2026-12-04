@@ -127,7 +127,11 @@ impl Provider for CodexProvider {
                 [
                     "--json",
                     "--sandbox",
-                    "workspace-write",
+                    if request.read_only {
+                        "read-only"
+                    } else {
+                        "workspace-write"
+                    },
                     "-c",
                     "approval_policy=never",
                 ]
@@ -138,7 +142,11 @@ impl Provider for CodexProvider {
                     "resume",
                     "--json",
                     "-c",
-                    "sandbox_mode=workspace-write",
+                    if request.read_only {
+                        "sandbox_mode=read-only"
+                    } else {
+                        "sandbox_mode=workspace-write"
+                    },
                     "-c",
                     "approval_policy=never",
                 ]

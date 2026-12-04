@@ -115,8 +115,10 @@ fn config(s: &Setup) -> RunnerConfig {
         profile: ProjectProfile::without_checks("test"),
         run_timeout: Duration::from_secs(60),
         orchestrator_timeout: Duration::from_secs(30),
+        rate_limit_backoff: swarm_engine::DEFAULT_RATE_LIMIT_BACKOFF,
         max_retries: 2,
         simple_file_limit: 20,
+        conflict_scan_every: swarm_engine::DEFAULT_CONFLICT_SCAN_EVERY,
     }
 }
 

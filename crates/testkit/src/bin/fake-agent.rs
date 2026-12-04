@@ -7,6 +7,8 @@
 //!   --write <PATH>=<TEXT>  write TEXT to PATH (relative to cwd); repeatable
 //!   --sleep-ms <N>         sleep N ms before finishing
 //!   --rate-limit           emit a rate-limit error event and exit 2
+//!   --rate-limit-at-ms <N> emit a rate limit with an absolute Unix millisecond reset time
+//!   --rate-limit-if <TEXT> emit a rate limit without a reset time if the prompt contains TEXT
 //!   --exit-code <N>        exit with code N (default 0)
 //!   --garbage              emit a non-JSON line first (parsers must cope)
 //!   --stdin-echo           read all of stdin and emit it as a `stdin` event
@@ -25,13 +27,20 @@
 //!                          match wins over `--structured` (repeatable)
 //!   --write-if <NEEDLE>::<PATH>=<TEXT>
 //!                          like `--write` when the prompt contains NEEDLE (repeatable)
+//!   --remove-if <NEEDLE>::<PATH>
+//!                          delete PATH when the prompt contains NEEDLE (repeatable)
+//!   --exit-code-if <NEEDLE>=<N>
+//!                          like `--exit-code` when the prompt contains NEEDLE (first wins)
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
 //!   --usage-json <JSON>    print JSON and exit when followed by `usage --json` (agy status)
 //!   --echo-prompt          use the prompt as the result text
+//!   --result-from-file <PATH> use the file's initial contents as the result text
 //!   --crash                exit with code 3 right after the session/text events, no result
 //!   --login                create `$FAKE_AGENT_HOME/logged-in`, then exit
 //!   --login-interactive    print `tty=<bool>` and `Paste the code:`, read a line; `letmein`
 //!                          logs in (exit 0), anything else exits 1 (needs a terminal to matter)
+//!   serve <PROJECT>       accept Rojo arguments. A JSON project with `fakeAgentSleepMs`
+//!                         binds `servePort` on localhost and stays up for that many ms.
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -67,6 +76,8 @@ fn main() -> ExitCode {
     let mut writes: Vec<(String, String)> = Vec::new();
     let mut sleep_ms: u64 = 0;
     let mut rate_limit = false;
+    let mut rate_limit_at = None::<u64>;
+    let mut rate_limit_if = None;
     let mut exit_code: u8 = 0;
     let mut garbage = false;
     let mut stdin_echo = false;
@@ -82,8 +93,14 @@ fn main() -> ExitCode {
     let mut structured: Option<String> = None;
     let mut crash = false;
     let mut echo_prompt = false;
+    let mut result_from_file = None;
     let mut structured_if: Vec<(String, String)> = Vec::new();
     let mut write_if: Vec<(String, String, String)> = Vec::new();
+    let mut remove_if: Vec<(String, String)> = Vec::new();
+    let mut exit_code_if: Vec<(String, u8)> = Vec::new();
+    let mut preview_listener = None;
+    // Deferred so `--sleep-ms` applies to login status/create (M5.2b slow-check tests).
+    let mut login_mode: Option<&'static str> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -99,6 +116,21 @@ fn main() -> ExitCode {
                     structured_if.push((needle.to_owned(), json.to_owned()));
                 }
             }
+            "--remove-if" => {
+                if let Some((needle, path)) =
+                    args.next().as_deref().and_then(|s| s.split_once("::"))
+                {
+                    remove_if.push((needle.to_owned(), path.to_owned()));
+                }
+            }
+            "--exit-code-if" => {
+                if let Some((needle, code)) =
+                    args.next().as_deref().and_then(|s| s.rsplit_once('='))
+                    && let Ok(code) = code.parse()
+                {
+                    exit_code_if.push((needle.to_owned(), code));
+                }
+            }
             "--write-if" => {
                 if let Some((needle, write)) =
                     args.next().as_deref().and_then(|s| s.split_once("::"))
@@ -109,6 +141,8 @@ fn main() -> ExitCode {
             }
             "--sleep-ms" => sleep_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--rate-limit" => rate_limit = true,
+            "--rate-limit-at-ms" => rate_limit_at = args.next().and_then(|v| v.parse().ok()),
+            "--rate-limit-if" => rate_limit_if = args.next(),
             "--exit-code" => exit_code = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--garbage" => garbage = true,
             "--stdin-echo" => stdin_echo = true,
@@ -126,6 +160,29 @@ fn main() -> ExitCode {
             ),
             "--usage" => usage = args.next(),
             "--usage-json" => usage_json = args.next(),
+            "serve" => {
+                let project = args
+                    .next()
+                    .and_then(|path| std::fs::read_to_string(path).ok());
+                let project: Option<serde_json::Value> =
+                    project.and_then(|json| serde_json::from_str(&json).ok());
+                if let Some(project) = project
+                    && let Some(ms) = project
+                        .get("fakeAgentSleepMs")
+                        .and_then(serde_json::Value::as_u64)
+                    && let Some(port) = project.get("servePort").and_then(serde_json::Value::as_u64)
+                    && let Ok(port) = u16::try_from(port)
+                {
+                    match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+                        Ok(listener) => preview_listener = Some(listener),
+                        Err(err) => {
+                            eprintln!("fake-agent could not bind preview port {port}: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    sleep_ms = ms;
+                }
+            }
             "usage" => {
                 if let Some(json) = &usage_json
                     && args.next().as_deref() == Some("--json")
@@ -137,32 +194,46 @@ fn main() -> ExitCode {
             "--structured" => structured = args.next(),
             "--crash" => crash = true,
             "--echo-prompt" => echo_prompt = true,
-            "--login-interactive" => return interactive_login(),
-            "--login-status" | "--login" => {
-                let marker = std::env::var_os("FAKE_AGENT_HOME")
-                    .map(|h| std::path::PathBuf::from(h).join("logged-in"));
-                let Some(marker) = marker else {
-                    let _ = writeln!(std::io::stderr().lock(), "FAKE_AGENT_HOME is not set");
-                    return ExitCode::from(1);
-                };
-                if arg == "--login" {
-                    return match std::fs::write(&marker, "yes") {
-                        Ok(()) => ExitCode::SUCCESS,
-                        Err(_) => ExitCode::from(1),
-                    };
-                }
-                emit(&format!(
-                    "{{\"type\":\"login\",\"logged_in\":{}}}",
-                    marker.exists()
-                ));
-                return ExitCode::SUCCESS;
+            "--result-from-file" => {
+                result_from_file = args
+                    .next()
+                    .and_then(|path| std::fs::read_to_string(path).ok());
             }
+            "--login-interactive" => return interactive_login(),
+            "--login-status" => login_mode = Some("status"),
+            "--login" => login_mode = Some("create"),
             "--version" => {
                 emit("fake-agent 0.1.0");
                 return ExitCode::SUCCESS;
             }
             _ => {}
         }
+    }
+
+    let _preview_listener = preview_listener;
+
+    if let Some(mode) = login_mode {
+        if sleep_ms > 0 {
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        }
+        let marker = std::env::var_os("FAKE_AGENT_HOME")
+            .map(|h| std::path::PathBuf::from(h).join("logged-in"));
+        let Some(marker) = marker else {
+            let _ = writeln!(std::io::stderr().lock(), "FAKE_AGENT_HOME is not set");
+            return ExitCode::from(1);
+        };
+        return if mode == "create" {
+            match std::fs::write(&marker, "yes") {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(1),
+            }
+        } else {
+            emit(&format!(
+                "{{\"type\":\"login\",\"logged_in\":{}}}",
+                marker.exists()
+            ));
+            ExitCode::SUCCESS
+        };
     }
 
     if prompt_stdin {
@@ -172,6 +243,21 @@ fn main() -> ExitCode {
     for (needle, path, text) in &write_if {
         if prompt.contains(needle.as_str()) {
             writes.push((path.clone(), text.clone()));
+        }
+    }
+    if let Some((_, code)) = exit_code_if
+        .iter()
+        .find(|(needle, _)| prompt.contains(needle.as_str()))
+    {
+        exit_code = *code;
+    }
+    for (needle, path) in &remove_if {
+        if prompt.contains(needle.as_str()) {
+            let ok = std::fs::remove_file(path).is_ok();
+            emit(&format!(
+                "{{\"type\":\"file_remove\",\"path\":\"{}\",\"ok\":{ok}}}",
+                json_escape(path)
+            ));
         }
     }
     if let Some((_, json)) = structured_if
@@ -239,6 +325,17 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     }
 
+    if let Some(at) = rate_limit_at {
+        emit(&format!(
+            "{{\"type\":\"error\",\"kind\":\"rate_limit\",\"reset_at_ms\":{at}}}"
+        ));
+        emit("{\"type\":\"result\",\"is_error\":true}");
+        return ExitCode::from(2);
+    }
+    if rate_limit_if.is_some_and(|needle| prompt.contains(&needle)) {
+        emit("{\"type\":\"error\",\"kind\":\"rate_limit\"}");
+        return ExitCode::from(2);
+    }
     if rate_limit {
         emit("{\"type\":\"error\",\"kind\":\"rate_limit\",\"retry_after_s\":60}");
         return ExitCode::from(2);
@@ -266,6 +363,8 @@ fn main() -> ExitCode {
 
     let result_text = if echo_prompt {
         json_escape(&prompt)
+    } else if let Some(text) = result_from_file {
+        json_escape(&text)
     } else {
         "done".to_owned()
     };

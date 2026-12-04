@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::net::{Ipv4Addr, TcpListener};
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
@@ -177,7 +178,7 @@ fn is_port_free(port: u16) -> bool {
 }
 
 /// Read `project_file` from `worktree`, override its top-level `servePort` with `port`, and write
-/// the result to `.swarm-preview.project.json` in `worktree`.
+/// the result to `.swarm-preview.project.json` beside the source project.
 ///
 /// `project_file` must be a plain relative path inside `worktree`; absolute paths and any `..`
 /// component are rejected.
@@ -203,17 +204,45 @@ pub fn write_preview_project(
     };
     obj.insert("servePort".to_owned(), serde_json::Value::from(port));
 
-    let dest_path = worktree.join(PREVIEW_PROJECT_FILE);
+    let parent = rel.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let dest_dir = if let Some(parent) = parent {
+        let canonical_dir = |path: &Path| {
+            dunce::canonicalize(path).map_err(|source| PreviewError::WriteProject {
+                path: path.join(PREVIEW_PROJECT_FILE),
+                source,
+            })
+        };
+        let dir = canonical_dir(&worktree.join(parent))?;
+        if !dir.starts_with(canonical_dir(worktree)?) {
+            return Err(PreviewError::InvalidProjectFile {
+                path: rel.to_path_buf(),
+                reason: "project directory must be inside the worktree",
+            });
+        }
+        dir
+    } else {
+        worktree.to_path_buf()
+    };
+    let dest_path = dest_dir.join(PREVIEW_PROJECT_FILE);
     let mut rendered =
         serde_json::to_string_pretty(&value).map_err(|source| PreviewError::WriteProject {
             path: dest_path.clone(),
             source: std::io::Error::other(source),
         })?;
     rendered.push('\n');
-    std::fs::write(&dest_path, rendered).map_err(|source| PreviewError::WriteProject {
-        path: dest_path.clone(),
-        source,
-    })?;
+    let mut file =
+        std::fs::File::create_new(&dest_path).map_err(|source| PreviewError::WriteProject {
+            path: dest_path.clone(),
+            source,
+        })?;
+    if let Err(source) = file.write_all(rendered.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(PreviewError::WriteProject {
+            path: dest_path,
+            source,
+        });
+    }
     Ok(dest_path)
 }
 
@@ -274,6 +303,67 @@ pub fn serve_command(preview_file: &Path) -> (String, Vec<String>) {
     )
 }
 
+/// Whether a project profile runs Rojo (so the app may offer a per-task preview).
+pub fn profile_has_rojo(profile: &crate::checks::ProjectProfile) -> bool {
+    profile
+        .checks()
+        .iter()
+        .any(|check| check.program.trim() == "rojo")
+}
+
+/// Task states that keep a worktree on disk and may host a preview.
+pub fn previewable_state(state: &str) -> bool {
+    matches!(state, "running" | "reviewing" | "held")
+}
+
+/// Delete a generated `.swarm-preview.project.json`. Missing files are ignored.
+pub fn remove_preview_project(path: &Path) -> Result<(), PreviewError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(PreviewError::WriteProject {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Allocate a port, write the preview project, and start the server.
+///
+/// On failure the port is released. Requires an active Tokio runtime
+/// ([`PreviewServer::start_project`]).
+pub fn start_managed(
+    pool: &mut PortPool,
+    task: TaskId,
+    worktree: &Path,
+    project_file: &str,
+    rojo: &str,
+) -> Result<PreviewServer, PreviewError> {
+    let port = pool.allocate(task)?;
+    match PreviewServer::start_project(worktree, project_file, port, rojo) {
+        Ok(server) => Ok(server),
+        Err(err) => {
+            pool.release(task);
+            Err(err)
+        }
+    }
+}
+
+/// Stop a preview server, remove its project file, and release its port.
+pub async fn stop_managed(
+    pool: &mut PortPool,
+    task: TaskId,
+    server: PreviewServer,
+) -> Result<(), PreviewError> {
+    let project_path = server.project_path().map(Path::to_path_buf);
+    server.stop().await;
+    pool.release(task);
+    if let Some(path) = project_path {
+        remove_preview_project(&path)?;
+    }
+    Ok(())
+}
+
 /// A running `rojo serve` process (or stand-in executable) serving one task's preview port.
 ///
 /// The child process runs through `swarm_platform::process` on a background Tokio task with a
@@ -282,6 +372,7 @@ pub fn serve_command(preview_file: &Path) -> (String, Vec<String>) {
 #[derive(Debug)]
 pub struct PreviewServer {
     port: u16,
+    project_path: Option<PathBuf>,
     cancel: CancellationToken,
     running: Arc<AtomicBool>,
     recent_output: Arc<Mutex<VecDeque<String>>>,
@@ -294,14 +385,29 @@ impl PreviewServer {
     /// `rojo` is the executable name or path (usually `"rojo"`). If blank, the default program
     /// from [`serve_command`] is used.
     pub fn start(worktree: &Path, port: u16, rojo: &str) -> Result<Self, PreviewError> {
-        let preview_file = write_preview_project(worktree, DEFAULT_PROJECT_FILE, port)?;
-        let (default_program, args) = serve_command(&preview_file);
+        Self::start_project(worktree, DEFAULT_PROJECT_FILE, port, rojo)
+    }
+
+    /// Start Rojo with a preview copy of a worktree-relative project file.
+    /// The caller removes the generated file after the server stops.
+    pub fn start_project(
+        worktree: &Path,
+        project_file: &str,
+        port: u16,
+        rojo: &str,
+    ) -> Result<Self, PreviewError> {
+        tokio::runtime::Handle::try_current().map_err(|_| PreviewError::NoRuntime)?;
+        let preview_file = write_preview_project(worktree, project_file, port)?;
+        let (default_program, mut args) = serve_command(dunce::simplified(&preview_file));
+        args.extend(["--address".to_owned(), Ipv4Addr::LOCALHOST.to_string()]);
         let program = if rojo.trim().is_empty() {
             default_program
         } else {
             rojo.to_owned()
         };
-        Self::start_with(worktree, port, program, args)
+        let mut server = Self::start_with(worktree, port, program, args)?;
+        server.project_path = Some(preview_file);
+        Ok(server)
     }
 
     /// Start an arbitrary program and argument list in `worktree` as a preview server on `port`.
@@ -346,6 +452,7 @@ impl PreviewServer {
 
         Ok(Self {
             port,
+            project_path: None,
             cancel,
             running,
             recent_output,
@@ -356,6 +463,11 @@ impl PreviewServer {
     /// Preview port this server was started for.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Path of the generated project, if this server started from a Rojo project.
+    pub fn project_path(&self) -> Option<&Path> {
+        self.project_path.as_deref()
     }
 
     /// Most recent output lines (up to [`RECENT_OUTPUT_LIMIT`]) from stdout and stderr.
@@ -373,13 +485,19 @@ impl PreviewServer {
             && self.task.as_ref().is_some_and(|task| !task.is_finished())
     }
 
+    /// Wait for the process and its output collector to finish. Safe to cancel and call again.
+    pub async fn wait(&mut self) {
+        if let Some(task) = &mut self.task {
+            let _ = task.await;
+            self.task = None;
+        }
+        self.running.store(false, Ordering::Release);
+    }
+
     /// Cancel the preview process (killing its process tree) and wait for the task to finish.
     pub async fn stop(mut self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-        self.running.store(false, Ordering::Release);
+        self.wait().await;
     }
 }
 
@@ -399,7 +517,12 @@ fn push_recent_line(buf: &Mutex<VecDeque<String>>, line: String) {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )]
 
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::{Path, PathBuf};
@@ -518,23 +641,36 @@ mod tests {
 
     #[test]
     fn release_frees_port_for_reuse() {
-        let (probe, port) = bind_ephemeral();
-        drop(probe);
-        let mut pool = PortPool::new(port..=port);
+        const MAX_ATTEMPTS: usize = 10;
+        for _ in 0..MAX_ATTEMPTS {
+            let (probe, port) = bind_ephemeral();
+            drop(probe);
+            let mut pool = PortPool::new(port..=port);
 
-        let first = pool.allocate(TaskId(1)).unwrap();
-        assert_eq!(first, port);
-        assert!(matches!(
-            pool.allocate(TaskId(2)),
-            Err(PreviewError::NoFreePort { .. })
-        ));
+            let first = match pool.allocate(TaskId(1)) {
+                Ok(allocated) => allocated,
+                Err(PreviewError::NoFreePort { .. }) => continue,
+                Err(err) => panic!("unexpected error allocating port {port}: {err}"),
+            };
+            assert_eq!(first, port);
+            assert!(matches!(
+                pool.allocate(TaskId(2)),
+                Err(PreviewError::NoFreePort { .. })
+            ));
 
-        pool.release(TaskId(1));
-        assert_eq!(pool.port_of(TaskId(1)), None);
+            pool.release(TaskId(1));
+            assert_eq!(pool.port_of(TaskId(1)), None);
 
-        let reused = pool.allocate(TaskId(2)).unwrap();
-        assert_eq!(reused, port);
-        assert_eq!(pool.port_of(TaskId(2)), Some(port));
+            let reused = match pool.allocate(TaskId(2)) {
+                Ok(allocated) => allocated,
+                Err(PreviewError::NoFreePort { .. }) => continue,
+                Err(err) => panic!("unexpected error re-allocating port {port}: {err}"),
+            };
+            assert_eq!(reused, port);
+            assert_eq!(pool.port_of(TaskId(2)), Some(port));
+            return;
+        }
+        panic!("ephemeral port was reclaimed by another socket on all {MAX_ATTEMPTS} attempts");
     }
 
     #[test]

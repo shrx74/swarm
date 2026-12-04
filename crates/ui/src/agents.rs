@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use swarm_core::ProviderKind;
-use swarm_engine::{AgentRow, Command};
+use swarm_engine::{AgentRow, Command, LOGIN_STATUS_CHECKING};
 
 /// Concurrency caps the add form offers (store allows up to 16).
 pub const ADD_CAP_MIN: u8 = 1;
@@ -215,11 +215,16 @@ fn show_agent_row(
     let status = state
         .login_status
         .get(&agent.id)
-        .map(String::as_str)
-        .unwrap_or("not checked");
+        .cloned()
+        .unwrap_or_else(|| "not checked".into());
+    let checking = status == LOGIN_STATUS_CHECKING;
     ui.horizontal(|ui| {
         ui.label(format!("login: {status}"));
-        if ui.button("Check").clicked() {
+        if ui
+            .add_enabled(!checking, egui::Button::new("Check"))
+            .clicked()
+        {
+            state.set_login_status(agent.id.clone(), LOGIN_STATUS_CHECKING.into());
             commands.push(Command::CheckLogin {
                 id: agent.id.clone(),
             });
@@ -399,5 +404,16 @@ mod tests {
         assert!(state.login_status.contains_key("a"));
         assert!(!state.login_status.contains_key("b"));
         assert!(state.confirm_remove.is_none());
+    }
+
+    #[test]
+    fn checking_status_matches_engine_constant() {
+        assert_eq!(LOGIN_STATUS_CHECKING, "checking…");
+        let mut state = AgentsPanelState::default();
+        state.set_login_status("a".into(), LOGIN_STATUS_CHECKING.into());
+        assert_eq!(
+            state.login_status.get("a").map(String::as_str),
+            Some(LOGIN_STATUS_CHECKING)
+        );
     }
 }

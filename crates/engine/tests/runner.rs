@@ -11,8 +11,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use swarm_core::{AgentId, TaskState};
-use swarm_engine::{ProjectProfile, Runner, RunnerAgent, RunnerConfig};
+use swarm_core::{AgentId, TaskId, TaskState};
+use swarm_engine::orchestrator::{OrchestratorCheckout, OrchestratorCheckouts, plan};
+use swarm_engine::{
+    CliOrchestrator, MergeQueue, PlanInput, ProjectProfile, Runner, RunnerAgent, RunnerConfig,
+};
+use swarm_git::Worktrees;
 use swarm_platform::process::{self, ProcessSpec, Stream};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
@@ -111,8 +115,10 @@ fn config(s: &Setup) -> RunnerConfig {
         profile: ProjectProfile::without_checks("test"),
         run_timeout: Duration::from_secs(60),
         orchestrator_timeout: Duration::from_secs(30),
+        rate_limit_backoff: swarm_engine::DEFAULT_RATE_LIMIT_BACKOFF,
         max_retries: 2,
         simple_file_limit: 20,
+        conflict_scan_every: swarm_engine::DEFAULT_CONFLICT_SCAN_EVERY,
     }
 }
 
@@ -137,6 +143,117 @@ fn kinds(store: &Store, task: swarm_core::TaskId) -> Vec<(String, String)> {
         .into_iter()
         .map(|e| (e.kind, e.message))
         .collect()
+}
+
+#[tokio::test]
+async fn conflict_timer_warns_while_both_tasks_are_running() {
+    let s = setup("conflict-timer").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let a = store.add_task("!quick first edit").unwrap().id;
+    let b = store.add_task("!quick second edit").unwrap().id;
+    let agents = vec![
+        agent(
+            &s.app,
+            "w1",
+            &["--write", "shared.txt=first", "--sleep-ms", "120000"],
+        ),
+        agent(
+            &s.app,
+            "w2",
+            &["--write", "shared.txt=second", "--sleep-ms", "120000"],
+        ),
+    ];
+    let mut cfg = config(&s);
+    cfg.conflict_scan_every = Duration::from_millis(200);
+    cfg.run_timeout = Duration::from_secs(150);
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    let pair = format!("{a} and {b} conflict in: shared.txt");
+
+    let observe = async {
+        let observer = Store::open(&s.db).unwrap();
+        let paths = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let (Some(first), Some(second)) =
+                    (observer.task_run(a).unwrap(), observer.task_run(b).unwrap())
+                    && std::fs::read_to_string(first.worktree.join("shared.txt"))
+                        .as_deref()
+                        .ok()
+                        == Some("first")
+                    && std::fs::read_to_string(second.worktree.join("shared.txt"))
+                        .as_deref()
+                        .ok()
+                        == Some("second")
+                {
+                    break [first.worktree, second.worktree];
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("both fake agents should write their files");
+        // Merge previews use committed tips. Publish the fixture edits while the workers sleep.
+        for path in paths {
+            git(&path, &["add", "shared.txt"]).await;
+            git(&path, &["commit", "-m", "publish fixture edit"]).await;
+        }
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let board = observer.board_snapshot(100).unwrap();
+                if board.events.iter().any(|event| {
+                    event.kind == "conflict_warning"
+                        && event.task_id == Some(a)
+                        && event.message == pair
+                }) {
+                    for task in [a, b] {
+                        assert_eq!(
+                            board.tasks.iter().find(|row| row.id == task).unwrap().state,
+                            "running"
+                        );
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the timer should report the pair while both workers are still running");
+        // Release the sleeping workers via the normal per-task cancellation path.
+        for task in [a, b] {
+            assert!(observer.request_cancel(task).unwrap());
+        }
+    };
+    let (result, ()) = tokio::join!(runner.run_until_idle(&mut store), observe);
+    result.unwrap();
+
+    let log = kinds(&store, a);
+    assert_eq!(
+        log.iter()
+            .filter(|(kind, message)| kind == "conflict_warning" && message == &pair)
+            .count(),
+        1
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|(kind, message)| kind == "conflict_cleared"
+                && message == &format!("Cleared: {pair}"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn conflict_timer_does_not_keep_an_empty_runner_alive() {
+    let s = setup("conflict-idle").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let mut cfg = config(&s);
+    // Always due, so an accidental idle scan would keep the join set busy.
+    cfg.conflict_scan_every = Duration::ZERO;
+    let mut runner = Runner::new(cfg, Vec::new(), None, CancellationToken::new()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), runner.run_until_idle(&mut store))
+        .await
+        .expect("an empty runner should return without spawning a scan")
+        .unwrap();
+    assert!(store.board_snapshot(100).unwrap().events.is_empty());
 }
 
 #[tokio::test]
@@ -207,6 +324,379 @@ async fn one_agent_takes_queued_tasks_one_after_another() {
             kinds(&store, id)
         );
     }
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_reuses_a_clean_checkout_for_two_triage_questions() {
+    let s = setup("reuse-triage").await;
+    std::fs::write(s.repo.join("README"), "simple").unwrap();
+    git(&s.repo, &["commit", "-am", "set initial triage answer"]).await;
+    let mut store = Store::open(&s.db).unwrap();
+    let first = store.add_task("first triage").unwrap().id;
+    let orch = agent(
+        &s.app,
+        "zorch",
+        &[
+            "--result-from-file",
+            "README",
+            "--write-if",
+            "first triage::README=multi",
+            "--write-if",
+            "first triage::scratch.txt=dirty",
+        ],
+    );
+    let mut runner = Runner::new(
+        config(&s),
+        vec![orch, agent(&s.app, "w1", &["--say", "ok"])],
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+
+    runner.step(&mut store).await.unwrap();
+    let [path]: [PathBuf; 1] = orchestrator_creations(&store, first).try_into().unwrap();
+    assert!(path.is_dir());
+    assert!(!path.join("scratch.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(path.join("README")).unwrap(),
+        "simple"
+    );
+    assert!(
+        kinds(&store, first)
+            .iter()
+            .any(|(kind, message)| { kind == "warning" && message.contains("scratch.txt") })
+    );
+    assert_eq!(store.task_triage(first).unwrap(), Some(TriageKind::Simple));
+
+    // The second answer can only come from the latest target. The worker for the first
+    // task makes no changes, so it can still merge after this update.
+    std::fs::write(s.repo.join("README"), "SIMPLE").unwrap();
+    git(&s.repo, &["commit", "-am", "advance target"]).await;
+    let second = store.add_task("second triage").unwrap().id;
+    runner.step(&mut store).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(path.join("README")).unwrap(),
+        "SIMPLE"
+    );
+    assert_eq!(store.task_triage(second).unwrap(), Some(TriageKind::Simple));
+    assert!(
+        kinds(&store, second)
+            .iter()
+            .any(|(kind, message)| { kind == "triage" && message == "simple (orchestrator)" })
+    );
+    assert!(orchestrator_creations(&store, second).is_empty());
+
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(&s.worktrees).unwrap().count(), 0);
+}
+
+fn orchestrator_creations(store: &Store, task: TaskId) -> Vec<PathBuf> {
+    kinds(store, task)
+        .into_iter()
+        .filter(|(kind, _)| kind == "worktree")
+        .filter_map(|(_, message)| {
+            message
+                .strip_prefix("created orchestrator worktree ")
+                .map(PathBuf::from)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_keeps_two_concurrent_plans_isolated() {
+    // The runner plans sequentially today. Exercise the shared pool with real planning
+    // calls concurrently, as the runner already does for review calls.
+    let s = setup("parallel-plans").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let first = store.add_task("first plan").unwrap().id;
+    let second = store.add_task("second plan").unwrap().id;
+    let pool = OrchestratorCheckouts::new(
+        Arc::new(Worktrees::new(s.worktrees.clone()).unwrap()),
+        s.db.clone(),
+    );
+    let orch = agent(
+        &s.app,
+        "orch",
+        &[
+            "--write-if",
+            "first plan::first.ready=yes",
+            "--write-if",
+            "second plan::second.ready=yes",
+            "--sleep-ms",
+            "120000",
+        ],
+    );
+    let cfg = config(&s);
+    let cancel = CancellationToken::new();
+    let cli = |task| {
+        CliOrchestrator::new(
+            orch.provider.as_ref(),
+            &orch.context,
+            OrchestratorCheckout {
+                pool: &pool,
+                repo: &s.repo,
+                target: &cfg.target,
+                timeout: Duration::from_secs(120),
+                task,
+                agent: &orch.id,
+            },
+            cancel.clone(),
+        )
+    };
+    let a = cli(first);
+    let b = cli(second);
+    let first_input = PlanInput {
+        task: "first plan",
+        profile_name: "test",
+        checks: vec![],
+    };
+    let second_input = PlanInput {
+        task: "second plan",
+        ..first_input.clone()
+    };
+    let observe = async {
+        let observer = Store::open(&s.db).unwrap();
+        let paths = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let ([a], [b]) = (
+                    orchestrator_creations(&observer, first).as_slice(),
+                    orchestrator_creations(&observer, second).as_slice(),
+                ) && a.join("first.ready").is_file()
+                    && b.join("second.ready").is_file()
+                {
+                    break (a.clone(), b.clone());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        cancel.cancel();
+        paths.expect("both planning agents should be running")
+    };
+    let (first_result, second_result, (a, b)) =
+        tokio::join!(plan(&a, &first_input), plan(&b, &second_input), observe);
+    assert!(first_result.unwrap_err().to_string().contains("cancelled"));
+    assert!(second_result.unwrap_err().to_string().contains("cancelled"));
+    assert_ne!(a, b);
+    pool.cleanup(&mut store).await.unwrap();
+    assert!(!a.exists());
+    assert!(!b.exists());
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_replaces_a_broken_checkout_and_cleans_up_on_drop() {
+    let s = setup("replace-checkout").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let first = store.add_task("first triage").unwrap().id;
+    let mut runner = Runner::new(
+        config(&s),
+        vec![agent(&s.app, "orch", &["--result-from-file", "README"])],
+        Some(AgentId::new("orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    std::fs::write(s.repo.join("README"), "simple").unwrap();
+    git(&s.repo, &["commit", "-am", "set triage answer"]).await;
+    runner.step(&mut store).await.unwrap();
+    let [old]: [PathBuf; 1] = orchestrator_creations(&store, first).try_into().unwrap();
+    let git_dir = git(&old, &["rev-parse", "--absolute-git-dir"]).await;
+    std::fs::write(PathBuf::from(git_dir).join("index.lock"), "").unwrap();
+
+    let second = store.add_task("second triage").unwrap().id;
+    runner.step(&mut store).await.unwrap();
+    let [new]: [PathBuf; 1] = orchestrator_creations(&store, second).try_into().unwrap();
+    assert_ne!(old, new);
+    assert!(!old.exists());
+    assert!(new.exists());
+    assert!(kinds(&store, second).iter().any(|(kind, message)| {
+        kind == "warning" && message.starts_with("could not reset orchestrator worktree ")
+    }));
+    assert!(
+        kinds(&store, second)
+            .iter()
+            .any(|(kind, message)| { kind == "triage" && message == "simple (orchestrator)" })
+    );
+
+    drop(runner);
+    assert!(!new.exists());
+    assert!(kinds(&store, second).iter().any(|(kind, message)| {
+        kind == "worktree"
+            && message == &format!("orchestrator worktree removed: {}", new.display())
+    }));
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_recovers_only_abandoned_checkouts() {
+    let s = setup("recover-checkout").await;
+    let mut store = Store::open(&s.db).unwrap();
+    std::fs::create_dir(&s.worktrees).unwrap();
+    let abandoned = s.worktrees.join("orch-2147483647-123-0");
+    let live = s
+        .worktrees
+        .join(format!("orch-{}-123-1", std::process::id()));
+    let unrelated = s.worktrees.join("orch-unrelated");
+    for path in [&abandoned, &live, &unrelated] {
+        git(
+            &s.repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                "--lock",
+                path.to_str().unwrap(),
+            ],
+        )
+        .await;
+    }
+    let mut runner = Runner::new(config(&s), vec![], None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    assert!(!abandoned.exists());
+    assert!(live.exists());
+    assert!(unrelated.exists());
+    assert!(
+        store
+            .board_snapshot(100)
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| {
+                event.kind == "worktree"
+                    && event.message.starts_with("orchestrator worktree removed: ")
+                    && event.message.ends_with("orch-2147483647-123-0")
+            })
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_discards_planning_edits_before_the_task_merges() {
+    let s = setup("planning-isolated").await;
+    let original_readme = std::fs::read(s.repo.join("README")).unwrap();
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan add a.txt").unwrap().id;
+    let plan = one_subtask_plan();
+    let agents = vec![
+        agent(
+            &s.app,
+            "orch",
+            &[
+                "--structured",
+                &plan,
+                "--structured-if",
+                PASS,
+                "--write-if",
+                "Produce a JSON plan::README=from the planner",
+                "--write-if",
+                "Produce a JSON plan::planner-only.txt=scratch",
+            ],
+        ),
+        agent(&s.app, "w1", &["--write", "a.txt=right"]),
+    ];
+    let mut runner = Runner::new(
+        config(&s),
+        agents,
+        Some(AgentId::new("orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let events = kinds(&store, parent);
+    let cwd = events
+        .iter()
+        .filter(|(kind, _)| kind == "worktree")
+        .find_map(|(_, message)| message.strip_prefix("created orchestrator worktree "))
+        .expect("planning worktree was created");
+    let cwd = std::path::Path::new(cwd);
+    assert_ne!(cwd, s.repo);
+    assert!(cwd.starts_with(dunce::canonicalize(&s.worktrees).unwrap()));
+    for file in ["README", "planner-only.txt"] {
+        assert!(
+            events.iter().any(|(kind, message)| {
+                kind == "warning"
+                    && message.contains(file)
+                    && message.contains(cwd.to_string_lossy().as_ref())
+            }),
+            "{events:?}"
+        );
+    }
+    assert!(events.iter().any(|(kind, message)| {
+        kind == "worktree"
+            && message == &format!("orchestrator worktree removed: {}", cwd.display())
+    }));
+    assert!(!cwd.exists());
+    assert_eq!(
+        std::fs::read(s.repo.join("README")).unwrap(),
+        original_readme
+    );
+    assert!(!s.repo.join("planner-only.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("a.txt")).unwrap(),
+        "right"
+    );
+    assert_eq!(
+        *store.task(parent).unwrap().unwrap().state(),
+        TaskState::Merged
+    );
+    assert_eq!(std::fs::read_dir(&s.worktrees).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn orchestrator_worktree_is_removed_when_the_runner_cancels_a_review() {
+    let s = setup("cancel-review").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let task = store.add_task("!quick add two files").unwrap().id;
+    let agents = vec![
+        agent(
+            &s.app,
+            "zorch",
+            &["--write", "review-only.txt=scratch", "--sleep-ms", "120000"],
+        ),
+        agent(&s.app, "w1", &["--write", "a.txt=a", "--write", "b.txt=b"]),
+    ];
+    let mut cfg = config(&s);
+    cfg.simple_file_limit = 1;
+    cfg.orchestrator_timeout = Duration::from_secs(120);
+    let cancel = CancellationToken::new();
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        cancel.clone(),
+    )
+    .unwrap();
+
+    let observe = async {
+        let observer = Store::open(&s.db).unwrap();
+        let path = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                for (kind, message) in kinds(&observer, task) {
+                    if kind == "worktree"
+                        && let Some(path) = message.strip_prefix("created orchestrator worktree ")
+                        && PathBuf::from(path).join("review-only.txt").is_file()
+                    {
+                        return PathBuf::from(path);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("reviewer should write into the disposable worktree");
+        cancel.cancel();
+        path
+    };
+    let (result, path) = tokio::join!(runner.run_until_idle(&mut store), observe);
+    result.unwrap();
+
+    assert!(!path.exists());
+    assert!(!s.repo.join("review-only.txt").exists());
+    assert!(kinds(&store, task).iter().any(|(kind, message)| {
+        kind == "worktree"
+            && message == &format!("orchestrator worktree removed: {}", path.display())
+    }));
 }
 
 #[tokio::test]
@@ -475,6 +965,148 @@ async fn a_simple_task_that_fails_its_checks_is_retried_with_the_check_output() 
         "{log:?}"
     );
     assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+    // Verification already ran the checks at this commit and main did not move.
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "checks" && m.contains("checks already passed")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn post_rebase_check_failure_retries_the_same_session_and_merges() {
+    let (s, store, task) = run_post_rebase_check_failure("rebase-retry", 1).await;
+    let log = kinds(&store, task);
+    assert_eq!(
+        store.task(task).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    let retries: Vec<_> = log.iter().filter(|(kind, _)| kind == "retry").collect();
+    assert_eq!(retries.len(), 1, "{log:?}");
+    assert!(retries[0].1.contains("resuming session fake-session-1"));
+    assert!(
+        retries[0]
+            .1
+            .contains("checks failed after rebasing onto the latest main")
+    );
+    assert!(s.repo.join("first.txt").is_file());
+    assert!(!s.repo.join("second.txt").exists());
+    assert!(s.repo.join("fixed.txt").is_file(), "{log:?}");
+    // The original commit is still in history, followed by the fix in the same branch.
+    let history = git(&s.repo, &["log", "--format=%s"]).await;
+    assert_eq!(
+        history
+            .lines()
+            .filter(|line| *line == format!("swarm: {task}"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn post_rebase_check_failure_without_retries_is_held() {
+    let (s, store, task) = run_post_rebase_check_failure("rebase-hold", 0).await;
+    let log = kinds(&store, task);
+    let record = store.task(task).unwrap().unwrap();
+    assert!(
+        matches!(record.state(), TaskState::Held { reason }
+            if reason.contains("checks failed after rebasing onto the latest main")),
+        "{:?} {log:?}",
+        record.state()
+    );
+    assert!(log.iter().any(|(kind, _)| kind == "hold"));
+    assert!(!log.iter().any(|(kind, _)| kind == "retry"));
+    assert!(
+        store
+            .task_output(task)
+            .unwrap()
+            .unwrap()
+            .contains("incompatible files")
+    );
+    assert!(!s.repo.join("second.txt").exists());
+    let run = store.task_run(task).unwrap().unwrap();
+    assert!(run.worktree.join("second.txt").is_file());
+    assert_eq!(
+        git(&run.worktree, &["rev-parse", "HEAD^"]).await,
+        git(&s.repo, &["rev-parse", "HEAD"]).await
+    );
+}
+
+async fn run_post_rebase_check_failure(tag: &str, max_retries: u32) -> (Setup, Store, TaskId) {
+    let s = setup(tag).await;
+    let profile = s._tmp.0.join("profile.toml");
+    std::fs::write(
+        &profile,
+        r#"version = 1
+name = "test"
+[[checks]]
+program = "git"
+args = ["-c", '''alias.swarm-check=!if test -f first.txt && test -f second.txt; then printf '%s %s\n' incompatible files; exit 1; fi''', "swarm-check"]
+"#,
+    )
+    .unwrap();
+    let mut cfg = config(&s);
+    cfg.profile = ProjectProfile::load(&profile).unwrap();
+    cfg.max_retries = max_retries;
+    let mut store = Store::open(&s.db).unwrap();
+    let first = store.add_task("!quick add first").unwrap().id;
+    let second = store.add_task("!quick add second").unwrap().id;
+    let agents = vec![
+        agent(&s.app, "w1", &["--write", "first.txt=first"]),
+        agent(
+            &s.app,
+            "w2",
+            &[
+                "--write-if",
+                "add second::second.txt=second",
+                "--remove-if",
+                "checks failed after rebasing::second.txt",
+                "--write-if",
+                "incompatible files::fixed.txt=fixed",
+            ],
+        ),
+    ];
+    let cancel = CancellationToken::new();
+    let mut runner = Runner::new(cfg.clone(), agents, None, cancel.clone()).unwrap();
+    assert_eq!(
+        runner.step(&mut store).await.unwrap().started,
+        [first, second]
+    );
+    // Both branches start at the original main. Merge the first before letting the runner
+    // advance the second, independent of agent and check timing.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if [first, second]
+                .iter()
+                .all(|&id| store.task(id).unwrap().unwrap().state() == &TaskState::Reviewing)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let merged = MergeQueue::new(&s.repo, "main")
+        .unwrap()
+        .merge(&mut store, first, &cfg.profile, &worktrees(&s), cancel)
+        .await
+        .unwrap();
+    assert_eq!(merged.state, TaskState::Merged);
+
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, second);
+    let approved = log
+        .iter()
+        .position(|(kind, msg)| kind == "review" && msg == "approved: 1 check(s) passed")
+        .unwrap();
+    let rebase_failure = log
+        .iter()
+        .position(|(kind, msg)| kind == "checks" && msg.contains("checks failed after rebasing"))
+        .unwrap();
+    assert!(approved < rebase_failure, "{log:?}");
+    (s, store, second)
 }
 
 #[tokio::test]
@@ -626,5 +1258,370 @@ async fn a_simple_task_that_edits_a_file_another_running_task_owns_is_held() {
     assert_eq!(
         std::fs::read_to_string(s.repo.join("shared.txt")).unwrap(),
         "planned"
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_fails_is_sent_back_with_its_output_and_can_still_merge() {
+    let s = setup("runfail").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick flaky").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--say",
+            "compile error in shop",
+            "--exit-code",
+            "1",
+            "--exit-code-if",
+            "did not pass=0",
+            "--write-if",
+            "compile error in shop::fixed.txt=ok",
+        ],
+    )];
+    let mut runner = Runner::new(config(&s), agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert!(log.iter().any(|(k, _)| k == "run_failed"), "{log:?}");
+    assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+    // The retry prompt carried the failed run's output.
+    assert!(s.repo.join("fixed.txt").is_file(), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_failing_run_is_held_once_its_retries_are_used_up() {
+    let s = setup("runfailcap").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick broken").unwrap().id;
+    let agents = vec![agent(&s.app, "w1", &["--exit-code", "1"])];
+    let mut runner = Runner::new(config(&s), agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason } if reason.contains("run failed")),
+        "{state:?} {log:?}"
+    );
+    assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 2);
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "hold" && m.contains("no retries left")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn stray_files_are_sent_back_to_be_reverted() {
+    let s = setup("stray").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan one file").unwrap().id;
+    let plan = one_subtask_plan();
+    let agents = vec![
+        agent(
+            &s.app,
+            "zorch",
+            &["--structured", &plan, "--structured-if", PASS],
+        ),
+        agent(
+            &s.app,
+            "w1",
+            &[
+                "--write",
+                "a.txt=right",
+                // Only the first prompt (the subtask itself) leaves a stray file behind.
+                "--write-if",
+                "Write a.txt::stray.txt=oops",
+                "--remove-if",
+                "Revert your changes::stray.txt",
+            ],
+        ),
+    ];
+    let mut runner = Runner::new(
+        config(&s),
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let child = store.children(parent).unwrap()[0];
+    let log = kinds(&store, child);
+    assert_eq!(
+        store.task(child).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+    assert!(log.iter().any(|(k, _)| k == "ownership"), "{log:?}");
+    assert!(!s.repo.join("stray.txt").exists());
+    assert!(s.repo.join("a.txt").is_file());
+}
+
+// M2.10: what the person can do with held and failed tasks.
+
+fn worktrees(s: &Setup) -> swarm_git::Worktrees {
+    swarm_git::Worktrees::new(s.worktrees.clone()).unwrap()
+}
+
+async fn branches(repo: &std::path::Path) -> String {
+    git(repo, &["branch", "--list", "swarm/*"]).await
+}
+
+async fn held_by_safety_net(tag: &str) -> (Setup, Store, swarm_core::TaskId) {
+    let s = setup(tag).await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick tidy").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--write", "a.txt=1", "--write", "b.txt=2", "--write", "c.txt=3",
+        ],
+    )];
+    let mut cfg = config(&s);
+    cfg.simple_file_limit = 2;
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert!(matches!(
+        store.task(t).unwrap().unwrap().state(),
+        TaskState::Held { .. }
+    ));
+    (s, store, t)
+}
+
+#[tokio::test]
+async fn an_accepted_held_result_is_merged_without_the_safety_net_stopping_it_again() {
+    let (s, mut store, t) = held_by_safety_net("accept").await;
+    assert_eq!(
+        swarm_engine::accept(&mut store, t).unwrap(),
+        swarm_engine::Recovered::Accepted(t)
+    );
+    let mut cfg = config(&s);
+    cfg.simple_file_limit = 2;
+    let agents = vec![agent(&s.app, "w1", &["--say", "unused"])];
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{:?}",
+        kinds(&store, t)
+    );
+    assert!(s.repo.join("c.txt").is_file());
+}
+
+#[tokio::test]
+async fn a_requeued_held_task_loses_its_attempt_and_runs_again() {
+    let (s, mut store, t) = held_by_safety_net("requeue").await;
+    let run = store.task_run(t).unwrap().unwrap();
+    let recovered = swarm_engine::requeue(&mut store, &worktrees(&s), &s.repo, t)
+        .await
+        .unwrap();
+    assert_eq!(recovered, swarm_engine::Recovered::Requeued(t));
+    assert_eq!(store.task(t).unwrap().unwrap().state(), &TaskState::Queued);
+    assert!(!run.worktree.exists());
+    assert!(store.task_run(t).unwrap().is_none());
+    assert_eq!(branches(&s.repo).await.trim(), "");
+
+    let agents = vec![agent(&s.app, "w1", &["--write", "a.txt=small"])];
+    let mut runner = Runner::new(config(&s), agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert_eq!(store.task(t).unwrap().unwrap().state(), &TaskState::Merged);
+    assert!(!s.repo.join("c.txt").exists());
+}
+
+#[tokio::test]
+async fn discarding_a_held_task_removes_its_attempt_and_fails_it() {
+    let (s, mut store, t) = held_by_safety_net("discard").await;
+    let run = store.task_run(t).unwrap().unwrap();
+    swarm_engine::discard(&mut store, &worktrees(&s), &s.repo, t)
+        .await
+        .unwrap();
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Failed { reason } if reason == "discarded by you"),
+        "{state:?}"
+    );
+    assert!(!run.worktree.exists());
+    assert_eq!(branches(&s.repo).await.trim(), "");
+    // Nothing more to do with it, and nothing left to accept.
+    assert!(swarm_engine::accept(&mut store, t).is_err());
+}
+
+#[tokio::test]
+async fn a_failed_task_is_submitted_again_as_a_new_task() {
+    let s = setup("resubmit").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick fix the shop").unwrap().id;
+    store
+        .transition_task(
+            t,
+            TaskState::Failed {
+                reason: "timed out".into(),
+            },
+        )
+        .unwrap();
+    let recovered = swarm_engine::requeue(&mut store, &worktrees(&s), &s.repo, t)
+        .await
+        .unwrap();
+    let swarm_engine::Recovered::Resubmitted { from, new } = recovered else {
+        panic!("{recovered:?}");
+    };
+    assert_eq!(from, t);
+    let copy = store.task(new).unwrap().unwrap();
+    assert_eq!(copy.prompt, "!quick fix the shop");
+    assert_eq!(copy.state(), &TaskState::Queued);
+    assert!(matches!(
+        store.task(t).unwrap().unwrap().state(),
+        TaskState::Failed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn recovery_refuses_tasks_in_the_wrong_state() {
+    let s = setup("wrongstate").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("queued one").unwrap().id;
+    let err = swarm_engine::requeue(&mut store, &worktrees(&s), &s.repo, t)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is queued"), "{err}");
+    assert!(swarm_engine::accept(&mut store, t).is_err());
+    assert!(
+        swarm_engine::discard(&mut store, &worktrees(&s), &s.repo, t)
+            .await
+            .is_err()
+    );
+    assert!(
+        swarm_engine::accept(&mut store, swarm_core::TaskId(99))
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist")
+    );
+}
+
+#[tokio::test]
+async fn accepting_a_held_subtask_reopens_its_plan_which_then_merges() {
+    let s = setup("acceptsub").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan one file").unwrap().id;
+    let plan = one_subtask_plan();
+    let failing = r#"reviewing a completed subtask={"verdict":"fail","reasons":["not yet"]}"#;
+    let agents = vec![
+        agent(
+            &s.app,
+            "zorch",
+            &["--structured", &plan, "--structured-if", failing],
+        ),
+        agent(&s.app, "w1", &["--write", "a.txt=right"]),
+    ];
+    let mut cfg = config(&s);
+    cfg.max_retries = 0;
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let child = store.children(parent).unwrap()[0];
+    assert!(matches!(
+        store.task(parent).unwrap().unwrap().state(),
+        TaskState::Held { .. }
+    ));
+
+    swarm_engine::accept(&mut store, child).unwrap();
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Running
+    );
+    // The person accepted it; this time the orchestrator agrees.
+    let agents = vec![
+        agent(&s.app, "zorch", &["--structured-if", PASS]),
+        agent(&s.app, "w1", &["--say", "unused"]),
+    ];
+    let mut runner = Runner::new(
+        config(&s),
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert_eq!(
+        store.task(child).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{:?}",
+        kinds(&store, child)
+    );
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+}
+
+#[tokio::test]
+async fn recovery_never_touches_a_task_branch_in_another_repository() {
+    let (s, mut store, t) = held_by_safety_net("otherrepo").await;
+    let run = store.task_run(t).unwrap().unwrap();
+    // Another repository that happens to have a branch with the same name.
+    let other = s.repo.parent().unwrap().join("other repo");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-b", "main"]).await;
+    git(&other, &["config", "user.email", "test@example.com"]).await;
+    git(&other, &["config", "user.name", "Test"]).await;
+    std::fs::write(other.join("README"), "other\n").unwrap();
+    git(&other, &["add", "README"]).await;
+    git(&other, &["commit", "-m", "init"]).await;
+    git(&other, &["branch", &run.branch]).await;
+    let other = dunce::canonicalize(other).unwrap();
+
+    // The worktree still exists: it belongs to the game repo, so the other one is refused.
+    let err = swarm_engine::requeue(&mut store, &worktrees(&s), &other, t)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("belongs to"), "{err}");
+    assert!(run.worktree.exists());
+
+    // The worktree is gone: nothing proves whose branch it is, so no branch is deleted.
+    let wts = worktrees(&s);
+    wts.unlock(&swarm_git::Worktree {
+        repo: s.repo.clone(),
+        path: run.worktree.clone(),
+        branch: run.branch.clone(),
+        task: t,
+    })
+    .await
+    .ok();
+    git(
+        &s.repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &run.worktree.to_string_lossy(),
+        ],
+    )
+    .await;
+    swarm_engine::requeue(&mut store, &wts, &other, t)
+        .await
+        .unwrap();
+    assert!(branches(&other).await.contains(&run.branch));
+    assert!(branches(&s.repo).await.contains(&run.branch));
+    assert_eq!(store.task(t).unwrap().unwrap().state(), &TaskState::Queued);
+    assert!(
+        kinds(&store, t)
+            .iter()
+            .any(|(k, m)| k == "warning" && m.contains("left for you to delete"))
     );
 }

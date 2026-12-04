@@ -89,7 +89,10 @@ impl Provider for FakeProvider {
     }
 
     fn login_check_command(&self) -> Vec<OsString> {
-        vec!["--login-status".into()]
+        // `extra_args` first so flags like `--sleep-ms` apply before `--login-status`.
+        let mut args: Vec<OsString> = self.extra_args.iter().map(OsString::from).collect();
+        args.push("--login-status".into());
+        args
     }
 
     fn is_logged_in(&self, outcome: &ProcessOutcome, lines: &[OutputLine]) -> LoginStatus {
@@ -184,9 +187,16 @@ impl EventParser for FakeParser {
             }
             Some("error") if str_field("kind") == Some("rate_limit") => {
                 let reset_at = v
-                    .get("retry_after_s")
+                    .get("reset_at_ms")
                     .and_then(serde_json::Value::as_u64)
-                    .map(|s| Timestamp::now().saturating_add(std::time::Duration::from_secs(s)));
+                    .map(Timestamp)
+                    .or_else(|| {
+                        v.get("retry_after_s")
+                            .and_then(serde_json::Value::as_u64)
+                            .map(|s| {
+                                Timestamp::now().saturating_add(std::time::Duration::from_secs(s))
+                            })
+                    });
                 vec![AgentEvent::RateLimited { reset_at }]
             }
             Some("error") => vec![AgentEvent::Error {

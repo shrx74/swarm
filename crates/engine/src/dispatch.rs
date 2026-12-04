@@ -75,6 +75,9 @@ pub struct Job {
     /// Path globs the task may change. Empty means any path except `.git` and lock files
     /// (simple tasks, which have no plan).
     pub owns: Vec<String>,
+    /// A run that fails (error exit, timeout) is held, not failed, with a `run_failed` event,
+    /// so the caller can send it back to the agent. Off for one-shot dispatch.
+    pub hold_failed_run: bool,
 }
 
 /// Dispatch the oldest queued task to `agent`. `Ok(None)` when the inbox is empty.
@@ -101,6 +104,7 @@ pub async fn dispatch_one(
         task: queued.id,
         prompt: queued.prompt.clone(),
         owns: owns.to_vec(),
+        hold_failed_run: false,
     };
     dispatch_task(store, agent, worktrees, repo, &job, timeout, cancel).await
 }
@@ -114,6 +118,27 @@ pub async fn dispatch_task(
     repo: &std::path::Path,
     job: &Job,
     timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Option<Dispatched>, EngineError> {
+    dispatch_with_settings(
+        store,
+        agent,
+        worktrees,
+        repo,
+        job,
+        RunSettings::defaults(timeout),
+        cancel,
+    )
+    .await
+}
+
+pub(crate) async fn dispatch_with_settings(
+    store: &mut Store,
+    agent: &IdleAgent<'_>,
+    worktrees: &Worktrees,
+    repo: &std::path::Path,
+    job: &Job,
+    settings: RunSettings,
     cancel: CancellationToken,
 ) -> Result<Option<Dispatched>, EngineError> {
     let id = job.task;
@@ -154,7 +179,9 @@ pub async fn dispatch_task(
             prompt,
             resume: None,
             owns,
-            timeout,
+            settings,
+            is_retry: false,
+            hold_failed_run: job.hold_failed_run,
         },
         cancel,
     )
@@ -173,6 +200,8 @@ pub struct RetryJob {
     pub owns: Vec<String>,
     /// Which retry this is (1 for the first).
     pub attempt: u32,
+    /// Why the attempt is being retried, for the event log.
+    pub reason: String,
 }
 
 /// Send a reviewed task back to the agent that made it, in the same worktree, resuming the
@@ -185,6 +214,27 @@ pub async fn retry_task(
     repo: &std::path::Path,
     job: &RetryJob,
     timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Option<Dispatched>, EngineError> {
+    retry_with_settings(
+        store,
+        agent,
+        worktrees,
+        repo,
+        job,
+        RunSettings::defaults(timeout),
+        cancel,
+    )
+    .await
+}
+
+pub(crate) async fn retry_with_settings(
+    store: &mut Store,
+    agent: &IdleAgent<'_>,
+    worktrees: &Worktrees,
+    repo: &std::path::Path,
+    job: &RetryJob,
+    settings: RunSettings,
     cancel: CancellationToken,
 ) -> Result<Option<Dispatched>, EngineError> {
     let id = job.task;
@@ -212,7 +262,12 @@ pub async fn retry_task(
         "retry",
         Some(id),
         Some(agent.id),
-        &format!("attempt {} on {}: {how}", job.attempt + 1, agent.id),
+        &format!(
+            "attempt {} on {}: {how}. Reason: {}",
+            job.attempt + 1,
+            agent.id,
+            job.reason
+        ),
     )?;
     run_in_worktree(
         store,
@@ -223,18 +278,36 @@ pub async fn retry_task(
             prompt: job.prompt.clone(),
             resume: run.session_id.clone(),
             owns: &job.owns,
-            timeout,
+            settings,
+            is_retry: true,
+            hold_failed_run: true,
         },
         cancel,
     )
     .await
 }
 
+pub(crate) struct RunSettings {
+    pub timeout: Duration,
+    pub backoff: Backoff,
+}
+
+impl RunSettings {
+    fn defaults(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            backoff: Backoff::DEFAULT,
+        }
+    }
+}
+
 struct RunPlan<'a> {
     prompt: String,
     resume: Option<swarm_core::SessionId>,
     owns: &'a [String],
-    timeout: Duration,
+    settings: RunSettings,
+    is_retry: bool,
+    hold_failed_run: bool,
 }
 
 /// Lock the worktree, run the agent there, record what it said as it says it, unlock, then
@@ -261,9 +334,10 @@ async fn run_in_worktree(
         RunRequest {
             prompt: plan.prompt,
             worktree: worktree.path.clone(),
+            read_only: false,
             resume: plan.resume,
             output_schema: None,
-            timeout: plan.timeout,
+            timeout: plan.settings.timeout,
         },
         tx,
         run_token.clone(),
@@ -339,17 +413,46 @@ async fn run_in_worktree(
         let _ = store.add_event(kind, Some(id), Some(agent.id), &message);
     }
 
-    if let Some(reset_at) = rate_limit_of(&summary.status, &events) {
-        return requeue_rate_limited(store, agent.id, worktrees, worktree, reset_at).await;
+    if let RunStatus::RateLimited { reset_at } = summary.status {
+        log_rate_limit(
+            store,
+            id,
+            agent.id,
+            reset_at,
+            plan.settings.backoff,
+            "worker run",
+        )?;
+        if plan.is_retry {
+            store.add_event(
+                "retry_refund",
+                Some(id),
+                Some(agent.id),
+                "rate-limited retry did not use the retry budget",
+            )?;
+        }
+        return requeue_rate_limited(store, agent.id, worktrees, worktree).await;
     }
     if matches!(summary.status, RunStatus::Success) {
-        store.clear_rate_limit(agent.id)?;
+        store.reset_rate_limit_streak(agent.id)?;
     }
 
     if !matches!(summary.status, RunStatus::Success) {
         let output = cancel::failure_output(&events, summary.final_text.as_deref());
         store.set_task_output(id, &output)?;
-        let state = task_state(&summary.status);
+        let retryable = matches!(
+            summary.status,
+            RunStatus::Failed { .. } | RunStatus::TimedOut
+        );
+        let state = if plan.hold_failed_run && retryable {
+            let reason = clip(&format!(
+                "run failed: {}",
+                finish_message(&summary.status, None)
+            ));
+            store.add_event("run_failed", Some(id), Some(agent.id), &reason)?;
+            TaskState::Held { reason }
+        } else {
+            task_state(&summary.status)
+        };
         store.transition_task(id, state.clone())?;
         return Ok(Some(Dispatched {
             task: id,
@@ -422,20 +525,36 @@ async fn finish_success(
     }))
 }
 
-/// `Some(reset_at)` when the run ended because of a usage limit: the provider said so, or
-/// the run failed after reporting one.
-fn rate_limit_of(status: &RunStatus, events: &[AgentEvent]) -> Option<Option<Timestamp>> {
-    match status {
-        RunStatus::RateLimited { reset_at } => Some(*reset_at),
-        RunStatus::Failed { .. } => events.iter().rev().find_map(|event| match event {
-            AgentEvent::RateLimited { reset_at } => Some(*reset_at),
-            _ => None,
-        }),
-        _ => None,
-    }
+pub(crate) fn log_rate_limit(
+    store: &Store,
+    task: TaskId,
+    agent: &AgentId,
+    reset_at: Option<Timestamp>,
+    backoff: Backoff,
+    context: &str,
+) -> Result<(), StoreError> {
+    let now = Timestamp::now();
+    let message = match store.record_rate_limit(agent, reset_at, now, backoff) {
+        Ok(limit) => {
+            let source = if reset_at.is_some() {
+                "provider reset time".to_owned()
+            } else {
+                format!("{}ms backoff", backoff.wait(limit.streak).as_millis())
+            };
+            format!(
+                "{agent} hit its usage limit during {context} (#{} in a row), lifts at {} ({source})",
+                limit.streak, limit.until
+            )
+        }
+        Err(err) => format!(
+            "{agent} hit its usage limit during {context}, but it could not be recorded ({err})"
+        ),
+    };
+    store.add_event("rate_limit", Some(task), Some(agent), &message)?;
+    Ok(())
 }
 
-/// Mark the agent limited, throw the attempt away, and put the task back in the queue.
+/// Throw the limited attempt away and put the task back in the queue.
 ///
 /// If the worktree or branch cannot be removed, the task is held instead: a later dispatch
 /// would trip over them.
@@ -444,30 +563,8 @@ async fn requeue_rate_limited(
     agent: &AgentId,
     worktrees: &Worktrees,
     worktree: &Worktree,
-    reset_at: Option<Timestamp>,
 ) -> Result<Option<Dispatched>, EngineError> {
     let id = worktree.task;
-    let now = Timestamp::now();
-    const THEN: &str = "the attempt is discarded and the task goes back to the queue";
-    // Recording the limit must not strand the task in `running`: log the failure and go on.
-    let message = match store.record_rate_limit(agent, reset_at, now, Backoff::default()) {
-        Ok(limit) => {
-            let wait_s = limit.until.0.saturating_sub(now.0) / 1000;
-            let source = if reset_at.is_some_and(|at| at > now) {
-                "provider reset time"
-            } else {
-                "backoff"
-            };
-            format!(
-                "{agent} hit its usage limit (#{} in a row); free again in {wait_s}s ({source}); {THEN}",
-                limit.streak
-            )
-        }
-        Err(err) => {
-            format!("{agent} hit its usage limit, but it could not be recorded ({err}); {THEN}")
-        }
-    };
-    store.add_event("rate_limit", Some(id), Some(agent), &message)?;
 
     let cleanup = async {
         worktrees.remove(worktree).await?;
@@ -580,7 +677,10 @@ fn record_agent_event(
         AgentEvent::Error { message } => ("error", message.clone()),
         AgentEvent::Stderr { text } => ("warning", text.clone()),
         AgentEvent::Warning { message } => ("warning", message.clone()),
-        AgentEvent::RateLimited { .. } => ("rate_limit", "rate limited".to_owned()),
+        AgentEvent::RateLimited { reset_at: Some(at) } => (
+            "rate_limit_signal",
+            format!("provider reported a usage limit until {at}"),
+        ),
         _ => return Ok(()),
     };
     store
