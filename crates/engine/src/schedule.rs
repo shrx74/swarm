@@ -6,10 +6,15 @@
 //! Tasks are considered in queue order. One that cannot start is skipped, and later
 //! tasks are still considered.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use swarm_core::{AgentId, AgentState, TaskId, Timestamp};
 use swarm_locks::{Conflict, LockError, LockGuard, LockManager};
+pub use swarm_store::{PassRate, task_type_of};
+
+/// Fewest completed runs of a task type an agent needs before its pass rate steers scheduling.
+pub const MIN_SAMPLES: u32 = 3;
 
 /// A task that may start: its dependencies are already merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +27,8 @@ pub struct ReadyTask {
     pub resources: Vec<String>,
     /// When set, only this agent may take the task.
     pub preferred_agent: Option<AgentId>,
+    /// Task type derived from `owns` via [`task_type_of`], used to look up agent pass rates.
+    pub task_type: String,
 }
 
 /// One agent as the scheduler sees it for this call.
@@ -39,10 +46,15 @@ pub struct AgentSlot {
     /// Remaining share of this agent's usage limit in permille (`0` = used up,
     /// `1000` = untouched), or `None` when unknown.
     ///
-    /// Used as a tie-breaker after `running_count`; known values (including `Some(0)`) beat
-    /// `None`. Headroom never makes an agent unassignable on its own — a live rate limit in
-    /// `state` handles exhaustion.
+    /// Used as a tie-breaker after `running_count` and `pass_rates`; known values (including
+    /// `Some(0)`) beat `None`. Headroom never makes an agent unassignable on its own — a live
+    /// rate limit in `state` handles exhaustion.
     pub headroom: Option<u16>,
+    /// Historical check pass rates for this agent, keyed by task type.
+    ///
+    /// Used as a tie-breaker after `running_count` and before `headroom` when both compared
+    /// agents have at least [`MIN_SAMPLES`] completed runs of the task's type.
+    pub pass_rates: HashMap<String, PassRate>,
 }
 
 /// A task that started: the agent that took it, and the locks held for it.
@@ -108,8 +120,10 @@ pub struct Pick {
 /// set is offered only to that agent unless a rate limit is active, when other
 /// assignable agents may take it.
 ///
-/// When several agents are assignable, pick the fewest tasks already running, then the most
-/// [`AgentSlot::headroom`] (any known value, including `Some(0)`, beats `None`), then the
+/// When several agents are assignable, pick the fewest tasks already running, then the highest
+/// [`AgentSlot::pass_rates`] for [`ReadyTask::task_type`] when both compared agents have at least
+/// [`MIN_SAMPLES`] completed runs of that type (ties or too few samples fall through), then the
+/// most [`AgentSlot::headroom`] (any known value, including `Some(0)`, beats `None`), then the
 /// lowest [`AgentId`]. Headroom never makes an agent unassignable on its own.
 ///
 /// The lock is taken only after an agent is chosen. [`LockManager::try_acquire`] is the
@@ -176,8 +190,9 @@ pub fn pick(
 /// Assignable agent for `task`, if there is one.
 ///
 /// Selection when several qualify: fewest running tasks (already running, plus tasks
-/// assigned earlier in this call), then the most [`AgentSlot::headroom`] (`Some(0)` beats
-/// `None`), then lowest [`AgentId`].
+/// assigned earlier in this call), then highest pass rate for `task.task_type` when both agents
+/// have at least [`MIN_SAMPLES`] runs of that type, then the most [`AgentSlot::headroom`]
+/// (`Some(0)` beats `None`), then lowest [`AgentId`].
 fn choose_agent<'a>(
     task: &ReadyTask,
     agents: &'a [AgentSlot],
@@ -197,9 +212,33 @@ fn choose_agent<'a>(
         .min_by(|left, right| {
             load(left, slots_taken(taken, &left.id))
                 .cmp(&load(right, slots_taken(taken, &right.id)))
+                .then_with(|| compare_pass_rate(left, right, &task.task_type))
                 .then_with(|| right.headroom.cmp(&left.headroom))
                 .then_with(|| left.id.cmp(&right.id))
         })
+}
+
+fn compare_pass_rate(left: &AgentSlot, right: &AgentSlot, task_type: &str) -> Ordering {
+    match (
+        qualified_rate(left, task_type),
+        qualified_rate(right, task_type),
+    ) {
+        (Some(l), Some(r)) => {
+            // Higher pass rate wins (Ordering::Less means `left` is better).
+            // Cross-multiply in u64 to avoid floating-point error and u32 overflow.
+            let lhs = u64::from(l.passed) * u64::from(r.total);
+            let rhs = u64::from(r.passed) * u64::from(l.total);
+            rhs.cmp(&lhs)
+        }
+        _ => Ordering::Equal,
+    }
+}
+
+fn qualified_rate<'a>(agent: &'a AgentSlot, task_type: &str) -> Option<&'a PassRate> {
+    agent
+        .pass_rates
+        .get(task_type)
+        .filter(|rate| rate.total >= MIN_SAMPLES)
 }
 
 /// Logged in and not blocked (idle, busy, or past a rate limit), and under the concurrency cap.
@@ -245,6 +284,7 @@ mod tests {
             running_count: running,
             concurrency_cap: cap,
             headroom: None,
+            pass_rates: HashMap::new(),
         }
     }
 
@@ -259,12 +299,44 @@ mod tests {
         }
     }
 
+    fn idle_with_rates(
+        id: &str,
+        running: u8,
+        cap: u8,
+        headroom: Option<u16>,
+        rates: &[(&str, u32, u32)],
+    ) -> AgentSlot {
+        let agent_id = AgentId::new(id).unwrap();
+        let pass_rates = rates
+            .iter()
+            .map(|(task_type, passed, total)| {
+                (
+                    (*task_type).to_owned(),
+                    PassRate {
+                        agent: agent_id.clone(),
+                        task_type: (*task_type).to_owned(),
+                        passed: *passed,
+                        total: *total,
+                    },
+                )
+            })
+            .collect();
+        AgentSlot {
+            headroom,
+            pass_rates,
+            ..idle(id, running, cap)
+        }
+    }
+
     fn task(id: u64, owns: &[&str], resources: &[&str], preferred: Option<&str>) -> ReadyTask {
+        let owns: Vec<String> = owns.iter().map(|glob| (*glob).to_owned()).collect();
+        let task_type = task_type_of(&owns);
         ReadyTask {
             task: TaskId(id),
-            owns: owns.iter().map(|glob| (*glob).to_owned()).collect(),
+            owns,
             resources: resources.iter().map(|name| (*name).to_owned()).collect(),
             preferred_agent: preferred.map(|id| AgentId::new(id).unwrap()),
+            task_type,
         }
     }
 
@@ -807,6 +879,115 @@ mod tests {
             &[
                 idle_with_headroom("a", 0, 1, Some(1000)),
                 idle_with_headroom("b", 0, 1, Some(0)),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
+    }
+
+    #[test]
+    fn higher_pass_rate_wins_for_same_task_type() {
+        // b has 5/5 on src/server, a has 1/5 (even though a has more headroom and lower id).
+        let a = idle_with_rates("a", 0, 1, Some(900), &[("src/server", 1, 5)]);
+        let b = idle_with_rates("b", 0, 1, Some(100), &[("src/server", 5, 5)]);
+
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/server/Shop/**"], &[], None)],
+            &[a.clone(), b.clone()],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
+
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/server/Shop/**"], &[], None)],
+            &[b, a],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
+    }
+
+    #[test]
+    fn too_few_samples_falls_through_to_headroom() {
+        // b has only 2 samples (< MIN_SAMPLES = 3), so pass rate is ignored and a's headroom wins.
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/server/Shop/**"], &[], None)],
+            &[
+                idle_with_rates("a", 0, 1, Some(900), &[("src/server", 1, 5)]),
+                idle_with_rates("b", 0, 1, Some(100), &[("src/server", 2, 2)]),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "a");
+    }
+
+    #[test]
+    fn different_task_type_rates_are_not_used() {
+        // Pass rates are for src/client, while the task is src/server -> falls through to headroom.
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/server/Shop/**"], &[], None)],
+            &[
+                idle_with_rates("a", 0, 1, Some(900), &[("src/client", 1, 5)]),
+                idle_with_rates("b", 0, 1, Some(100), &[("src/client", 5, 5)]),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "a");
+    }
+
+    #[test]
+    fn preferred_agent_beats_higher_pass_rate() {
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/server/Shop/**"], &[], Some("a"))],
+            &[
+                idle_with_rates("a", 0, 1, Some(100), &[("src/server", 1, 5)]),
+                idle_with_rates("b", 0, 1, Some(900), &[("src/server", 5, 5)]),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "a");
+    }
+
+    #[test]
+    fn fewer_running_beats_higher_pass_rate() {
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/server/Shop/**"], &[], None)],
+            &[
+                idle_with_rates("a", 1, 2, Some(900), &[("src/server", 5, 5)]),
+                idle_with_rates("b", 0, 2, Some(100), &[("src/server", 1, 5)]),
+            ],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
+    }
+
+    #[test]
+    fn equal_pass_rates_fall_through_to_headroom() {
+        // 2/4 == 3/6 (both 50%), so b's higher headroom wins.
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/server/Shop/**"], &[], None)],
+            &[
+                idle_with_rates("a", 0, 1, Some(200), &[("src/server", 2, 4)]),
+                idle_with_rates("b", 0, 1, Some(800), &[("src/server", 3, 6)]),
             ],
             &mut locks,
             Timestamp(0),

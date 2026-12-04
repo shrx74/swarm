@@ -43,7 +43,10 @@ pub use runner::{
     DEFAULT_CONFLICT_SCAN_EVERY, DEFAULT_MAX_RETRIES, DEFAULT_RATE_LIMIT_BACKOFF,
     DEFAULT_SIMPLE_FILE_LIMIT, Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport,
 };
-pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
+pub use schedule::{
+    AgentSlot, Assignment, MIN_SAMPLES, PassRate, Pick, ReadyTask, SkipReason, Skipped, pick,
+    task_type_of,
+};
 pub use service::{
     AGENT_OUTPUT_KINDS, AGENT_OUTPUT_LIMIT, AgentRow, Command, DEFAULT_DIFF_TARGET,
     DEFAULT_ORCHESTRATOR_TIMEOUT, DEFAULT_RUN_TIMEOUT, DIFF_TEXT_CAP, DiffBody, EngineHandle,
