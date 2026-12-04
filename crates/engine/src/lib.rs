@@ -8,6 +8,7 @@ pub mod checks;
 pub mod dispatch;
 pub mod merge;
 pub mod ownership;
+pub mod schedule;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
@@ -16,6 +17,7 @@ pub use checks::{
 pub use dispatch::{Dispatched, EngineError, IdleAgent, dispatch_one};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use ownership::{OwnershipError, StrayPath, StrayReason, hold_reason, stray_paths};
+pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;
