@@ -4,6 +4,7 @@
 //! [`EngineHandle::try_recv`]s events. Store failures become [`Event::Error`]; the thread stays up
 //! until [`Command::Shutdown`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -17,6 +18,9 @@ use swarm_providers::{LoginIsolation, LoginStatus, Provider};
 use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, NewAgent, Store};
 use tokio_util::sync::CancellationToken;
 
+use crate::checks::ProjectProfile;
+use crate::runner::{Runner, RunnerAgent, RunnerConfig};
+
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -26,8 +30,20 @@ pub const SNAPSHOT_REFRESH: Duration = Duration::from_secs(1);
 /// How many recent events a board snapshot carries.
 pub const SNAPSHOT_EVENT_LIMIT: usize = 200;
 
+/// How many live-output lines are kept per agent in a snapshot (newest last).
+pub const AGENT_OUTPUT_LIMIT: usize = 200;
+
+/// Event kinds that count as per-agent live output.
+pub const AGENT_OUTPUT_KINDS: &[&str] = &["text", "tool", "warning", "error", "rate_limit"];
+
 /// How long a login-status check may take.
 pub const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default deadline for one worker run started from the app.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Default deadline for one orchestrator question started from the app.
+pub const DEFAULT_ORCHESTRATOR_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Builds a provider adapter for `(kind, model override)`.
 pub type ProviderFactory =
@@ -70,6 +86,19 @@ pub enum Command {
         /// Agent id.
         id: String,
     },
+    /// Start the inbox runner on its own thread (only one at a time).
+    StartRunner {
+        /// Main checkout of the game repo.
+        repo: PathBuf,
+        /// Branch merged into.
+        target: String,
+        /// Project profile with checks; `None` merges without checks.
+        profile: Option<PathBuf>,
+        /// Folder for worktrees; `None` uses [`swarm_git::default_root`].
+        worktree_root: Option<PathBuf>,
+    },
+    /// Cancel the running inbox runner, if any.
+    StopRunner,
     /// Stop the background thread.
     Shutdown,
 }
@@ -188,6 +217,9 @@ pub struct Snapshot {
     pub tasks: Vec<TaskRow>,
     /// Recent events, newest first (up to [`SNAPSHOT_EVENT_LIMIT`]).
     pub events: Vec<EventRow>,
+    /// Per-agent live output lines (kinds in [`AGENT_OUTPUT_KINDS`]), newest last,
+    /// at most [`AGENT_OUTPUT_LIMIT`] each.
+    pub agent_output: BTreeMap<String, Vec<EventRow>>,
 }
 
 impl From<&BoardSnapshot> for Snapshot {
@@ -196,6 +228,7 @@ impl From<&BoardSnapshot> for Snapshot {
             agents: board.agents.iter().map(AgentRow::from).collect(),
             tasks: board.tasks.iter().map(TaskRow::from).collect(),
             events: board.events.iter().map(EventRow::from).collect(),
+            agent_output: BTreeMap::new(),
         }
     }
 }
@@ -213,6 +246,13 @@ pub enum Event {
         id: String,
         /// Human-readable status (`logged in`, `logged out`, …).
         status: String,
+    },
+    /// Inbox runner started, stopped, finished, or failed to start.
+    RunnerState {
+        /// Whether a runner thread is currently active.
+        running: bool,
+        /// Short status for the run bar.
+        message: String,
     },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
@@ -354,13 +394,29 @@ fn engine_thread(
         }
     };
     let mut last_snapshot: Option<Snapshot> = None;
+    let mut active_runner: Option<ActiveRunner> = None;
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
     }
 
     loop {
+        reap_runner_if_finished(&mut active_runner, &event_tx, &waker);
         match cmd_rx.recv_timeout(SNAPSHOT_REFRESH) {
-            Ok(Command::Shutdown) => break,
+            Ok(Command::Shutdown) => {
+                if let Some(runner) = active_runner.take() {
+                    runner.cancel.cancel();
+                    let _ = runner.join.join();
+                    emit(
+                        &event_tx,
+                        &waker,
+                        Event::RunnerState {
+                            running: false,
+                            message: "runner stopped".into(),
+                        },
+                    );
+                }
+                break;
+            }
             Ok(Command::Refresh) => match store.as_ref() {
                 Some(store) => {
                     push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
@@ -417,14 +473,383 @@ fn engine_thread(
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
+            Ok(Command::StartRunner {
+                repo,
+                target,
+                profile,
+                worktree_root,
+            }) => match store.as_ref() {
+                Some(store) => start_runner(
+                    StartRunnerCtx {
+                        store,
+                        app: &app,
+                        providers: &providers,
+                        runtime: &runtime,
+                        data_dir: &data_dir,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    },
+                    StartRunnerArgs {
+                        repo,
+                        target,
+                        profile,
+                        worktree_root,
+                    },
+                    &mut active_runner,
+                ),
+                None => emit(
+                    &event_tx,
+                    &waker,
+                    Event::RunnerState {
+                        running: false,
+                        message: "store is not open".into(),
+                    },
+                ),
+            },
+            Ok(Command::StopRunner) => stop_runner(&mut active_runner, &event_tx, &waker),
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(store) = store.as_ref() {
                     push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(runner) = active_runner.take() {
+                    runner.cancel.cancel();
+                    let _ = runner.join.join();
+                }
+                break;
+            }
         }
     }
+}
+
+/// Background inbox runner owned by the engine thread.
+struct ActiveRunner {
+    cancel: CancellationToken,
+    join: JoinHandle<Result<(), String>>,
+}
+
+struct StartRunnerArgs {
+    repo: PathBuf,
+    target: String,
+    profile: Option<PathBuf>,
+    worktree_root: Option<PathBuf>,
+}
+
+struct StartRunnerCtx<'a> {
+    store: &'a Store,
+    app: &'a AppDirs,
+    providers: &'a ProviderFactory,
+    runtime: &'a tokio::runtime::Runtime,
+    data_dir: &'a Path,
+    event_tx: &'a Sender<Event>,
+    waker: &'a dyn Fn(),
+}
+
+fn reap_runner_if_finished(
+    active: &mut Option<ActiveRunner>,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) {
+    let finished = active.as_ref().is_some_and(|r| r.join.is_finished());
+    if !finished {
+        return;
+    }
+    let Some(runner) = active.take() else {
+        return;
+    };
+    let message = match runner.join.join() {
+        Ok(Ok(())) => "runner finished".into(),
+        Ok(Err(err)) => format!("runner error: {err}"),
+        Err(_) => "runner thread panicked".into(),
+    };
+    emit(
+        event_tx,
+        waker,
+        Event::RunnerState {
+            running: false,
+            message,
+        },
+    );
+}
+
+fn stop_runner(active: &mut Option<ActiveRunner>, event_tx: &Sender<Event>, waker: &dyn Fn()) {
+    let Some(runner) = active.as_ref() else {
+        emit(
+            event_tx,
+            waker,
+            Event::RunnerState {
+                running: false,
+                message: "runner is not running".into(),
+            },
+        );
+        return;
+    };
+    if runner.cancel.is_cancelled() {
+        emit(
+            event_tx,
+            waker,
+            Event::RunnerState {
+                running: true,
+                message: "runner is stopping".into(),
+            },
+        );
+        return;
+    }
+    runner.cancel.cancel();
+    emit(
+        event_tx,
+        waker,
+        Event::RunnerState {
+            running: true,
+            message: "runner stopping".into(),
+        },
+    );
+}
+
+fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Option<ActiveRunner>) {
+    reap_runner_if_finished(active, ctx.event_tx, ctx.waker);
+    if active.is_some() {
+        emit(
+            ctx.event_tx,
+            ctx.waker,
+            Event::RunnerState {
+                running: true,
+                message: "a runner is already running".into(),
+            },
+        );
+        return;
+    }
+
+    let profile = match args.profile.as_ref() {
+        Some(path) => match ProjectProfile::load(path) {
+            Ok(profile) => profile,
+            Err(err) => {
+                emit(
+                    ctx.event_tx,
+                    ctx.waker,
+                    Event::RunnerState {
+                        running: false,
+                        message: format!("could not load profile: {err}"),
+                    },
+                );
+                return;
+            }
+        },
+        None => ProjectProfile::without_checks("none"),
+    };
+
+    let agents = match build_runner_agents(
+        ctx.store,
+        ctx.app,
+        ctx.providers,
+        ctx.runtime,
+        ctx.event_tx,
+        ctx.waker,
+    ) {
+        Ok(agents) => agents,
+        Err(err) => {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::RunnerState {
+                    running: false,
+                    message: err,
+                },
+            );
+            return;
+        }
+    };
+    if agents.is_empty() {
+        emit(
+            ctx.event_tx,
+            ctx.waker,
+            Event::RunnerState {
+                running: false,
+                message: "no logged-in agents; log one in before starting".into(),
+            },
+        );
+        return;
+    }
+
+    let orchestrator = match ctx.store.orchestrator() {
+        Ok(orch) => orch
+            .map(|a| a.id)
+            .filter(|id| agents.iter().any(|a| &a.id == id)),
+        Err(err) => {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::RunnerState {
+                    running: false,
+                    message: err.to_string(),
+                },
+            );
+            return;
+        }
+    };
+
+    let worktree_root = args.worktree_root.unwrap_or_else(swarm_git::default_root);
+    let db = ctx.data_dir.join(DB_FILE);
+    let names: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+    let message = match &orchestrator {
+        Some(id) => format!(
+            "running with {} ({}); orchestrator {id}",
+            names.join(", "),
+            agents.len()
+        ),
+        None => format!(
+            "running with {} ({}); no orchestrator",
+            names.join(", "),
+            agents.len()
+        ),
+    };
+
+    let cfg = RunnerConfig {
+        db,
+        repo: args.repo,
+        target: args.target,
+        worktree_root,
+        profile,
+        run_timeout: DEFAULT_RUN_TIMEOUT,
+        orchestrator_timeout: DEFAULT_ORCHESTRATOR_TIMEOUT,
+    };
+    let cancel = CancellationToken::new();
+    let child = cancel.child_token();
+    let join = match thread::Builder::new()
+        .name("swarm-runner".into())
+        .spawn(move || run_inbox_on_thread(cfg, agents, orchestrator, child))
+    {
+        Ok(join) => join,
+        Err(err) => {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::RunnerState {
+                    running: false,
+                    message: format!("could not start the runner thread: {err}"),
+                },
+            );
+            return;
+        }
+    };
+
+    *active = Some(ActiveRunner { cancel, join });
+    emit(
+        ctx.event_tx,
+        ctx.waker,
+        Event::RunnerState {
+            running: true,
+            message,
+        },
+    );
+}
+
+fn run_inbox_on_thread(
+    cfg: RunnerConfig,
+    agents: Vec<RunnerAgent>,
+    orchestrator: Option<AgentId>,
+    cancel: CancellationToken,
+) -> Result<(), String> {
+    let mut store = Store::open(&cfg.db).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    runtime.block_on(async move {
+        let mut runner =
+            Runner::new(cfg, agents, orchestrator, cancel).map_err(|e| e.to_string())?;
+        runner
+            .run_until_idle(&mut store)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+fn build_runner_agents(
+    store: &Store,
+    app: &AppDirs,
+    providers: &ProviderFactory,
+    runtime: &tokio::runtime::Runtime,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) -> Result<Vec<RunnerAgent>, String> {
+    let records = store.agents().map_err(|e| e.to_string())?;
+    let mut agents = Vec::new();
+    for record in records {
+        let provider: Arc<dyn Provider> = Arc::from((providers)(record.provider, record.model));
+        let profile = match app.ensure_profile(&record.id, record.provider) {
+            Ok(profile) => profile,
+            Err(err) => {
+                emit(
+                    event_tx,
+                    waker,
+                    Event::Error(format!(
+                        "Skipping {}: could not open the profile folder: {err}",
+                        record.id
+                    )),
+                );
+                continue;
+            }
+        };
+        let context = match AgentContext::resolve(provider.as_ref(), profile) {
+            Ok(context) => context,
+            Err(err) => {
+                emit(
+                    event_tx,
+                    waker,
+                    Event::Error(format!("Skipping {}: {err}", record.id)),
+                );
+                continue;
+            }
+        };
+        let status = runtime.block_on(async {
+            driver::check_login(
+                provider.as_ref(),
+                &context,
+                LOGIN_CHECK_TIMEOUT,
+                CancellationToken::new(),
+            )
+            .await
+        });
+        match status {
+            Ok(LoginStatus::LoggedIn) => {}
+            Ok(LoginStatus::LoggedOut) => {
+                emit(
+                    event_tx,
+                    waker,
+                    Event::Error(format!(
+                        "Skipping {}: logged out (check login from the agents panel)",
+                        record.id
+                    )),
+                );
+                continue;
+            }
+            Ok(LoginStatus::Unknown { reason }) => {
+                emit(
+                    event_tx,
+                    waker,
+                    Event::Error(format!("Skipping {}: login unknown ({reason})", record.id)),
+                );
+                continue;
+            }
+            Err(err) => {
+                emit(
+                    event_tx,
+                    waker,
+                    Event::Error(format!("Skipping {}: {err}", record.id)),
+                );
+                continue;
+            }
+        }
+        agents.push(RunnerAgent {
+            id: record.id.clone(),
+            provider,
+            context,
+            concurrency_cap: record.concurrency_cap,
+        });
+    }
+    Ok(agents)
 }
 
 struct AddAgentArgs {
@@ -735,19 +1160,68 @@ fn push_snapshot_if_changed(
     event_tx: &Sender<Event>,
     waker: &dyn Fn(),
 ) {
-    let board = match store.board_snapshot(SNAPSHOT_EVENT_LIMIT) {
-        Ok(board) => board,
+    let snapshot = match build_snapshot(store) {
+        Ok(snapshot) => snapshot,
         Err(e) => {
-            emit(event_tx, waker, Event::Error(e.to_string()));
+            emit(event_tx, waker, Event::Error(e));
             return;
         }
     };
-    let snapshot = Snapshot::from(&board);
     if last_snapshot.as_ref() == Some(&snapshot) {
         return;
     }
     *last_snapshot = Some(snapshot.clone());
     emit(event_tx, waker, Event::Snapshot(snapshot));
+}
+
+fn build_snapshot(store: &Store) -> Result<Snapshot, String> {
+    let board = store
+        .board_snapshot(SNAPSHOT_EVENT_LIMIT)
+        .map_err(|e| e.to_string())?;
+    let mut snapshot = Snapshot::from(&board);
+    snapshot.agent_output = agent_output_from_store(store)?;
+    Ok(snapshot)
+}
+
+/// Last [`AGENT_OUTPUT_LIMIT`] output events per agent, newest last, via existing store reads.
+fn agent_output_from_store(store: &Store) -> Result<BTreeMap<String, Vec<EventRow>>, String> {
+    let agents = store.agents().map_err(|e| e.to_string())?;
+    let tasks = store.tasks().map_err(|e| e.to_string())?;
+    let mut by_agent: BTreeMap<String, Vec<EventRow>> = BTreeMap::new();
+    for agent in &agents {
+        by_agent.insert(agent.id.as_str().to_owned(), Vec::new());
+    }
+
+    let mut collected: Vec<EventRecord> = Vec::new();
+    for task in &tasks {
+        let events = store.events_for_task(task.id).map_err(|e| e.to_string())?;
+        for event in events {
+            if event.agent_id.is_none() {
+                continue;
+            }
+            if !AGENT_OUTPUT_KINDS.iter().any(|k| *k == event.kind) {
+                continue;
+            }
+            collected.push(event);
+        }
+    }
+    collected.sort_by_key(|event| event.id);
+
+    for event in collected {
+        let Some(agent_id) = event.agent_id.as_ref() else {
+            continue;
+        };
+        let lines = by_agent.entry(agent_id.as_str().to_owned()).or_default();
+        lines.push(EventRow::from(&event));
+    }
+
+    for lines in by_agent.values_mut() {
+        if lines.len() > AGENT_OUTPUT_LIMIT {
+            let skip = lines.len() - AGENT_OUTPUT_LIMIT;
+            lines.drain(..skip);
+        }
+    }
+    Ok(by_agent)
 }
 
 fn emit(event_tx: &Sender<Event>, waker: &dyn Fn(), event: Event) {
@@ -1301,6 +1775,350 @@ mod tests {
             panic!("expected Error");
         };
         assert!(msg.contains("agent") || msg.contains("Invalid"), "{msg}");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_providers_with_args(args: &'static [&'static str]) -> ProviderFactory {
+        let exe = swarm_testkit::fake_agent_exe()
+            .expect("build fake-agent first (cargo build -p swarm-testkit --bins)")
+            .to_string_lossy()
+            .into_owned();
+        let extra: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        Arc::new(move |kind, _model| {
+            let mut fake = FakeProvider::new(exe.clone()).with_args(extra.clone());
+            fake.kind = kind;
+            Box::new(fake)
+        })
+    }
+
+    fn init_git_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("game");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README"), "game\n").unwrap();
+        run_git(&repo, &["add", "README"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        dunce::canonicalize(&repo).unwrap()
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn mark_logged_in(data_dir: &Path, id: &str) {
+        let profile = data_dir.join("profiles").join(id);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("logged-in"), "yes").unwrap();
+    }
+
+    fn wait_for_timeout(
+        handle: &EngineHandle,
+        timeout: Duration,
+        pred: impl Fn(&Event) -> bool,
+    ) -> Event {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            while let Some(event) = handle.try_recv() {
+                if pred(&event) {
+                    return event;
+                }
+                // Keep a short trail for the timeout panic; Snapshots are huge so summarize.
+                match &event {
+                    Event::Snapshot(s) => seen.push(format!(
+                        "Snapshot(agents={}, tasks={:?})",
+                        s.agents.len(),
+                        s.tasks
+                            .iter()
+                            .map(|t| format!("{}:{}", t.id, t.state))
+                            .collect::<Vec<_>>()
+                    )),
+                    other => seen.push(format!("{other:?}")),
+                }
+                if seen.len() > 40 {
+                    seen.remove(0);
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out after {timeout:?} waiting for engine event; seen: {seen:?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn start_runner_merges_quick_task_and_emits_runner_state() {
+        let dir = temp_data_dir("start-run");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--say", "hello-from-agent", "--write", "out.txt=ok"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "worker".into(),
+                provider: ProviderKind::Claude,
+                display_name: "Worker".into(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "worker");
+
+        handle
+            .send(Command::SubmitTask("!quick write out.txt".into()))
+            .unwrap();
+        let _ = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)));
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo: repo.clone(),
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+
+        let mut saw_running = false;
+        let mut saw_stopped = false;
+        let mut merged: Option<Snapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline && !(saw_running && saw_stopped) {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::RunnerState {
+                        running: true,
+                        message,
+                    } => {
+                        assert!(
+                            message.contains("worker") || message.contains("running"),
+                            "{message}"
+                        );
+                        saw_running = true;
+                    }
+                    Event::RunnerState { running: false, .. } => {
+                        saw_stopped = true;
+                    }
+                    Event::Snapshot(snapshot) => {
+                        if snapshot.tasks.iter().any(|t| t.state == "merged") {
+                            merged = Some(snapshot);
+                        }
+                    }
+                    Event::Error(msg) => panic!("unexpected error during run: {msg}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_running, "expected RunnerState running=true");
+        assert!(saw_stopped, "expected RunnerState running=false");
+        // Catch a late Snapshot that raced the stop event.
+        while let Some(event) = handle.try_recv() {
+            if let Event::Snapshot(snapshot) = event
+                && snapshot.tasks.iter().any(|t| t.state == "merged")
+            {
+                merged = Some(snapshot);
+            }
+        }
+
+        // The merged snapshot may have been emitted before the runner finished; refresh if needed.
+        let snapshot = if let Some(snapshot) = merged {
+            snapshot
+        } else {
+            handle.send(Command::Refresh).unwrap();
+            let Event::Snapshot(snapshot) =
+                wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+                    matches!(
+                        e,
+                        Event::Snapshot(s) if s.tasks.iter().any(|t| t.state == "merged")
+                    )
+                })
+            else {
+                panic!("expected Snapshot with merged task");
+            };
+            snapshot
+        };
+        assert!(
+            snapshot.tasks.iter().any(|t| t.state == "merged"),
+            "{:?}",
+            snapshot.tasks
+        );
+        let lines = snapshot
+            .agent_output
+            .get("worker")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            lines
+                .iter()
+                .any(|e| e.kind == "text" && e.message.contains("hello-from-agent"))
+                || lines.iter().any(|e| e.kind == "tool"),
+            "expected agent output in snapshot, got {lines:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("out.txt"))
+                .unwrap()
+                .trim(),
+            "ok"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_runner_cancels_a_long_run() {
+        let dir = temp_data_dir("stop-run");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--sleep-ms", "30000"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "sleeper".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "sleeper");
+
+        handle
+            .send(Command::SubmitTask("!quick sleep a while".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+
+        let mut saw_running_state = false;
+        let mut task_left_queued = false;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline && !(saw_running_state && task_left_queued) {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::RunnerState { running: true, .. } => saw_running_state = true,
+                    Event::Snapshot(snapshot) => {
+                        if snapshot.tasks.iter().any(|t| {
+                            t.id == task_id
+                                && matches!(
+                                    t.state.as_str(),
+                                    "running" | "failed" | "merged" | "reviewing" | "held"
+                                )
+                        }) {
+                            task_left_queued = true;
+                        }
+                    }
+                    Event::Error(msg) => panic!("unexpected error during run: {msg}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_running_state, "expected RunnerState running=true");
+        assert!(task_left_queued, "expected task to leave queued");
+
+        handle.send(Command::StopRunner).unwrap();
+
+        let mut saw_stopped = false;
+        let mut final_snapshot: Option<Snapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline && !saw_stopped {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::RunnerState { running: false, .. } => saw_stopped = true,
+                    Event::Snapshot(snapshot)
+                        if snapshot
+                            .tasks
+                            .iter()
+                            .any(|t| t.id == task_id && t.state != "running") =>
+                    {
+                        final_snapshot = Some(snapshot);
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_stopped, "expected RunnerState running=false after Stop");
+        while let Some(event) = handle.try_recv() {
+            if let Event::Snapshot(snapshot) = event
+                && snapshot
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == task_id && t.state != "running")
+            {
+                final_snapshot = Some(snapshot);
+            }
+        }
+
+        let snapshot = if let Some(snapshot) = final_snapshot {
+            snapshot
+        } else {
+            handle.send(Command::Refresh).unwrap();
+            let Event::Snapshot(snapshot) =
+                wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+                    matches!(
+                        e,
+                        Event::Snapshot(s)
+                            if s.tasks.iter().any(|t| t.id == task_id && t.state != "running")
+                    )
+                })
+            else {
+                panic!("expected task to leave running");
+            };
+            snapshot
+        };
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .expect("task present");
+        assert_ne!(
+            task.state, "running",
+            "task left running after StopRunner: {task:?}"
+        );
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
