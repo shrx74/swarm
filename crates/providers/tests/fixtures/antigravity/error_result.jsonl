@@ -1,0 +1,2 @@
+{"event":"init","conversation_id":"00000000-0000-4000-8000-000000000005","init":{"cwd":"C:\\work","tools":[],"permission_mode":"request-review"}}
+{"event":"result","result":{"conversation_id":"00000000-0000-4000-8000-000000000005","status":"ERROR","response":"","error":"failed to decode stream input: invalid character '\\ufeff' looking for beginning of value","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}

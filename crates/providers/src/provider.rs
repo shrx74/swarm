@@ -89,6 +89,16 @@ pub trait EventParser: Send {
     fn finish(&mut self, outcome: &ProcessOutcome) -> Vec<AgentEvent>;
 }
 
+/// Whether a provider's login can be kept apart per profile folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginIsolation {
+    /// Each profile folder holds its own login (two accounts can run side by side).
+    PerProfile,
+    /// The login lives outside the profile (e.g. the OS credential store), shared by every
+    /// profile of this provider for the OS user: only one agent of this provider makes sense.
+    MachineWide,
+}
+
 /// One agent CLI.
 pub trait Provider: Send + Sync {
     /// Which provider this is.
@@ -101,8 +111,14 @@ pub trait Provider: Send + Sync {
     /// own login (e.g. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HOME` + `USERPROFILE`).
     fn profile_env(&self, profile: &Profile) -> Vec<(OsString, OsString)>;
 
-    /// Arguments that start the CLI's interactive login. Run in a terminal by the caller.
+    /// Arguments that start the CLI's interactive login. Run in a terminal by the caller. Empty
+    /// means "run the CLI with no arguments and sign in there".
     fn login_command(&self) -> Vec<OsString>;
+
+    /// Whether [`profile_env`](Self::profile_env) really separates logins.
+    fn login_isolation(&self) -> LoginIsolation {
+        LoginIsolation::PerProfile
+    }
 
     /// Arguments for a quick, non-interactive login check.
     fn login_check_command(&self) -> Vec<OsString>;
