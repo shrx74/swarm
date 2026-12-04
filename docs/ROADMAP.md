@@ -67,8 +67,8 @@ Legend: [x] done · [ ] open
 - [x] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
 
 ## M4 — Orchestrator
-- [ ] M4.1 Pick the orchestrator agent (setting, default a Claude). Done: first Claude becomes it,
-  `agent add --orchestrator`. Left: a command / UI to change it later
+- [x] M4.1 Pick the orchestrator agent (setting, default a Claude): first Claude becomes it,
+  `agent add --orchestrator`, `agent orchestrator <id> | --none`, and the app's agents panel
 - [x] M4.2 Cheap triage: one-word `simple | multi`; `!quick` / `!plan` overrides
 - [x] M4.3 Plan type, JSON schema (`schemars`) and validation (`swarm_core::parse_plan`)
 - [x] M4.3b Structured-output call per provider + re-ask once on invalid. Check the generated

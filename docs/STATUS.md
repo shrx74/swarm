@@ -138,6 +138,8 @@ provider, Rojo or Studio run.
   itself still `swarm-cli agent login <id>`).
 - **M4.6c** Checks that fail only after the merge-queue rebase send the task back to its worker
   (resumed session, rebased worktree, capped check output); with no retries left it is held.
+- **M4.1** `swarm-cli agent orchestrator <id>` (or `--none`) changes the orchestrator later; the
+  CLI and the app use the same store change and both log an `orchestrator` event.
 - **M5.2b** The app's login Check runs off the engine thread, so other commands keep working
   while a CLI answers slowly.
 - **M6.3c** Preview button in the app: starts/stops `rojo serve` for the selected task on its
