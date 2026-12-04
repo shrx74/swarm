@@ -125,9 +125,11 @@ Baseline invocations (researched 2026-12-04; confirm against `docs/providers.md`
   (state lives in `~/.gemini/antigravity-cli/`) — try a per-profile `USERPROFILE`/`HOME` override
   and verify with two logins. Headless reuses cached credentials from one interactive login.
 - **Cursor Agent CLI:** `cursor-agent -p --force --trust --output-format stream-json
-  --workspace <worktree>` (binary also named `agent`), profile via `USERPROFILE` + `HOME` override.
-  The Windows launcher (`agent.cmd`) runs PowerShell 5.1, which strips `"` from arguments — send
-  prompts on stdin or by file, or invoke the CLI's `node` entry directly. On Windows it has been seen
+  --workspace <worktree>` (binary also named `agent`), profile via `USERPROFILE` + `HOME` +
+  `APPDATA` override (the login lives under `%APPDATA%`; without it a profile still sees the
+  machine's own login — verified 2026-12-04). The Windows launcher (`agent.cmd`/`.ps1`) runs
+  PowerShell 5.1, which strips `"` from arguments and does not pass stdin on — invoke the CLI's
+  `node` entry directly and send the prompt on stdin. On Windows it has been seen
   importing Claude Code hooks from `~/.claude/settings.json`; give it a clean profile. A Cursor team
   admin can disable headless mode — surface that error clearly.
 
