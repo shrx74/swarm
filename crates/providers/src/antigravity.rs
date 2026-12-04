@@ -57,6 +57,12 @@ impl Provider for AntigravityProvider {
         ProviderKind::Antigravity
     }
 
+    /// Headless agy refuses every shell command, even with `--mode accept-edits`, and the
+    /// refusal ends the turn with an empty answer (recorded in `docs/providers.md`).
+    fn allows_shell_commands(&self) -> bool {
+        false
+    }
+
     fn executable(&self) -> &str {
         "agy"
     }

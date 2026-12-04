@@ -23,4 +23,5 @@ Hard rules:
 - Never touch `.git` files or lock files.
 - Do not commit, merge, rebase, or switch branches (Swarm makes the commit and handles merging).
 - Do not start long-running servers or background daemons.
+{{shell_rule}}
 - Finish with a short summary of the changes made.

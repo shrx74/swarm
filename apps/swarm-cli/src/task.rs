@@ -1,4 +1,4 @@
-//! `swarm-cli task submit | list | run | merge | cancel`.
+//! `swarm-cli task submit | list | run | merge | cancel | conflicts`.
 //!
 //! Submit only writes a queued row and returns. It does not start an agent, so the inbox can
 //! be filled as fast as the user can type. `run` dispatches the oldest queued task to one
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use swarm_core::{AgentId, TaskId, TaskState};
-use swarm_engine::{IdleAgent, MergeQueue, ProjectProfile, dispatch_one};
+use swarm_engine::{ConflictWatch, IdleAgent, MergeQueue, ProjectProfile, dispatch_one, scan};
 use swarm_git::Worktrees;
 use swarm_providers::LoginStatus;
 use swarm_providers::driver::AgentContext;
@@ -62,6 +62,28 @@ pub fn list(cli: &Cli, as_json: bool, out: &mut dyn Write) -> anyhow::Result<()>
             task.state().name(),
             one_line(&task.prompt)
         )?;
+    }
+    Ok(())
+}
+
+/// `task conflicts`: preview active task branches and record the warnings.
+pub async fn conflicts(
+    cli: &Cli,
+    repo: &Path,
+    target: &str,
+    as_json: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let warnings = scan(&cli.store, repo, target).await?;
+    ConflictWatch::new().record(&cli.store, &warnings)?;
+    if as_json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&warnings)?)?;
+    } else if warnings.is_empty() {
+        writeln!(out, "no conflicts")?;
+    } else {
+        for warning in &warnings {
+            writeln!(out, "{}", warning.describe(target))?;
+        }
     }
     Ok(())
 }

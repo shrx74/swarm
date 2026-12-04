@@ -236,6 +236,12 @@ impl Worktrees {
 /// Something went wrong talking to git, before any agent ran.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
+    /// The installed Git does not support merge previews.
+    #[error("merge previews require Git 2.38 or newer (found {0:?})")]
+    MergeTreeVersion(String),
+    /// Git returned incomplete or malformed output for a structured command.
+    #[error("incomplete or malformed output from git {0}")]
+    InvalidOutput(&'static str),
     /// The path has to be absolute so the worktree does not depend on the current directory.
     #[error("path {0:?} must be absolute")]
     NotAbsolute(PathBuf),

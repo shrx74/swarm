@@ -35,6 +35,42 @@ const MAX_SUMMARY: usize = 300;
 /// Argument the driver replaces with the path of the written JSON schema.
 pub const SCHEMA_PLACEHOLDER: &str = "{swarm:output-schema}";
 
+/// Rewrite a JSON schema into the subset Codex's `--output-schema` (strict structured output)
+/// accepts: every object lists all its properties as required and forbids extra ones, `oneOf`
+/// becomes `anyOf`, and `default` / `$schema` are dropped. A property that was optional keeps
+/// its type, so the model sends an empty list or `null` where it used to leave it out; Swarm's
+/// plan parser accepts both.
+pub fn strict_schema(schema: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, value) in map {
+                match key.as_str() {
+                    "default" | "$schema" => {}
+                    "oneOf" => {
+                        out.insert("anyOf".to_owned(), strict_schema(value));
+                    }
+                    _ => {
+                        out.insert(key.clone(), strict_schema(value));
+                    }
+                }
+            }
+            let keys: Option<Vec<Value>> = out
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|props| props.keys().cloned().map(Value::String).collect());
+            if let Some(keys) = keys {
+                out.insert("required".to_owned(), Value::Array(keys));
+                out.insert("additionalProperties".to_owned(), Value::Bool(false));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strict_schema).collect()),
+        other => other.clone(),
+    }
+}
+
 /// The Codex CLI adapter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexProvider {
@@ -120,7 +156,7 @@ impl Provider for CodexProvider {
             files.push(RunFile {
                 placeholder: SCHEMA_PLACEHOLDER.into(),
                 extension: "json".into(),
-                contents: schema.to_string(),
+                contents: strict_schema(schema).to_string(),
             });
         }
         match &request.resume {
