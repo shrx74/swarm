@@ -303,13 +303,37 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn bundled_profile_can_explicitly_skip_checks() {
+    #[test]
+    fn bundled_roblox_profile_declares_expected_checks_and_resources() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/roblox.toml");
         let profile = ProjectProfile::load(path).unwrap();
         assert_eq!(profile.name(), "roblox");
         assert_eq!(profile.resources(), ["studio"]);
-        let report = run_checks(&profile, Path::new("."), CancellationToken::new())
+
+        let checks = profile.checks();
+        assert_eq!(checks.len(), 3);
+        assert_eq!(checks[0].program, "selene");
+        assert_eq!(checks[0].args, ["src"]);
+        assert_eq!(checks[1].program, "stylua");
+        assert_eq!(checks[1].args, ["--check", "src"]);
+        assert_eq!(checks[2].program, "rojo");
+        assert_eq!(
+            checks[2].args,
+            [
+                "build",
+                "default.project.json",
+                "--output",
+                ".swarm-check.rbxl"
+            ]
+        );
+        assert!(checks.iter().all(|check| check.timeout_seconds.is_some()));
+    }
+
+    #[tokio::test]
+    async fn profile_can_explicitly_skip_checks() {
+        let dir = TestDir::new("empty");
+        let profile = dir.load(&format!("{PROFILE_HEADER}checks = []")).unwrap();
+        let report = run_checks(&profile, &dir.0, CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(report.status, GateStatus::Passed);
