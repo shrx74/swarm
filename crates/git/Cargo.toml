@@ -1,0 +1,12 @@
+[package]
+name = "swarm-git"
+description = "Git worktrees, branches, diffs and merges via the git CLI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

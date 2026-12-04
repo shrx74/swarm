@@ -1,0 +1,12 @@
+[package]
+name = "swarm-providers"
+description = "Provider adapters for agent CLIs (Claude, Codex, Gemini, Cursor)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

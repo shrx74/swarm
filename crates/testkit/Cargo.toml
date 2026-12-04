@@ -1,0 +1,16 @@
+[package]
+name = "swarm-testkit"
+description = "Fake agent binary, temp repos and fixtures for Project Swarm tests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fake-agent"
+path = "src/bin/fake-agent.rs"
+
+[dependencies]

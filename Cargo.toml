@@ -1,0 +1,40 @@
+﻿[workspace]
+resolver = "3"
+members = [
+    "apps/swarm",
+    "apps/swarm-cli",
+    "crates/core",
+    "crates/platform",
+    "crates/git",
+    "crates/providers",
+    "crates/locks",
+    "crates/store",
+    "crates/engine",
+    "crates/ui",
+    "crates/testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[workspace.dependencies]
+swarm-core = { path = "crates/core" }
+swarm-platform = { path = "crates/platform" }
+swarm-git = { path = "crates/git" }
+swarm-providers = { path = "crates/providers" }
+swarm-locks = { path = "crates/locks" }
+swarm-store = { path = "crates/store" }

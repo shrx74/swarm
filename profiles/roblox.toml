@@ -1,0 +1,5 @@
+# Roblox (Rojo) project profile. Filled in at M6.
+version = 1
+name = "roblox"
+checks = []
+resources = ["studio"]

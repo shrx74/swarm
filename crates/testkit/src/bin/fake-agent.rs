@@ -1,0 +1,100 @@
+//! `fake-agent`: a stand-in for a provider CLI in tests. No network, no model.
+//!
+//! Emits one JSON object per line on stdout (stream-json style), then exits.
+//!
+//! Flags:
+//!   -p, --print <PROMPT>   prompt to "work on" (echoed back in events)
+//!   --write <PATH>=<TEXT>  write TEXT to PATH (relative to cwd); repeatable
+//!   --sleep-ms <N>         sleep N ms before finishing
+//!   --rate-limit           emit a rate-limit error event and exit 2
+//!   --exit-code <N>        exit with code N (default 0)
+//!   --garbage              emit a non-JSON line first (parsers must cope)
+#![forbid(unsafe_code)]
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::Duration;
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn emit(line: &str) {
+    let mut out = std::io::stdout().lock();
+    // Ignore broken pipes: the reader may have gone away.
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let mut prompt = String::new();
+    let mut writes: Vec<(String, String)> = Vec::new();
+    let mut sleep_ms: u64 = 0;
+    let mut rate_limit = false;
+    let mut exit_code: u8 = 0;
+    let mut garbage = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-p" | "--print" => prompt = args.next().unwrap_or_default(),
+            "--write" => {
+                if let Some((path, text)) = args.next().as_deref().and_then(|s| s.split_once('=')) {
+                    writes.push((path.to_owned(), text.to_owned()));
+                }
+            }
+            "--sleep-ms" => sleep_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--rate-limit" => rate_limit = true,
+            "--exit-code" => exit_code = args.next().and_then(|v| v.parse().ok()).unwrap_or(1),
+            "--garbage" => garbage = true,
+            "--version" => {
+                emit("fake-agent 0.1.0");
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+    }
+
+    if garbage {
+        emit("this is not json");
+    }
+    emit(&format!(
+        "{{\"type\":\"start\",\"prompt\":\"{}\"}}",
+        json_escape(&prompt)
+    ));
+
+    if rate_limit {
+        emit("{\"type\":\"error\",\"kind\":\"rate_limit\",\"retry_after_s\":60}");
+        return ExitCode::from(2);
+    }
+
+    for (path, text) in &writes {
+        let ok = std::fs::write(path, text).is_ok();
+        emit(&format!(
+            "{{\"type\":\"file_write\",\"path\":\"{}\",\"ok\":{ok}}}",
+            json_escape(path)
+        ));
+    }
+
+    if sleep_ms > 0 {
+        std::thread::sleep(Duration::from_millis(sleep_ms));
+    }
+
+    emit(&format!(
+        "{{\"type\":\"result\",\"is_error\":{},\"text\":\"done\"}}",
+        exit_code != 0
+    ));
+    ExitCode::from(exit_code)
+}
