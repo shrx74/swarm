@@ -56,3 +56,21 @@ timeout_seconds = 120
 # pattern = "*.spec.luau"
 # program = "lune"
 # timeout_seconds = 60
+
+# Optional: Jest Lua tests through Roblox Studio (`run-in-roblox`).
+# Opt-in — uncomment to enable once your repo has a Jest runner script:
+# 1. Install `run-in-roblox` with Rokit: `rokit add rojo-rbx/run-in-roblox`
+# 2. Add Jest Lua through Wally (`jsdotlua/jest`) and add a runner script
+#    (e.g. `tests/jest.server.luau`).
+# 3. Add `.swarm-check.rbxl` to your game repository's `.gitignore` (if not already ignored).
+# Note: the runner flags below come from the tools' documentation and have not yet been verified
+# here. `needs_studio = true` (the default) claims the `studio` resource lock so only one Studio
+# test run executes at a time. Open Cloud execution comes later (M13).
+# [[jest_tests]]
+# program = "run-in-roblox"
+# args = ["--place", ".swarm-check.rbxl", "--script", "tests/jest.server.luau"]
+# timeout_seconds = 300
+# needs_studio = true
+# prepare = [
+#   { program = "rojo", args = ["build", "default.project.json", "--output", ".swarm-check.rbxl"] },
+# ]

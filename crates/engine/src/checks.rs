@@ -17,6 +17,12 @@
 //! pattern = "*.spec.luau"
 //! program = "lune"
 //! timeout_seconds = 60
+//!
+//! [[jest_tests]]
+//! program = "run-in-roblox"
+//! args = ["--place", ".swarm-check.rbxl", "--script", "tests/jest.server.luau"]
+//! timeout_seconds = 300
+//! needs_studio = true
 //! ```
 //!
 //! Each check may also declare optional `prepare` steps that run first in order in the same
@@ -25,6 +31,7 @@
 //! runner's executable search and relative program paths are relative to the worktree. The default
 //! timeout is 120 seconds per check.
 
+use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -40,6 +47,10 @@ const PROFILE_VERSION: u32 = 1;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 const DEFAULT_LUNE_PROGRAM: &str = "lune";
 const DEFAULT_LUNE_PATTERN: &str = "*.spec.luau";
+const DEFAULT_JEST_PROGRAM: &str = "run-in-roblox";
+const DEFAULT_JEST_TIMEOUT_SECONDS: u64 = 300;
+const STUDIO_RESOURCE: &str = "studio";
+const NO_JEST_SUMMARY_NOTE: &str = "no Jest summary found";
 const OUTPUT_LIMIT: OutputLimit = OutputLimit {
     max_total_bytes: 64 * 1024,
     max_line_bytes: 4 * 1024,
@@ -55,6 +66,30 @@ fn default_lune_pattern() -> String {
     DEFAULT_LUNE_PATTERN.to_owned()
 }
 
+fn default_jest_program() -> String {
+    DEFAULT_JEST_PROGRAM.to_owned()
+}
+
+fn default_jest_args() -> Vec<String> {
+    vec![
+        "--place".to_owned(),
+        ".swarm-check.rbxl".to_owned(),
+        "--script".to_owned(),
+        "tests/jest.server.luau".to_owned(),
+    ]
+}
+
+fn default_jest_timeout_seconds() -> NonZeroU64 {
+    match NonZeroU64::new(DEFAULT_JEST_TIMEOUT_SECONDS) {
+        Some(secs) => secs,
+        None => NonZeroU64::MIN,
+    }
+}
+
+fn default_jest_needs_studio() -> bool {
+    true
+}
+
 /// A project profile loaded from versioned TOML.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +100,8 @@ pub struct ProjectProfile {
     checks: Vec<CheckCommand>,
     #[serde(default)]
     lune_tests: Vec<LuneTestSuite>,
+    #[serde(default)]
+    jest_tests: Vec<JestTestSuite>,
     #[serde(default)]
     resources: Vec<String>,
 }
@@ -101,6 +138,79 @@ pub struct LuneTestSuite {
     #[serde(default = "default_lune_program")]
     pub program: String,
     pub timeout_seconds: Option<NonZeroU64>,
+}
+
+/// A Jest Lua test suite run through a CLI runner (such as `run-in-roblox`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JestTestSuite {
+    #[serde(default = "default_jest_program")]
+    pub program: String,
+    #[serde(default = "default_jest_args")]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub prepare: Vec<PrepareStep>,
+    #[serde(default = "default_jest_timeout_seconds")]
+    pub timeout_seconds: NonZeroU64,
+    #[serde(default = "default_jest_needs_studio")]
+    pub needs_studio: bool,
+}
+
+/// Counts parsed from one Jest summary line (`Test Suites:` or `Tests:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JestCounts {
+    pub failed: u64,
+    pub passed: u64,
+    pub skipped: u64,
+    pub total: u64,
+}
+
+impl fmt::Display for JestCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        let mut write_part = |f: &mut fmt::Formatter<'_>, count: u64, label: &str| {
+            if !first {
+                f.write_str(", ")?;
+            }
+            first = false;
+            write!(f, "{count} {label}")
+        };
+        if self.failed > 0 {
+            write_part(f, self.failed, "failed")?;
+        }
+        if self.passed > 0 {
+            write_part(f, self.passed, "passed")?;
+        }
+        if self.skipped > 0 {
+            write_part(f, self.skipped, "skipped")?;
+        }
+        write_part(f, self.total, "total")
+    }
+}
+
+/// Parsed Jest summary lines from a `[[jest_tests]]` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JestSummary {
+    pub suites: Option<JestCounts>,
+    pub tests: Option<JestCounts>,
+}
+
+impl JestSummary {
+    /// True when either `Test Suites:` or `Tests:` reported at least one failure.
+    pub fn has_failures(&self) -> bool {
+        self.suites.is_some_and(|s| s.failed > 0) || self.tests.is_some_and(|t| t.failed > 0)
+    }
+}
+
+impl fmt::Display for JestSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.suites, self.tests) {
+            (Some(suites), Some(tests)) => write!(f, "Test Suites: {suites}; Tests: {tests}"),
+            (Some(suites), None) => write!(f, "Test Suites: {suites}"),
+            (None, Some(tests)) => write!(f, "Tests: {tests}"),
+            (None, None) => Ok(()),
+        }
+    }
 }
 
 /// Why a profile could not be loaded or its gate could not be started.
@@ -150,6 +260,16 @@ pub enum CheckError {
         #[source]
         source: globset::Error,
     },
+    #[error("jest_tests {suite} in project profile {path:?} needs a program")]
+    EmptyJestProgram { path: PathBuf, suite: usize },
+    #[error(
+        "prepare step {step} of jest_tests {suite} in project profile {path:?} needs a program"
+    )]
+    EmptyJestPrepareProgram {
+        path: PathBuf,
+        suite: usize,
+        step: usize,
+    },
     #[error("could not resolve worktree {path:?}: {source}")]
     Worktree {
         path: PathBuf,
@@ -172,7 +292,7 @@ impl ProjectProfile {
             path: path.to_path_buf(),
             source,
         })?;
-        let profile: Self =
+        let mut profile: Self =
             toml::from_str(&contents).map_err(|source| CheckError::ParseProfile {
                 path: path.to_path_buf(),
                 source,
@@ -236,6 +356,30 @@ impl ProjectProfile {
                 }
             })?;
         }
+        for (suite_idx, suite) in profile.jest_tests.iter().enumerate() {
+            if suite.program.trim().is_empty() {
+                return Err(CheckError::EmptyJestProgram {
+                    path: path.to_path_buf(),
+                    suite: suite_idx + 1,
+                });
+            }
+            if let Some(step_idx) = suite
+                .prepare
+                .iter()
+                .position(|step| step.program.trim().is_empty())
+            {
+                return Err(CheckError::EmptyJestPrepareProgram {
+                    path: path.to_path_buf(),
+                    suite: suite_idx + 1,
+                    step: step_idx + 1,
+                });
+            }
+        }
+        if profile.jest_tests.iter().any(|suite| suite.needs_studio)
+            && !profile.resources.iter().any(|res| res == STUDIO_RESOURCE)
+        {
+            profile.resources.push(STUDIO_RESOURCE.to_owned());
+        }
         Ok(profile)
     }
 
@@ -246,6 +390,7 @@ impl ProjectProfile {
             name: name.into(),
             checks: Vec::new(),
             lune_tests: Vec::new(),
+            jest_tests: Vec::new(),
             resources: Vec::new(),
         }
     }
@@ -260,6 +405,10 @@ impl ProjectProfile {
 
     pub fn lune_tests(&self) -> &[LuneTestSuite] {
         &self.lune_tests
+    }
+
+    pub fn jest_tests(&self) -> &[JestTestSuite] {
+        &self.jest_tests
     }
 
     pub fn resources(&self) -> &[String] {
@@ -303,6 +452,9 @@ pub struct CheckResult {
     pub output_capped: bool,
     /// Set when a `prepare` step failed before the main command ran.
     pub failed_prepare: Option<FailedPrepare>,
+    /// Optional human-readable summary or note (e.g. parsed Jest counts or
+    /// `"no Jest summary found"`).
+    pub summary: Option<String>,
 }
 
 /// Run checks sequentially in the worktree, stopping on failure or cancellation.
@@ -322,7 +474,7 @@ pub async fn run_checks(
         report.status = GateStatus::Cancelled;
         return Ok(report);
     }
-    if profile.checks.is_empty() && profile.lune_tests.is_empty() {
+    if profile.checks.is_empty() && profile.lune_tests.is_empty() && profile.jest_tests.is_empty() {
         return Ok(report);
     }
     let worktree = dunce::canonicalize(worktree).map_err(|source| CheckError::Worktree {
@@ -377,6 +529,7 @@ pub async fn run_checks(
                     output: run.output,
                     output_capped: run.output_capped,
                     failed_prepare: None,
+                    summary: None,
                 };
                 report.status = status_of(&result.outcome);
                 report.checks.push(result);
@@ -384,6 +537,20 @@ pub async fn run_checks(
                     break;
                 }
             }
+            if report.status != GateStatus::Passed {
+                break;
+            }
+        }
+    }
+    if report.status == GateStatus::Passed {
+        for suite in &profile.jest_tests {
+            if cancel.is_cancelled() {
+                report.status = GateStatus::Cancelled;
+                break;
+            }
+            let (status, result) = run_jest_suite(suite, &worktree, cancel.clone()).await;
+            report.status = status;
+            report.checks.push(result);
             if report.status != GateStatus::Passed {
                 break;
             }
@@ -444,6 +611,7 @@ fn empty_lune_result(suite: &LuneTestSuite) -> CheckResult {
         }],
         output_capped: false,
         failed_prepare: None,
+        summary: None,
     }
 }
 
@@ -594,6 +762,7 @@ async fn run_check(
                     program: step.program.clone(),
                     args: step.args.clone(),
                 }),
+                summary: None,
             };
         }
         let step_timeout = step
@@ -627,6 +796,7 @@ async fn run_check(
                     program: step.program.clone(),
                     args: step.args.clone(),
                 }),
+                summary: None,
             };
         }
     }
@@ -638,6 +808,7 @@ async fn run_check(
             output: Vec::new(),
             output_capped: false,
             failed_prepare: None,
+            summary: None,
         };
     }
     let run = run_process(
@@ -655,7 +826,127 @@ async fn run_check(
         output: run.output,
         output_capped: run.output_capped,
         failed_prepare: None,
+        summary: None,
     }
+}
+
+async fn run_jest_suite(
+    suite: &JestTestSuite,
+    worktree: &Path,
+    cancel: CancellationToken,
+) -> (GateStatus, CheckResult) {
+    let command = CheckCommand {
+        program: suite.program.clone(),
+        args: suite.args.clone(),
+        timeout_seconds: Some(suite.timeout_seconds),
+        prepare: suite.prepare.clone(),
+    };
+    let mut result = run_check(&command, worktree, cancel).await;
+    let mut status = status_of(&result.outcome);
+    if result.failed_prepare.is_some() || status == GateStatus::Cancelled {
+        return (status, result);
+    }
+    match parse_jest_summary(&result.output) {
+        Some(parsed) => {
+            let text = parsed.to_string();
+            if status == GateStatus::Passed && parsed.has_failures() {
+                status = GateStatus::Failed;
+                result.output.push(OutputLine {
+                    stream: Stream::Stderr,
+                    text: format!("Jest reported failures despite exit 0: {text}"),
+                    truncated: false,
+                });
+            }
+            result.summary = Some(text);
+        }
+        None if status == GateStatus::Passed => {
+            result.summary = Some(NO_JEST_SUMMARY_NOTE.to_owned());
+            result.output.push(OutputLine {
+                stream: Stream::Stdout,
+                text: NO_JEST_SUMMARY_NOTE.to_owned(),
+                truncated: false,
+            });
+        }
+        None => {}
+    }
+    (status, result)
+}
+
+/// Parse Jest `Test Suites:` and `Tests:` summary lines from combined stdout and stderr.
+pub fn parse_jest_summary(lines: &[OutputLine]) -> Option<JestSummary> {
+    let mut summary = JestSummary::default();
+    for line in lines {
+        let clean = strip_ansi(&line.text);
+        let trimmed = clean.trim();
+        if let Some(rest) = trimmed.strip_prefix("Test Suites:")
+            && let Some(counts) = parse_jest_counts(rest)
+        {
+            summary.suites = Some(counts);
+        } else if let Some(rest) = trimmed.strip_prefix("Tests:")
+            && let Some(counts) = parse_jest_counts(rest)
+        {
+            summary.tests = Some(counts);
+        }
+    }
+    (summary.suites.is_some() || summary.tests.is_some()).then_some(summary)
+}
+
+fn parse_jest_counts(rest: &str) -> Option<JestCounts> {
+    let mut counts = JestCounts::default();
+    let mut saw_any = false;
+    for part in rest.split(',') {
+        let mut tokens = part.split_whitespace();
+        let first = tokens.next()?;
+        let count: u64 = first.parse().ok()?;
+        let second = tokens.next()?;
+        if second.eq_ignore_ascii_case("of") {
+            let total_num: u64 = tokens.next()?.parse().ok()?;
+            let label = tokens.next()?;
+            if tokens.next().is_some() || !label.eq_ignore_ascii_case("total") {
+                return None;
+            }
+            counts.total = total_num;
+            saw_any = true;
+            continue;
+        }
+        if tokens.next().is_some() {
+            return None;
+        }
+        if second.eq_ignore_ascii_case("failed") {
+            counts.failed = count;
+        } else if second.eq_ignore_ascii_case("passed") {
+            counts.passed = count;
+        } else if second.eq_ignore_ascii_case("skipped")
+            || second.eq_ignore_ascii_case("pending")
+            || second.eq_ignore_ascii_case("todo")
+        {
+            counts.skipped = counts.skipped.saturating_add(count);
+        } else if second.eq_ignore_ascii_case("total") {
+            counts.total = count;
+        } else {
+            return None;
+        }
+        saw_any = true;
+    }
+    saw_any.then_some(counts)
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for seq in chars.by_ref() {
+                if ('@'..='~').contains(&seq) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -797,6 +1088,32 @@ mod tests {
             error,
             CheckError::InvalidLunePattern { suite: 1, .. }
         ));
+        let error = dir
+            .load(&format!("{PROFILE_HEADER}[[jest_tests]]\nprogram = ' '"))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CheckError::EmptyJestProgram { suite: 1, .. }
+        ));
+        let error = dir
+            .load(&format!(
+                "{PROFILE_HEADER}[[jest_tests]]\nprepare = [{{ program = '' }}]"
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CheckError::EmptyJestPrepareProgram {
+                suite: 1,
+                step: 1,
+                ..
+            }
+        ));
+        let error = dir
+            .load(&format!(
+                "{PROFILE_HEADER}[[jest_tests]]\ntimeout_seconds = 0"
+            ))
+            .unwrap_err();
+        assert!(matches!(error, CheckError::ParseProfile { .. }));
     }
 
     #[tokio::test]
@@ -1189,5 +1506,261 @@ mod tests {
                 .any(|line| line.stream == Stream::Stderr
                     && line.text == "failed tests/b_fail.spec.luau")
         );
+    }
+
+    #[test]
+    fn jest_tests_toml_parses_with_defaults() {
+        let dir = TestDir::new("jest-defaults");
+        let profile = dir
+            .load(&format!("{PROFILE_HEADER}[[jest_tests]]\n"))
+            .unwrap();
+        assert_eq!(profile.jest_tests().len(), 1);
+        let suite = &profile.jest_tests()[0];
+        assert_eq!(suite.program, "run-in-roblox");
+        assert_eq!(
+            suite.args,
+            [
+                "--place",
+                ".swarm-check.rbxl",
+                "--script",
+                "tests/jest.server.luau"
+            ]
+        );
+        assert!(suite.prepare.is_empty());
+        assert_eq!(suite.timeout_seconds.get(), 300);
+        assert!(suite.needs_studio);
+    }
+
+    #[test]
+    fn jest_tests_studio_resource_depends_on_needs_studio() {
+        let dir = TestDir::new("jest-studio");
+        let with_studio = dir
+            .load(&format!("{PROFILE_HEADER}[[jest_tests]]\n"))
+            .unwrap();
+        assert_eq!(with_studio.resources(), ["studio"]);
+
+        let already_declared = dir
+            .load(&format!(
+                "{PROFILE_HEADER}resources = ['studio']\n[[jest_tests]]\n"
+            ))
+            .unwrap();
+        assert_eq!(already_declared.resources(), ["studio"]);
+
+        let without_studio = dir
+            .load(&format!(
+                "{PROFILE_HEADER}[[jest_tests]]\nneeds_studio = false\n"
+            ))
+            .unwrap();
+        assert!(without_studio.resources().is_empty());
+    }
+
+    #[test]
+    fn parse_jest_summary_handles_ansi_and_varied_formats() {
+        let line = |stream, text: &str| OutputLine {
+            stream,
+            text: text.to_owned(),
+            truncated: false,
+        };
+        let parsed = parse_jest_summary(&[
+            line(Stream::Stdout, "Tests: starting suite"),
+            line(
+                Stream::Stdout,
+                "\x1b[1mTest Suites:\x1b[22m \x1b[32m2 passed\x1b[39m, 2 total",
+            ),
+            line(
+                Stream::Stderr,
+                "Tests:       1 failed, 2 skipped, 4 passed, 7 total",
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.suites,
+            Some(JestCounts {
+                failed: 0,
+                passed: 2,
+                skipped: 0,
+                total: 2,
+            })
+        );
+        assert_eq!(
+            parsed.tests,
+            Some(JestCounts {
+                failed: 1,
+                passed: 4,
+                skipped: 2,
+                total: 7,
+            })
+        );
+        assert!(parsed.has_failures());
+        assert_eq!(
+            parsed.to_string(),
+            "Test Suites: 2 passed, 2 total; Tests: 1 failed, 4 passed, 2 skipped, 7 total"
+        );
+
+        let no_summary = parse_jest_summary(&[line(Stream::Stdout, "Tests: not a summary line")]);
+        assert!(no_summary.is_none());
+    }
+
+    #[tokio::test]
+    async fn jest_tests_passes_on_exit_zero_with_passing_summary() {
+        let dir = TestDir::new("jest-pass");
+        let program = dir.fake_program();
+        let profile = dir
+            .load(&format!(
+                "{PROFILE_HEADER}
+                checks = []
+                [[jest_tests]]
+                program = '{program}'
+                args = [
+                    'jest',
+                    '--stdout', 'Test Suites: 1 passed, 1 total',
+                    '--stdout', 'Tests: 5 passed, 5 total',
+                    '--exit-code', '0',
+                ]
+                "
+            ))
+            .unwrap();
+        let report = run_checks(&profile, &dir.0, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(report.status, GateStatus::Passed);
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(
+            report.checks[0].summary.as_deref(),
+            Some("Test Suites: 1 passed, 1 total; Tests: 5 passed, 5 total")
+        );
+    }
+
+    #[tokio::test]
+    async fn jest_tests_fails_when_summary_reports_failures_even_with_exit_zero() {
+        let dir = TestDir::new("jest-fail-exit0");
+        let program = dir.fake_program();
+        let profile = dir
+            .load(&format!(
+                "{PROFILE_HEADER}
+                checks = []
+                [[jest_tests]]
+                program = '{program}'
+                args = [
+                    'jest',
+                    '--stderr', 'Tests: 2 failed, 5 passed, 7 total',
+                    '--exit-code', '0',
+                ]
+                "
+            ))
+            .unwrap();
+        let report = run_checks(&profile, &dir.0, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(report.status, GateStatus::Failed);
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(
+            report.checks[0].outcome.as_ref().unwrap().exit_code,
+            Some(0)
+        );
+        assert_eq!(
+            report.checks[0].summary.as_deref(),
+            Some("Tests: 2 failed, 5 passed, 7 total")
+        );
+        assert!(
+            report.checks[0]
+                .output
+                .iter()
+                .any(|line| line.stream == Stream::Stderr
+                    && line.text.contains("Jest reported failures despite exit 0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn jest_tests_fails_on_nonzero_exit_code() {
+        let dir = TestDir::new("jest-exit1");
+        let program = dir.fake_program();
+        let profile = dir
+            .load(&format!(
+                "{PROFILE_HEADER}
+                checks = []
+                [[jest_tests]]
+                program = '{program}'
+                args = [
+                    'jest',
+                    '--stderr', 'Tests: 1 failed, 2 passed, 3 total',
+                    '--exit-code', '1',
+                ]
+                "
+            ))
+            .unwrap();
+        let report = run_checks(&profile, &dir.0, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(report.status, GateStatus::Failed);
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(
+            report.checks[0].outcome.as_ref().unwrap().exit_code,
+            Some(1)
+        );
+        assert_eq!(
+            report.checks[0].summary.as_deref(),
+            Some("Tests: 1 failed, 2 passed, 3 total")
+        );
+    }
+
+    #[tokio::test]
+    async fn jest_tests_passes_with_note_when_exit_zero_and_no_summary() {
+        let dir = TestDir::new("jest-no-summary");
+        let program = dir.fake_program();
+        let profile = dir
+            .load(&format!(
+                "{PROFILE_HEADER}
+                checks = []
+                [[jest_tests]]
+                program = '{program}'
+                args = ['jest', '--stdout', 'studio finished cleanly', '--exit-code', '0']
+                "
+            ))
+            .unwrap();
+        let report = run_checks(&profile, &dir.0, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(report.status, GateStatus::Passed);
+        assert_eq!(report.checks.len(), 1);
+        assert_eq!(
+            report.checks[0].summary.as_deref(),
+            Some("no Jest summary found")
+        );
+        assert!(
+            report.checks[0]
+                .output
+                .iter()
+                .any(|line| line.text == "no Jest summary found")
+        );
+    }
+
+    #[tokio::test]
+    async fn jest_tests_prepare_failure_skips_main_program() {
+        let dir = TestDir::new("jest-prepare-fail");
+        let program = dir.fake_program();
+        let profile = dir
+            .load(&format!(
+                "{PROFILE_HEADER}
+                checks = []
+                [[jest_tests]]
+                program = '{program}'
+                args = ['jest', '--write', 'main_ran=unexpected', '--exit-code', '0']
+                prepare = [
+                    {{ program = '{program}', args = ['--stderr', 'rojo build failed', '--exit-code', '3'] }},
+                ]
+                "
+            ))
+            .unwrap();
+        let report = run_checks(&profile, &dir.0, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(report.status, GateStatus::Failed);
+        assert_eq!(report.checks.len(), 1);
+        let failure = &report.checks[0];
+        assert_eq!(failure.outcome.as_ref().unwrap().exit_code, Some(3));
+        assert_eq!(failure.failed_prepare.as_ref().unwrap().step, 1);
+        assert!(failure.summary.is_none());
+        assert!(!dir.0.join("main_ran").exists());
     }
 }
