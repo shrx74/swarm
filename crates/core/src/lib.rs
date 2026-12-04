@@ -11,7 +11,7 @@ pub mod time;
 
 pub use agent::{Agent, AgentState};
 pub use error::CoreError;
-pub use ids::{AgentId, SubtaskId, TaskId};
+pub use ids::{AgentId, SessionId, SubtaskId, TaskId};
 pub use provider::ProviderKind;
 pub use time::Timestamp;
 

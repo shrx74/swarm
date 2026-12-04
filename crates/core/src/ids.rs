@@ -100,6 +100,48 @@ impl SubtaskId {
     }
 }
 
+/// A provider CLI's conversation id, used to resume a run (e.g. `claude --resume <id>`). It comes
+/// from agent output and goes back on a command line, so it is validated: 1–128 chars of ASCII
+/// letters, digits, `-`, `_`, `.` and `:`, not starting with `-` (so it can't look like a flag).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SessionId(String);
+
+impl SessionId {
+    /// Longest allowed session id.
+    pub const MAX_LEN: usize = 128;
+
+    /// Validate and wrap `value`.
+    pub fn new(value: impl Into<String>) -> Result<Self, CoreError> {
+        let value = value.into();
+        let reason = if value.is_empty() || value.len() > Self::MAX_LEN {
+            Some("must be 1 to 128 characters")
+        } else if value.starts_with('-') {
+            Some("must not start with '-'")
+        } else if !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            Some("only ASCII letters, digits, '-', '_', '.' and ':' are allowed")
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => Err(CoreError::InvalidId {
+                kind: "session",
+                value,
+                reason,
+            }),
+            None => Ok(Self(value)),
+        }
+    }
+
+    /// The id as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Identifies a user task. Assigned by the store (row id), never parsed from agent output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -143,6 +185,7 @@ macro_rules! string_id_impls {
 
 string_id_impls!(AgentId);
 string_id_impls!(SubtaskId);
+string_id_impls!(SessionId);
 
 impl std::fmt::Display for TaskId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -212,6 +255,16 @@ mod tests {
             assert!(SubtaskId::new(bad).is_err(), "{bad:?}");
         }
         assert!(serde_json::from_str::<SubtaskId>("\"bad id\"").is_err());
+    }
+
+    #[test]
+    fn session_id_rules() {
+        for ok in ["0198a7c2-1b2c-7d3e-8f00-123456789abc", "thread_1", "a.b:c"] {
+            assert!(SessionId::new(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["", "--resume", "-x", "a b", "a;b", "a\"b", &"x".repeat(129)] {
+            assert!(SessionId::new(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

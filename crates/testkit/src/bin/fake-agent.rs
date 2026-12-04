@@ -14,6 +14,15 @@
 //!   --long-line <N>        emit one line of N 'x' characters
 //!   --stderr <TEXT>        write TEXT as a line on stderr
 //!   --spawn-child <MS>     start a copy of itself that sleeps MS ms, emit its pid, don't wait
+//!   --prompt-stdin         read the prompt from stdin instead of `-p`
+//!   --session <ID>         emit a `session` event with this conversation id
+//!   --say <TEXT>           emit a `text` event (repeatable)
+//!   --usage <IN>,<OUT>     emit a `usage` event before the result
+//!   --structured <JSON>    put this raw JSON value in the result as `structured`
+//!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
+//!   --echo-prompt          use the prompt as the result text
+//!   --crash                exit with code 3 right after the session/text events, no result
+//!   --login                create `$FAKE_AGENT_HOME/logged-in`, then exit
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -56,6 +65,13 @@ fn main() -> ExitCode {
     let mut long_line: usize = 0;
     let mut stderr_lines: Vec<String> = Vec::new();
     let mut spawn_child: Option<u64> = None;
+    let mut prompt_stdin = false;
+    let mut session: Option<String> = None;
+    let mut say: Vec<String> = Vec::new();
+    let mut usage: Option<String> = None;
+    let mut structured: Option<String> = None;
+    let mut crash = false;
+    let mut echo_prompt = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -74,12 +90,42 @@ fn main() -> ExitCode {
             "--long-line" => long_line = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--stderr" => stderr_lines.push(args.next().unwrap_or_default()),
             "--spawn-child" => spawn_child = args.next().and_then(|v| v.parse().ok()),
+            "--prompt-stdin" => prompt_stdin = true,
+            "--session" => session = args.next(),
+            "--say" => say.push(args.next().unwrap_or_default()),
+            "--usage" => usage = args.next(),
+            "--structured" => structured = args.next(),
+            "--crash" => crash = true,
+            "--echo-prompt" => echo_prompt = true,
+            "--login-status" | "--login" => {
+                let marker = std::env::var_os("FAKE_AGENT_HOME")
+                    .map(|h| std::path::PathBuf::from(h).join("logged-in"));
+                let Some(marker) = marker else {
+                    let _ = writeln!(std::io::stderr().lock(), "FAKE_AGENT_HOME is not set");
+                    return ExitCode::from(1);
+                };
+                if arg == "--login" {
+                    return match std::fs::write(&marker, "yes") {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(_) => ExitCode::from(1),
+                    };
+                }
+                emit(&format!(
+                    "{{\"type\":\"login\",\"logged_in\":{}}}",
+                    marker.exists()
+                ));
+                return ExitCode::SUCCESS;
+            }
             "--version" => {
                 emit("fake-agent 0.1.0");
                 return ExitCode::SUCCESS;
             }
             _ => {}
         }
+    }
+
+    if prompt_stdin {
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut prompt);
     }
 
     if garbage {
@@ -123,6 +169,23 @@ fn main() -> ExitCode {
         }
     }
 
+    if let Some(id) = &session {
+        emit(&format!(
+            "{{\"type\":\"session\",\"id\":\"{}\"}}",
+            json_escape(id)
+        ));
+    }
+    for text in &say {
+        emit(&format!(
+            "{{\"type\":\"text\",\"text\":\"{}\"}}",
+            json_escape(text)
+        ));
+    }
+
+    if crash {
+        return ExitCode::from(3);
+    }
+
     if rate_limit {
         emit("{\"type\":\"error\",\"kind\":\"rate_limit\",\"retry_after_s\":60}");
         return ExitCode::from(2);
@@ -140,9 +203,28 @@ fn main() -> ExitCode {
         std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
-    emit(&format!(
-        "{{\"type\":\"result\",\"is_error\":{},\"text\":\"done\"}}",
-        exit_code != 0
-    ));
+    if let Some((input, output)) = usage.as_deref().and_then(|u| u.split_once(',')) {
+        let input: u64 = input.trim().parse().unwrap_or(0);
+        let output: u64 = output.trim().parse().unwrap_or(0);
+        emit(&format!(
+            "{{\"type\":\"usage\",\"input_tokens\":{input},\"output_tokens\":{output}}}"
+        ));
+    }
+
+    let result_text = if echo_prompt {
+        json_escape(&prompt)
+    } else {
+        "done".to_owned()
+    };
+    match &structured {
+        Some(raw) => emit(&format!(
+            "{{\"type\":\"result\",\"is_error\":{},\"text\":\"{result_text}\",\"structured\":{raw}}}",
+            exit_code != 0
+        )),
+        None => emit(&format!(
+            "{{\"type\":\"result\",\"is_error\":{},\"text\":\"{result_text}\"}}",
+            exit_code != 0
+        )),
+    }
     ExitCode::from(exit_code)
 }
