@@ -77,8 +77,9 @@ Legend: [x] done · [ ] open
 - [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
 - [x] M4.5 Review step for planned tasks: diff vs acceptance list
 - [x] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
-- [ ] M5.2b Login check off the engine thread (StartRunner login checks moved to the runner
-  thread in M5.4b; `CheckLogin` still `block_on`s on the engine thread up to 60 s)
+- [x] M5.2b Login check off the engine thread (StartRunner login checks moved to the runner
+  thread in M5.4b; `CheckLogin` spawns on the engine tokio runtime and reports via
+  `LoginStatus`, with per-agent dedupe and cancel on shutdown)
 - [x] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
 - [x] M4.6b Retry a worker run that itself failed (error exit, timeout) with its output, and one
   that changed files it does not own ("revert X"); the merge skips the checks when `main` did not

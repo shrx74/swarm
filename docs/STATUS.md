@@ -11,9 +11,8 @@ All four passed `cargo fmt`, `cargo clippy -D warnings` (Windows and Linux targe
 provider, Rojo or Studio run.
 
 - Nothing needed your decision. No agent ran out of usage.
-- Still open: M5.2b (the app's login Check blocks other commands up to 60 s), M6.3c (Preview
-  button in the app), M6.4b (conflict scan on a timer), M4.3c (read-only planning), checks that
-  fail only after the merge-queue rebase are not retried.
+- Still open: M6.3c (Preview button in the app), M6.4b (conflict scan on a timer), M4.3c
+  (read-only planning), checks that fail only after the merge-queue rebase are not retried.
 - `swarm-cli task preview` refuses to start while an old `.swarm-preview.project.json` is in
   the worktree (e.g. after a crash); delete it by hand.
 

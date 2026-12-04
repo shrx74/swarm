@@ -93,6 +93,8 @@ fn main() -> ExitCode {
     let mut remove_if: Vec<(String, String)> = Vec::new();
     let mut exit_code_if: Vec<(String, u8)> = Vec::new();
     let mut preview_listener = None;
+    // Deferred so `--sleep-ms` applies to login status/create (M5.2b slow-check tests).
+    let mut login_mode: Option<&'static str> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -185,25 +187,8 @@ fn main() -> ExitCode {
             "--crash" => crash = true,
             "--echo-prompt" => echo_prompt = true,
             "--login-interactive" => return interactive_login(),
-            "--login-status" | "--login" => {
-                let marker = std::env::var_os("FAKE_AGENT_HOME")
-                    .map(|h| std::path::PathBuf::from(h).join("logged-in"));
-                let Some(marker) = marker else {
-                    let _ = writeln!(std::io::stderr().lock(), "FAKE_AGENT_HOME is not set");
-                    return ExitCode::from(1);
-                };
-                if arg == "--login" {
-                    return match std::fs::write(&marker, "yes") {
-                        Ok(()) => ExitCode::SUCCESS,
-                        Err(_) => ExitCode::from(1),
-                    };
-                }
-                emit(&format!(
-                    "{{\"type\":\"login\",\"logged_in\":{}}}",
-                    marker.exists()
-                ));
-                return ExitCode::SUCCESS;
-            }
+            "--login-status" => login_mode = Some("status"),
+            "--login" => login_mode = Some("create"),
             "--version" => {
                 emit("fake-agent 0.1.0");
                 return ExitCode::SUCCESS;
@@ -213,6 +198,31 @@ fn main() -> ExitCode {
     }
 
     let _preview_listener = preview_listener;
+
+    if let Some(mode) = login_mode {
+        if sleep_ms > 0 {
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        }
+        let marker = std::env::var_os("FAKE_AGENT_HOME")
+            .map(|h| std::path::PathBuf::from(h).join("logged-in"));
+        let Some(marker) = marker else {
+            let _ = writeln!(std::io::stderr().lock(), "FAKE_AGENT_HOME is not set");
+            return ExitCode::from(1);
+        };
+        return if mode == "create" {
+            match std::fs::write(&marker, "yes") {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::from(1),
+            }
+        } else {
+            emit(&format!(
+                "{{\"type\":\"login\",\"logged_in\":{}}}",
+                marker.exists()
+            ));
+            ExitCode::SUCCESS
+        };
+    }
+
     if prompt_stdin {
         let _ = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut prompt);
     }

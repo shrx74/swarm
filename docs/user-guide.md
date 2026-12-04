@@ -263,7 +263,6 @@ Connect the Rojo plugin in a separate Studio place to the printed `localhost` po
 - **Codex sandbox:** Codex runs with `workspace-write`, which cannot write to the main repo's `.git/worktrees/` index, so Codex workers cannot run `git add` or `git commit`. Swarm makes the commit itself.
 - **Windows worktrees and antivirus:** worktrees live on a short path (`C:\swarm-wt\<task-id>`). **Never create junctions or symlinks to shared folders between worktrees** — removing a worktree on Windows can follow a junction and delete files in the main repo. Antivirus and search indexers can briefly lock files during cleanup; Swarm retries deletes with backoff and logs any failure.
 - **Known current rough edges:**
-  - Clicking **Check** on an agent's login in the app (`CheckLogin`) can block other app commands for up to 60 seconds.
   - Conflict previews (`task conflicts`) are one-shot rather than running periodically in the background.
   - Project checks that fail only after the merge-queue rebase are not automatically retried (the task ends `failed`).
   - Task previews are CLI-only (`swarm-cli task preview`); an app button is not wired yet.

@@ -89,7 +89,10 @@ impl Provider for FakeProvider {
     }
 
     fn login_check_command(&self) -> Vec<OsString> {
-        vec!["--login-status".into()]
+        // `extra_args` first so flags like `--sleep-ms` apply before `--login-status`.
+        let mut args: Vec<OsString> = self.extra_args.iter().map(OsString::from).collect();
+        args.push("--login-status".into());
+        args
     }
 
     fn is_logged_in(&self, outcome: &ProcessOutcome, lines: &[OutputLine]) -> LoginStatus {

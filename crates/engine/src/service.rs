@@ -4,7 +4,7 @@
 //! [`EngineHandle::try_recv`]s events. Store failures become [`Event::Error`]; the thread stays up
 //! until [`Command::Shutdown`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -39,6 +39,9 @@ pub const AGENT_OUTPUT_KINDS: &[&str] = &["text", "tool", "warning", "error", "r
 
 /// How long a login-status check may take.
 pub const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// [`Event::LoginStatus`] value while a check is in flight (M5.2b).
+pub const LOGIN_STATUS_CHECKING: &str = "checking…";
 
 /// Idle poll interval while the runner is alive and waiting for new tasks (M5.4b).
 pub const RUNNER_IDLE_POLL: Duration = Duration::from_secs(1);
@@ -469,14 +472,23 @@ fn engine_thread(
     let mut merge_target = DEFAULT_DIFF_TARGET.to_owned();
     // Repo + worktree root from the last successful StartRunner (or SetRepo).
     let mut runner_paths: Option<RunnerPaths> = None;
+    // Login checks run on the tokio runtime so the engine thread stays free (M5.2b).
+    let login_cancel = CancellationToken::new();
+    let login_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut login_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
     }
 
     loop {
         reap_runner_if_finished(&mut active_runner, &event_tx, &waker);
+        login_tasks.retain(|task| !task.is_finished());
         match cmd_rx.recv_timeout(SNAPSHOT_REFRESH) {
             Ok(Command::Shutdown) => {
+                login_cancel.cancel();
+                for task in login_tasks.drain(..) {
+                    let _ = runtime.block_on(task);
+                }
                 if let Some(runner) = active_runner.take() {
                     runner.cancel.cancel();
                     let _ = runner.join.join();
@@ -543,7 +555,21 @@ fn engine_thread(
             },
             Ok(Command::CheckLogin { id }) => match store.as_ref() {
                 Some(store) => {
-                    check_login(store, &app, &providers, &runtime, &id, &event_tx, &waker);
+                    if let Some(task) = start_check_login(
+                        CheckLoginCtx {
+                            store,
+                            app: &app,
+                            providers: &providers,
+                            runtime: &runtime,
+                            login_cancel: &login_cancel,
+                            login_inflight: &login_inflight,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        &id,
+                    ) {
+                        login_tasks.push(task);
+                    }
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
@@ -652,6 +678,10 @@ fn engine_thread(
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
+                login_cancel.cancel();
+                for task in login_tasks.drain(..) {
+                    let _ = runtime.block_on(task);
+                }
                 if let Some(runner) = active_runner.take() {
                     runner.cancel.cancel();
                     let _ = runner.join.join();
@@ -1449,84 +1479,128 @@ fn set_orchestrator(
     push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
 }
 
-fn check_login(
-    store: &Store,
-    app: &AppDirs,
-    providers: &ProviderFactory,
-    runtime: &tokio::runtime::Runtime,
-    id_raw: &str,
-    event_tx: &Sender<Event>,
-    waker: &Arc<dyn Fn() + Send + Sync>,
-) {
+struct CheckLoginCtx<'a> {
+    store: &'a Store,
+    app: &'a AppDirs,
+    providers: &'a ProviderFactory,
+    runtime: &'a tokio::runtime::Runtime,
+    login_cancel: &'a CancellationToken,
+    login_inflight: &'a Arc<Mutex<HashSet<String>>>,
+    event_tx: &'a Sender<Event>,
+    waker: &'a Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Start a login check on the engine tokio runtime. Returns a join handle when a new check
+/// was spawned; `None` when the request was rejected (bad id, already running, …).
+fn start_check_login(ctx: CheckLoginCtx<'_>, id_raw: &str) -> Option<tokio::task::JoinHandle<()>> {
     let id = match AgentId::new(id_raw.to_owned()) {
         Ok(id) => id,
         Err(e) => {
-            emit(event_tx, waker, Event::Error(e.to_string()));
-            return;
+            emit(ctx.event_tx, ctx.waker, Event::Error(e.to_string()));
+            return None;
         }
     };
-    let record = match store.agent(&id) {
+    let id_str = id.as_str().to_owned();
+    let record = match ctx.store.agent(&id) {
         Ok(Some(record)) => record,
         Ok(None) => {
             emit(
-                event_tx,
-                waker,
+                ctx.event_tx,
+                ctx.waker,
                 Event::Error(format!("no agent named {:?}", id.as_str())),
             );
-            return;
+            return None;
         }
         Err(e) => {
-            emit(event_tx, waker, Event::Error(e.to_string()));
-            return;
+            emit(ctx.event_tx, ctx.waker, Event::Error(e.to_string()));
+            return None;
         }
     };
-    let provider = (providers)(record.provider, record.model.clone());
-    let profile = match app.ensure_profile(&id, record.provider) {
+
+    {
+        let mut set = match ctx.login_inflight.lock() {
+            Ok(set) => set,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !set.insert(id_str.clone()) {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!(
+                    "login check for {id_str} is already running; ignoring duplicate"
+                )),
+            );
+            return None;
+        }
+    }
+
+    let provider = (ctx.providers)(record.provider, record.model.clone());
+    let profile = match ctx.app.ensure_profile(&id, record.provider) {
         Ok(profile) => profile,
         Err(e) => {
+            clear_login_inflight(ctx.login_inflight, &id_str);
             emit(
-                event_tx,
-                waker,
+                ctx.event_tx,
+                ctx.waker,
                 Event::Error(format!("could not open the profile folder: {e}")),
             );
-            return;
+            return None;
         }
     };
-    let ctx = match AgentContext::resolve(provider.as_ref(), profile) {
-        Ok(ctx) => ctx,
+    let agent_ctx = match AgentContext::resolve(provider.as_ref(), profile) {
+        Ok(agent_ctx) => agent_ctx,
         Err(e) => {
+            clear_login_inflight(ctx.login_inflight, &id_str);
             emit(
-                event_tx,
-                waker,
-                Event::Error(format!("login check for {}: {e}", id.as_str())),
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("login check for {id_str}: {e}")),
             );
-            return;
+            return None;
         }
     };
-    let status = runtime.block_on(async {
-        driver::check_login(
-            provider.as_ref(),
-            &ctx,
-            LOGIN_CHECK_TIMEOUT,
-            CancellationToken::new(),
-        )
-        .await
-    });
-    match status {
-        Ok(status) => emit(
-            event_tx,
-            waker,
-            Event::LoginStatus {
-                id: id.as_str().to_owned(),
-                status: format_login_status(&status),
-            },
-        ),
-        Err(e) => emit(
-            event_tx,
-            waker,
-            Event::Error(format!("login check for {}: {e}", id.as_str())),
-        ),
-    }
+
+    emit(
+        ctx.event_tx,
+        ctx.waker,
+        Event::LoginStatus {
+            id: id_str.clone(),
+            status: LOGIN_STATUS_CHECKING.into(),
+        },
+    );
+
+    let cancel = ctx.login_cancel.child_token();
+    let event_tx = ctx.event_tx.clone();
+    let waker = Arc::clone(ctx.waker);
+    let inflight = Arc::clone(ctx.login_inflight);
+    Some(ctx.runtime.spawn(async move {
+        let status =
+            driver::check_login(provider.as_ref(), &agent_ctx, LOGIN_CHECK_TIMEOUT, cancel).await;
+        match status {
+            Ok(status) => emit(
+                &event_tx,
+                &waker,
+                Event::LoginStatus {
+                    id: id_str.clone(),
+                    status: format_login_status(&status),
+                },
+            ),
+            Err(e) => emit(
+                &event_tx,
+                &waker,
+                Event::Error(format!("login check for {id_str}: {e}")),
+            ),
+        }
+        clear_login_inflight(&inflight, &id_str);
+    }))
+}
+
+fn clear_login_inflight(inflight: &Arc<Mutex<HashSet<String>>>, id: &str) {
+    let mut set = match inflight.lock() {
+        Ok(set) => set,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    set.remove(id);
 }
 
 fn format_login_status(status: &LoginStatus) -> String {
@@ -1534,7 +1608,9 @@ fn format_login_status(status: &LoginStatus) -> String {
         LoginStatus::LoggedIn => "logged in".into(),
         LoginStatus::LoggedOut => "logged out".into(),
         LoginStatus::Unknown { reason } => {
-            if reason.is_empty() {
+            if reason.contains("timed out") {
+                "unknown (timed out)".into()
+            } else if reason.is_empty() {
                 "unknown".into()
             } else {
                 format!("unknown: {reason}")
@@ -2117,9 +2193,12 @@ mod tests {
                 id: "fake-1".into(),
             })
             .unwrap();
-        let Event::LoginStatus { id, status } =
-            wait_for(&handle, |e| matches!(e, Event::LoginStatus { .. }))
-        else {
+        let Event::LoginStatus { id, status } = wait_for(&handle, |e| {
+            matches!(
+                e,
+                Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+            )
+        }) else {
             panic!("expected LoginStatus while logged out");
         };
         assert_eq!(id, "fake-1");
@@ -2133,15 +2212,205 @@ mod tests {
                 id: "fake-1".into(),
             })
             .unwrap();
-        let Event::LoginStatus { id, status } =
-            wait_for(&handle, |e| matches!(e, Event::LoginStatus { .. }))
-        else {
+        let Event::LoginStatus { id, status } = wait_for(&handle, |e| {
+            matches!(
+                e,
+                Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+            )
+        }) else {
             panic!("expected LoginStatus while logged in");
         };
         assert_eq!(id, "fake-1");
         assert_eq!(status, "logged in");
 
         handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_login_does_not_block_submit() {
+        let dir = temp_data_dir("login-noblock");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--sleep-ms", "2500"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "slow-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        let started = Instant::now();
+        handle
+            .send(Command::CheckLogin {
+                id: "slow-1".into(),
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::LoginStatus { status, .. } if status == LOGIN_STATUS_CHECKING),
+        );
+
+        handle
+            .send(Command::SubmitTask("while login checks".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued while login check runs");
+        };
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task_id)),
+        ) else {
+            panic!("expected Snapshot with new task while login check runs");
+        };
+        assert!(
+            snapshot.tasks.iter().any(|t| t.id == task_id),
+            "snapshot missing queued task: {:?}",
+            snapshot.tasks
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "Submit/Refresh path waited on the slow login check: {:?}",
+            started.elapsed()
+        );
+
+        let Event::LoginStatus { id, status } =
+            wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+                matches!(
+                    e,
+                    Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+                )
+            })
+        else {
+            panic!("expected final LoginStatus after slow check");
+        };
+        assert_eq!(id, "slow-1");
+        assert_eq!(status, "logged out");
+        assert!(
+            started.elapsed() >= Duration::from_millis(2000),
+            "login check finished too fast; sleep may not have applied: {:?}",
+            started.elapsed()
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_login_ignores_duplicate_while_running() {
+        let dir = temp_data_dir("login-dedupe");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--sleep-ms", "1500"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "dup-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        handle
+            .send(Command::CheckLogin { id: "dup-1".into() })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::LoginStatus { status, .. } if status == LOGIN_STATUS_CHECKING),
+        );
+
+        handle
+            .send(Command::CheckLogin { id: "dup-1".into() })
+            .unwrap();
+        let Event::Error(msg) = wait_for(&handle, |e| matches!(e, Event::Error(_))) else {
+            panic!("expected Error for duplicate CheckLogin");
+        };
+        assert!(
+            msg.contains("already running") && msg.contains("dup-1"),
+            "{msg}"
+        );
+
+        let Event::LoginStatus { id, status } =
+            wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+                matches!(
+                    e,
+                    Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+                )
+            })
+        else {
+            panic!("expected final LoginStatus");
+        };
+        assert_eq!(id, "dup-1");
+        assert_eq!(status, "logged out");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_during_check_login_returns_quickly() {
+        let dir = temp_data_dir("login-shutdown");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--sleep-ms", "60000"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "hang-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        handle
+            .send(Command::CheckLogin {
+                id: "hang-1".into(),
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::LoginStatus { status, .. } if status == LOGIN_STATUS_CHECKING),
+        );
+
+        let started = Instant::now();
+        handle.shutdown();
+        assert!(
+            started.elapsed() <= SHUTDOWN_TIMEOUT + Duration::from_secs(1),
+            "shutdown during login check took {:?}, limit {:?}",
+            started.elapsed(),
+            SHUTDOWN_TIMEOUT
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
