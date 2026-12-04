@@ -156,7 +156,9 @@ async fn serves_a_custom_project_and_cleans_up_when_cancelled() {
     drop(occupied);
 
     let inspect = async {
-        while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+        // A connect alone is not proof the server is up: on Linux a connect to a free
+        // loopback port can occasionally reach itself (TCP self-connect).
+        while !generated.exists() || TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let json: serde_json::Value =
