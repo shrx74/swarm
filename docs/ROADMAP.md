@@ -119,5 +119,7 @@ Legend: [x] done · [ ] open
   that another socket can take between release and reuse (failed once in many full runs)
 - [x] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
 - [x] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
-- [ ] M6.5 Rate-limit failover polish (reset times, backoff)
+- [x] M6.5 Rate-limit failover polish: provider reset time when in the future, otherwise backoff
+  1, 2, 4 … 30 min (reset after a good run); `rate_limit_over` event when it lifts; a subtask
+  whose preferred agent is limited may go to another agent
 - [ ] M6.6 Packaging and first real week of use on the game; collect pain points here

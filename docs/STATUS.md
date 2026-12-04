@@ -142,6 +142,9 @@ provider, Rojo or Studio run.
   CLI and the app use the same store change and both log an `orchestrator` event.
 - **M5.2b** The app's login Check runs off the engine thread, so other commands keep working
   while a CLI answers slowly.
+- **M6.5** Rate limits: the provider's reset time when it is in the future, otherwise backoff
+  1, 2, 4 … 30 min per agent (`RunnerConfig`), reset after a successful run. Each limit and
+  each lift is an event. A subtask whose preferred agent is limited may run on another agent.
 - **M6.3c** Preview button in the app: starts/stops `rojo serve` for the selected task on its
   own port; disabled unless the engine says the profile runs Rojo and the task has a worktree.
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
