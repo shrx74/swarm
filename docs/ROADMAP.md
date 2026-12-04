@@ -56,7 +56,7 @@ Legend: [x] done · [ ] open
 - [ ] M3.4b Prefer the agent with the most headroom in `pick` (uses M3.4 totals / `agy usage`)
 - [x] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent (attempt is
   discarded; resuming it on the same agent after reset is M6.5 / M4.6)
-- [ ] M3.6 `swarm-cli watch`: live board of all tasks and agents
+- [x] M3.6 `swarm-cli watch`: live board of all tasks and agents (`--once` for plain output)
 - [ ] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
 
 ## M4 — Orchestrator
@@ -69,11 +69,13 @@ Legend: [x] done · [ ] open
 - [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
 - [ ] M4.5 Review step for planned tasks: diff vs acceptance list
 - [ ] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
+- [ ] M4.9 agy adapter runs with `--mode accept-edits` (default mode denies even reads) and the
+  agy worker prompt forbids shell commands: a denied command ends the turn
 - [ ] M4.7 Safety net for "simple" tasks that touch too many files or locked files
-- [ ] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
+- [x] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
 
 ## M5 — Desktop app (egui)
-- [ ] M5.1 App shell, engine runs off the UI thread
+- [x] M5.1 App shell, engine runs off the UI thread (`engine::service` + channels)
 - [ ] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
 - [ ] M5.3 Task input + board
 - [ ] M5.4 Live output per agent

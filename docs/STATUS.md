@@ -53,6 +53,16 @@ _Last updated: 2026-12-04_
   fields and reports every problem at once (ids, deps, cycles, paths, empty owns/acceptance,
   identical owns between independent subtasks); at most 64 subtasks.
 
+- **M3.6** `swarm-cli watch [--interval-ms N] [--once]`: tasks grouped by state, agents with
+  load and usage, recent events, from one consistent read (`Store::board_snapshot`). Terminal
+  control characters in prompts are neutralised.
+- **M4.8** Prompt templates (`triage`, `plan`, `worker`, `review`, `retry`) in
+  `crates/engine/prompts/`, rendered by `engine::prompts` with strict placeholders, diff budget
+  for reviews, and `insta` snapshots.
+- **M5.1** `swarm` desktop app: egui window (eframe 0.38) over `engine::service`, a background
+  thread that owns the store; the UI only sends commands and drains events. Shows agents, the
+  task board and a task box. Not yet checked with a live window in CI.
+
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
