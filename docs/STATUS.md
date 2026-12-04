@@ -5,9 +5,9 @@ _Last updated: 2026-12-04_
 ## Overnight report (2026-12-04)
 
 Merge in this order, retargeting each to `main` after the one below it merges:
-#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8 and 9).
+#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8–10).
 All four passed `cargo fmt`, `cargo clippy -D warnings` (Windows and Linux target) and
-`cargo test --workspace` (last: 55 suites, 472 passed, 0 failed). Fake agents only: no live
+`cargo test --workspace` (last: 55 suites, 478 passed, 0 failed). Fake agents only: no live
 provider, Rojo or Studio run.
 
 - Nothing needed your decision. No agent ran out of usage.
@@ -137,6 +137,8 @@ provider, Rojo or Studio run.
   panel with coloured lines.
 - **M5.2** Agents panel: add / remove / make orchestrator / check login from the app (login
   itself still `swarm-cli agent login <id>`).
+- **M5.2b** The app's login Check runs off the engine thread, so other commands keep working
+  while a CLI answers slowly.
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
   Swarm's scratch files (`SWARM_SCRATCH_FILES`) are never listed as changes nor committed.
 - **Docs** `docs/user-guide.md`: how to use Swarm today.
