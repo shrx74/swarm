@@ -1,0 +1,705 @@
+//! The run loop: triage, plan, schedule, run in parallel, merge.
+//!
+//! One [`Runner`] drives a whole inbox. Each [`Runner::step`]:
+//! 1. triages new tasks (`!quick` / `!plan`, else one orchestrator call);
+//! 2. plans multi tasks into child tasks (re-asked once when invalid);
+//! 3. picks ready tasks (simple tasks, and subtasks whose dependencies merged) for free agents
+//!    under the lock manager, and starts each run on its own tokio task with its own database
+//!    connection;
+//! 4. sends finished runs (`reviewing`) to the serial merge queue;
+//! 5. closes a planned task once its subtasks are all merged, or holds it when one is not.
+//!
+//! Every decision is written to the event log. Agent runs and merges never block the loop: they
+//! run concurrently and report back through a [`JoinSet`].
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use swarm_core::{AgentId, AgentState, Subtask, TaskId, TaskState, Timestamp};
+use swarm_git::Worktrees;
+use swarm_locks::{LockGuard, LockManager};
+use swarm_providers::Provider;
+use swarm_providers::driver::AgentContext;
+use swarm_store::{Store, StoreError, SubtaskSpec, TaskRecord, TriageKind};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+use crate::checks::ProjectProfile;
+use crate::dispatch::{EngineError, IdleAgent, Job, dispatch_task};
+use crate::merge::{MergeError, MergeQueue};
+use crate::orchestrator::{self, CliOrchestrator, OrchestratorError, Triage, override_of};
+use crate::prompts::{PlanInput, PromptError, WorkerInput, render_worker};
+use crate::schedule::{AgentSlot, ReadyTask, pick};
+
+/// One logged-in agent the runner may use.
+#[derive(Clone)]
+pub struct RunnerAgent {
+    /// Agent id.
+    pub id: AgentId,
+    /// Its CLI adapter.
+    pub provider: Arc<dyn Provider>,
+    /// Profile and resolved program.
+    pub context: AgentContext,
+    /// Most runs at once on this agent.
+    pub concurrency_cap: u8,
+}
+
+/// Where and how the runner works.
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    /// The Swarm database file (each concurrent run opens its own connection).
+    pub db: PathBuf,
+    /// Main checkout of the game repository.
+    pub repo: PathBuf,
+    /// Branch merged into.
+    pub target: String,
+    /// Where task worktrees go.
+    pub worktree_root: PathBuf,
+    /// Project checks run before every merge.
+    pub profile: ProjectProfile,
+    /// Deadline for one worker run.
+    pub run_timeout: Duration,
+    /// Deadline for one orchestrator question.
+    pub orchestrator_timeout: Duration,
+}
+
+/// Why the runner stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum RunnerError {
+    /// The database rejected a read or write.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The worktree root is unusable.
+    #[error(transparent)]
+    Git(#[from] swarm_git::GitError),
+    /// The merge queue could not be set up.
+    #[error(transparent)]
+    Merge(#[from] MergeError),
+}
+
+/// What one [`Runner::step`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StepReport {
+    /// Tasks triaged this step.
+    pub triaged: Vec<TaskId>,
+    /// Tasks planned this step.
+    pub planned: Vec<TaskId>,
+    /// Runs started this step.
+    pub started: Vec<TaskId>,
+    /// Runs or merges that finished this step.
+    pub finished: Vec<TaskId>,
+    /// Planned tasks closed (merged or held) this step.
+    pub closed: Vec<TaskId>,
+}
+
+impl StepReport {
+    fn did_something(&self) -> bool {
+        !(self.triaged.is_empty()
+            && self.planned.is_empty()
+            && self.started.is_empty()
+            && self.finished.is_empty()
+            && self.closed.is_empty())
+    }
+}
+
+enum Done {
+    Run {
+        task: TaskId,
+        agent: AgentId,
+        result: Result<(), String>,
+    },
+    Merge {
+        task: TaskId,
+        result: Result<(), String>,
+    },
+}
+
+/// Drives the inbox. See the module docs.
+pub struct Runner {
+    cfg: RunnerConfig,
+    agents: Vec<RunnerAgent>,
+    orchestrator: Option<AgentId>,
+    locks: LockManager,
+    held: HashMap<TaskId, LockGuard>,
+    running: HashMap<AgentId, u8>,
+    work: JoinSet<Done>,
+    merging: HashSet<TaskId>,
+    queue: Arc<MergeQueue>,
+    worktrees: Arc<Worktrees>,
+    cancel: CancellationToken,
+}
+
+impl Runner {
+    /// A runner over `agents`. `orchestrator` answers triage and planning (when `None`, every
+    /// task without `!plan` is simple, and `!plan` tasks fail with a clear reason).
+    pub fn new(
+        cfg: RunnerConfig,
+        agents: Vec<RunnerAgent>,
+        orchestrator: Option<AgentId>,
+        cancel: CancellationToken,
+    ) -> Result<Self, RunnerError> {
+        let queue = Arc::new(MergeQueue::new(&cfg.repo, cfg.target.clone())?);
+        let worktrees = Arc::new(Worktrees::new(cfg.worktree_root.clone())?);
+        Ok(Self {
+            cfg,
+            agents,
+            orchestrator,
+            locks: LockManager::new(),
+            held: HashMap::new(),
+            running: HashMap::new(),
+            work: JoinSet::new(),
+            merging: HashSet::new(),
+            queue,
+            worktrees,
+            cancel,
+        })
+    }
+
+    /// Runs and merges still going.
+    pub fn in_flight(&self) -> usize {
+        self.work.len()
+    }
+
+    /// Step until nothing is left to do: no runs or merges in flight and a step that changed
+    /// nothing. Waits for the next run or merge to finish between steps.
+    pub async fn run_until_idle(&mut self, store: &mut Store) -> Result<(), RunnerError> {
+        loop {
+            let report = self.step(store).await?;
+            if self.cancel.is_cancelled() {
+                self.work.shutdown().await;
+                return Ok(());
+            }
+            if self.work.is_empty() && !report.did_something() {
+                return Ok(());
+            }
+            if !report.did_something() {
+                // Something is running: wait for it (or a short tick) instead of spinning.
+                tokio::select! {
+                    done = self.work.join_next() => {
+                        if let Some(done) = done {
+                            let mut report = StepReport::default();
+                            self.finish(store, done, &mut report)?;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    () = self.cancel.cancelled() => {}
+                }
+            }
+        }
+    }
+
+    /// One pass over the inbox. Never waits for a run to finish.
+    pub async fn step(&mut self, store: &mut Store) -> Result<StepReport, RunnerError> {
+        let mut report = StepReport::default();
+        while let Some(done) = self.work.try_join_next() {
+            self.finish(store, done, &mut report)?;
+        }
+        self.triage_new(store, &mut report).await?;
+        self.plan_multi(store, &mut report).await?;
+        self.start_ready(store, &mut report)?;
+        self.merge_reviewed(store)?;
+        self.close_parents(store, &mut report)?;
+        Ok(report)
+    }
+
+    fn finish(
+        &mut self,
+        store: &mut Store,
+        done: Result<Done, tokio::task::JoinError>,
+        report: &mut StepReport,
+    ) -> Result<(), RunnerError> {
+        let done = match done {
+            Ok(done) => done,
+            Err(err) => {
+                // A panicking run would be a bug; the task id is lost with it, so log it.
+                store.add_event("error", None, None, &format!("a run stopped: {err}"))?;
+                return Ok(());
+            }
+        };
+        match done {
+            Done::Run {
+                task,
+                agent,
+                result,
+            } => {
+                self.held.remove(&task);
+                if let Some(n) = self.running.get_mut(&agent) {
+                    *n = n.saturating_sub(1);
+                }
+                if let Err(err) = result {
+                    fail_if_open(store, task, &format!("run could not be recorded: {err}"))?;
+                }
+                report.finished.push(task);
+            }
+            Done::Merge { task, result } => {
+                self.merging.remove(&task);
+                if let Err(err) = result {
+                    fail_if_open(store, task, &format!("merge could not be recorded: {err}"))?;
+                }
+                report.finished.push(task);
+            }
+        }
+        Ok(())
+    }
+
+    fn agent(&self, id: &AgentId) -> Option<&RunnerAgent> {
+        self.agents.iter().find(|a| &a.id == id)
+    }
+
+    fn orchestrator_agent(&self) -> Option<&RunnerAgent> {
+        self.orchestrator.as_ref().and_then(|id| self.agent(id))
+    }
+
+    async fn triage_new(
+        &mut self,
+        store: &mut Store,
+        report: &mut StepReport,
+    ) -> Result<(), RunnerError> {
+        for task in store.tasks()? {
+            if task.state() != &TaskState::Queued
+                || store.task_parent(task.id)?.is_some()
+                || store.task_triage(task.id)?.is_some()
+            {
+                continue;
+            }
+            let (kind, how) = match (override_of(&task.prompt), self.orchestrator_agent()) {
+                (Some((triage, _)), _) => (triage, "user override"),
+                (None, None) => (Triage::Simple, "no orchestrator, so simple"),
+                (None, Some(agent)) => {
+                    let o = cli(agent, &self.cfg, self.cancel.clone());
+                    match orchestrator::triage(&o, &task.prompt).await {
+                        Ok(decision) => (decision.triage, "orchestrator"),
+                        Err(OrchestratorError::RateLimited { .. }) => {
+                            store.add_event(
+                                "triage",
+                                Some(task.id),
+                                Some(&agent.id),
+                                "orchestrator hit its usage limit; triage waits",
+                            )?;
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            store.add_event(
+                                "triage",
+                                Some(task.id),
+                                Some(&agent.id),
+                                &format!("triage failed ({err}); treated as simple"),
+                            )?;
+                            (Triage::Simple, "fallback")
+                        }
+                    }
+                }
+            };
+            let stored = match kind {
+                Triage::Simple => TriageKind::Simple,
+                Triage::Multi => TriageKind::Multi,
+            };
+            store.set_task_triage(task.id, stored)?;
+            store.add_event(
+                "triage",
+                Some(task.id),
+                self.orchestrator.as_ref(),
+                &format!("{} ({how})", stored.as_str()),
+            )?;
+            report.triaged.push(task.id);
+        }
+        Ok(())
+    }
+
+    async fn plan_multi(
+        &mut self,
+        store: &mut Store,
+        report: &mut StepReport,
+    ) -> Result<(), RunnerError> {
+        for task in store.tasks()? {
+            if task.state() != &TaskState::Queued
+                || store.task_triage(task.id)? != Some(TriageKind::Multi)
+                || !store.children(task.id)?.is_empty()
+            {
+                continue;
+            }
+            let Some(agent) = self.orchestrator_agent().cloned() else {
+                store.transition_task(
+                    task.id,
+                    failed("a plan was asked for, but no orchestrator agent is set"),
+                )?;
+                continue;
+            };
+            let text = override_of(&task.prompt)
+                .map(|(_, rest)| rest.to_owned())
+                .unwrap_or_else(|| task.prompt.clone());
+            let checks = self
+                .cfg
+                .profile
+                .checks()
+                .iter()
+                .map(|c| {
+                    std::iter::once(c.program.as_str())
+                        .chain(c.args.iter().map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            let input = PlanInput {
+                task: &text,
+                profile_name: self.cfg.profile.name(),
+                checks,
+            };
+            let o = cli(&agent, &self.cfg, self.cancel.clone());
+            match orchestrator::plan(&o, &input).await {
+                Ok(outcome) => {
+                    let ids = store.add_subtasks(task.id, &outcome.plan)?;
+                    store.transition_task(task.id, TaskState::Running)?;
+                    let list = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    store.add_event(
+                        "plan",
+                        Some(task.id),
+                        Some(&agent.id),
+                        &format!(
+                            "{} subtask(s): {} (answer {} of 2)",
+                            ids.len(),
+                            list.join(", "),
+                            outcome.attempts
+                        ),
+                    )?;
+                    report.planned.push(task.id);
+                }
+                Err(OrchestratorError::RateLimited { .. }) => {
+                    store.add_event(
+                        "plan",
+                        Some(task.id),
+                        Some(&agent.id),
+                        "orchestrator hit its usage limit; planning waits",
+                    )?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    store.add_event("plan", Some(task.id), Some(&agent.id), &err.to_string())?;
+                    store.transition_task(task.id, failed(&format!("planning failed: {err}")))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn start_ready(
+        &mut self,
+        store: &mut Store,
+        report: &mut StepReport,
+    ) -> Result<(), RunnerError> {
+        let tasks = store.tasks()?;
+        let mut ready = Vec::new();
+        let mut specs: HashMap<TaskId, SubtaskSpec> = HashMap::new();
+        for task in &tasks {
+            if task.state() != &TaskState::Queued || self.held.contains_key(&task.id) {
+                continue;
+            }
+            match store.subtask_spec(task.id)? {
+                Some(spec) => {
+                    if !spec
+                        .depends_on
+                        .iter()
+                        .all(|dep| state_of(&tasks, *dep) == Some(&TaskState::Merged))
+                    {
+                        continue;
+                    }
+                    let preferred = spec
+                        .preferred_agent
+                        .as_deref()
+                        .and_then(|name| AgentId::new(name).ok());
+                    ready.push(ReadyTask {
+                        task: task.id,
+                        owns: spec.owns.clone(),
+                        resources: spec.resources.clone(),
+                        preferred_agent: preferred,
+                    });
+                    specs.insert(task.id, spec);
+                }
+                None => {
+                    if store.task_triage(task.id)? != Some(TriageKind::Simple) {
+                        continue;
+                    }
+                    ready.push(ReadyTask {
+                        task: task.id,
+                        owns: Vec::new(),
+                        resources: self.cfg.profile.resources().to_vec(),
+                        preferred_agent: None,
+                    });
+                }
+            }
+        }
+        if ready.is_empty() {
+            return Ok(());
+        }
+
+        let now = Timestamp::now();
+        let mut slots = Vec::with_capacity(self.agents.len());
+        for agent in &self.agents {
+            let state = match store.rate_limit(&agent.id, now)? {
+                Some(limit) => AgentState::RateLimited { until: limit.until },
+                None => AgentState::Idle,
+            };
+            slots.push(AgentSlot {
+                id: agent.id.clone(),
+                state,
+                running_count: self.running.get(&agent.id).copied().unwrap_or(0),
+                concurrency_cap: agent.concurrency_cap.max(1),
+            });
+        }
+        let picked = pick(&ready, &slots, &mut self.locks, now);
+        for skipped in &picked.skipped {
+            tracing_skip(store, skipped.task, &skipped.reason.to_string())?;
+        }
+        for assignment in picked.assigned {
+            let Some(agent) = self.agent(&assignment.agent).cloned() else {
+                continue;
+            };
+            let Some(task) = tasks.iter().find(|t| t.id == assignment.task) else {
+                continue;
+            };
+            let job = match job_for(task, specs.get(&task.id), agent.provider.as_ref()) {
+                Ok(job) => job,
+                Err(err) => {
+                    store.transition_task(task.id, failed(&format!("prompt: {err}")))?;
+                    continue;
+                }
+            };
+            self.held.insert(task.id, assignment.lock);
+            *self.running.entry(agent.id.clone()).or_insert(0) += 1;
+            report.started.push(task.id);
+            let db = self.cfg.db.clone();
+            let repo = self.cfg.repo.clone();
+            let timeout = self.cfg.run_timeout;
+            let worktrees = Arc::clone(&self.worktrees);
+            let cancel = self.cancel.clone();
+            // A run holds its own database connection across awaits, which is not `Send`, so
+            // each run gets its own thread and single-threaded runtime.
+            self.work.spawn_blocking(move || {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(run_job(
+                        &db, &agent, &worktrees, &repo, &job, timeout, cancel,
+                    )),
+                    Err(err) => Err(format!("could not start a runtime for the run: {err}")),
+                };
+                Done::Run {
+                    task: job.task,
+                    agent: agent.id.clone(),
+                    result,
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn merge_reviewed(&mut self, store: &mut Store) -> Result<(), RunnerError> {
+        for task in store.tasks()? {
+            // A planned task waits in `running` while its subtasks work; it never merges itself.
+            if task.state() != &TaskState::Reviewing
+                || self.merging.contains(&task.id)
+                || self.held.contains_key(&task.id)
+                || store.task_run(task.id)?.is_none()
+            {
+                continue;
+            }
+            self.merging.insert(task.id);
+            let db = self.cfg.db.clone();
+            let queue = Arc::clone(&self.queue);
+            let profile = self.cfg.profile.clone();
+            let worktrees = Arc::clone(&self.worktrees);
+            let cancel = self.cancel.clone();
+            let id = task.id;
+            self.work.spawn(async move {
+                let result = async {
+                    let mut store = Store::open(&db).map_err(|e| e.to_string())?;
+                    queue
+                        .merge(&mut store, id, &profile, &worktrees, cancel)
+                        .await
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                }
+                .await;
+                Done::Merge { task: id, result }
+            });
+        }
+        Ok(())
+    }
+
+    fn close_parents(
+        &mut self,
+        store: &mut Store,
+        report: &mut StepReport,
+    ) -> Result<(), RunnerError> {
+        let tasks = store.tasks()?;
+        for parent in tasks.iter().filter(|t| t.state() == &TaskState::Running) {
+            let children = store.children(parent.id)?;
+            if children.is_empty() {
+                continue;
+            }
+            let states: Vec<(TaskId, &TaskState)> = children
+                .iter()
+                .filter_map(|id| state_of(&tasks, *id).map(|s| (*id, s)))
+                .collect();
+            if states.iter().all(|(_, s)| **s == TaskState::Merged) {
+                store.transition_task(parent.id, TaskState::Reviewing)?;
+                store.transition_task(parent.id, TaskState::Merged)?;
+                store.add_event(
+                    "plan",
+                    Some(parent.id),
+                    None,
+                    &format!("all {} subtask(s) merged", states.len()),
+                )?;
+                report.closed.push(parent.id);
+            } else if let Some((id, state)) = states
+                .iter()
+                .find(|(_, s)| matches!(s, TaskState::Failed { .. } | TaskState::Held { .. }))
+            {
+                let reason = format!(
+                    "subtask {id} is {}: {}",
+                    state.name(),
+                    state.reason().unwrap_or("")
+                );
+                store.add_event("hold", Some(parent.id), None, &reason)?;
+                store.transition_task(parent.id, held(&reason))?;
+                report.closed.push(parent.id);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cli<'a>(
+    agent: &'a RunnerAgent,
+    cfg: &RunnerConfig,
+    cancel: CancellationToken,
+) -> CliOrchestrator<'a> {
+    // The orchestrator reads the main checkout; it is told to answer, not edit (M4.3c makes
+    // this read-only per provider).
+    CliOrchestrator::new(
+        agent.provider.as_ref(),
+        &agent.context,
+        cfg.repo.clone(),
+        cfg.orchestrator_timeout,
+        cancel,
+    )
+}
+
+/// The prompt and owned paths for one run.
+fn job_for(
+    task: &TaskRecord,
+    spec: Option<&SubtaskSpec>,
+    provider: &dyn Provider,
+) -> Result<Job, PromptError> {
+    let Some(spec) = spec else {
+        let prompt = override_of(&task.prompt)
+            .map(|(_, rest)| rest.to_owned())
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or_else(|| task.prompt.clone());
+        return Ok(Job {
+            task: task.id,
+            prompt,
+            owns: Vec::new(),
+        });
+    };
+    let subtask = Subtask {
+        id: spec.key.clone(),
+        title: spec.title.clone(),
+        prompt: task.prompt.clone(),
+        owns: spec.owns.clone(),
+        reads: spec.reads.clone(),
+        resources: spec.resources.clone(),
+        depends_on: Vec::new(),
+        preferred_agent: spec.preferred_agent.clone(),
+        acceptance: spec.acceptance.clone(),
+    };
+    let prompt = render_worker(&WorkerInput {
+        subtask: &subtask,
+        attempt: 1,
+        shell_commands: provider.allows_shell_commands(),
+    })?;
+    Ok(Job {
+        task: task.id,
+        prompt,
+        owns: spec.owns.clone(),
+    })
+}
+
+async fn run_job(
+    db: &std::path::Path,
+    agent: &RunnerAgent,
+    worktrees: &Worktrees,
+    repo: &std::path::Path,
+    job: &Job,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(), String> {
+    let mut store = Store::open(db).map_err(|e| e.to_string())?;
+    let idle = IdleAgent {
+        id: &agent.id,
+        provider: agent.provider.as_ref(),
+        context: &agent.context,
+    };
+    dispatch_task(&mut store, &idle, worktrees, repo, job, timeout, cancel)
+        .await
+        .map(drop)
+        .map_err(|e: EngineError| e.to_string())
+}
+
+fn state_of(tasks: &[TaskRecord], id: TaskId) -> Option<&TaskState> {
+    tasks.iter().find(|t| t.id == id).map(TaskRecord::state)
+}
+
+/// Log why a ready task waits, once per reason (the same reason is not logged every step).
+fn tracing_skip(store: &Store, task: TaskId, reason: &str) -> Result<(), StoreError> {
+    let message = format!("waiting: {reason}");
+    let last = store
+        .events_for_task(task)?
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "wait");
+    if last.is_some_and(|e| e.message == message) {
+        return Ok(());
+    }
+    store
+        .add_event("wait", Some(task), None, &message)
+        .map(drop)
+}
+
+fn fail_if_open(store: &mut Store, task: TaskId, reason: &str) -> Result<(), StoreError> {
+    let Some(record) = store.task(task)? else {
+        return Ok(());
+    };
+    if record.state().is_finished() || matches!(record.state(), TaskState::Held { .. }) {
+        return Ok(());
+    }
+    store.add_event("error", Some(task), None, reason)?;
+    store.transition_task(task, failed(reason)).map(drop)
+}
+
+fn failed(reason: &str) -> TaskState {
+    TaskState::Failed {
+        reason: clip(reason),
+    }
+}
+
+fn held(reason: &str) -> TaskState {
+    TaskState::Held {
+        reason: clip(reason),
+    }
+}
+
+fn clip(text: &str) -> String {
+    let text = text.replace('\0', " ");
+    let text = text.trim();
+    let text = if text.is_empty() { "unknown" } else { text };
+    if text.chars().count() <= 500 {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(499).collect();
+    out.push('…');
+    out
+}

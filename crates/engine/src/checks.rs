@@ -38,7 +38,7 @@ const OUTPUT_LIMIT: OutputLimit = OutputLimit {
 const MAX_OUTPUT_LINES: usize = 4096;
 
 /// A project profile loaded from versioned TOML.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectProfile {
     version: u32,

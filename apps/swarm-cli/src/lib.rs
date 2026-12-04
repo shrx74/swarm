@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod keys;
 pub mod login;
+pub mod run;
 pub mod task;
 pub mod watch;
 

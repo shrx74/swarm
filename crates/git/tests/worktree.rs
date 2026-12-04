@@ -156,3 +156,32 @@ fn make_dir_link(target: &Path, link: &Path) {
 fn make_dir_link(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
 }
+
+/// Regression: two runs starting at once both wrote `core.longpaths` and one failed with
+/// "could not lock config file .git/config: File exists".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worktrees_created_and_removed_at_the_same_time_all_succeed() {
+    let tmp = Temp::new("concurrent");
+    let repo = repo(&tmp.0).await;
+    let trees = Worktrees::new(tmp.0.join("wt")).unwrap();
+    let creates: Vec<_> = (1..=6)
+        .map(|n| {
+            let (trees, repo) = (trees.clone(), repo.clone());
+            tokio::spawn(async move { trees.create(&repo, TaskId(n)).await })
+        })
+        .collect();
+    let mut made = Vec::new();
+    for c in creates {
+        made.push(c.await.unwrap().unwrap());
+    }
+    let removes: Vec<_> = made
+        .into_iter()
+        .map(|wt| {
+            let trees = trees.clone();
+            tokio::spawn(async move { trees.remove(&wt).await })
+        })
+        .collect();
+    for r in removes {
+        r.await.unwrap().unwrap();
+    }
+}

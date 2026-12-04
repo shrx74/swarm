@@ -42,6 +42,9 @@ pub struct Worktrees {
     root: PathBuf,
     remove_attempts: u32,
     remove_wait: Duration,
+    /// Serialises changes to the repo's worktree list and config: git takes a file lock on
+    /// `.git/config` and refuses (instead of waiting) when two run at once. Clones share it.
+    gate: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Worktrees {
@@ -56,6 +59,7 @@ impl Worktrees {
             root,
             remove_attempts: 8,
             remove_wait: Duration::from_millis(100),
+            gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -102,11 +106,15 @@ impl Worktrees {
             return Err(GitError::AlreadyExists(path));
         }
         let branch = Self::branch_name(task);
-        self.git(
-            &repo,
-            &["config".into(), "core.longpaths".into(), "true".into()],
-        )
-        .await?;
+        let _turn = self.gate.lock().await;
+        // Write the setting only when it is missing: every write takes `.git/config`'s lock.
+        if !self.longpaths_enabled(&repo).await.unwrap_or(false) {
+            self.git(
+                &repo,
+                &["config".into(), "core.longpaths".into(), "true".into()],
+            )
+            .await?;
+        }
         self.git(
             &repo,
             &[
@@ -190,6 +198,7 @@ impl Worktrees {
     /// A symlink or junction is never removed.
     pub async fn remove(&self, wt: &Worktree) -> Result<(), GitError> {
         refuse_link(&wt.path)?;
+        let _turn = self.gate.lock().await;
         let attempts = self.remove_attempts.max(1);
         let mut last = self.remove_once(wt).await;
         for _ in 1..attempts {

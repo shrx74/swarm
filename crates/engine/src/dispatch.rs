@@ -65,6 +65,18 @@ pub enum EngineError {
     Ownership(#[from] OwnershipError),
 }
 
+/// One queued task to run: what the agent is told and which paths it may change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    /// The task (must be queued).
+    pub task: TaskId,
+    /// The full prompt given to the agent.
+    pub prompt: String,
+    /// Path globs the task may change. Empty means any path except `.git` and lock files
+    /// (simple tasks, which have no plan).
+    pub owns: Vec<String>,
+}
+
 /// Dispatch the oldest queued task to `agent`. `Ok(None)` when the inbox is empty.
 ///
 /// `owns` are path globs the task may change. Empty means any path except `.git` and lock files
@@ -85,8 +97,28 @@ pub async fn dispatch_one(
     else {
         return Ok(None);
     };
-    let id = queued.id;
-    let prompt = queued.prompt.clone();
+    let job = Job {
+        task: queued.id,
+        prompt: queued.prompt.clone(),
+        owns: owns.to_vec(),
+    };
+    dispatch_task(store, agent, worktrees, repo, &job, timeout, cancel).await
+}
+
+/// Run one specific queued task on `agent` (see [`dispatch_one`] for what happens). Returns
+/// `Some` whenever the task was started; an error only when the store could not record it.
+pub async fn dispatch_task(
+    store: &mut Store,
+    agent: &IdleAgent<'_>,
+    worktrees: &Worktrees,
+    repo: &std::path::Path,
+    job: &Job,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Option<Dispatched>, EngineError> {
+    let id = job.task;
+    let prompt = job.prompt.clone();
+    let owns = job.owns.as_slice();
     store.transition_task(id, TaskState::Running)?;
     store.add_event(
         "dispatch",

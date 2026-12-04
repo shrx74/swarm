@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent, task, watch};
+use swarm_cli::{Cli, agent, run as run_inbox, task, watch};
 use swarm_core::{AgentId, ProviderKind};
 use swarm_platform::process::EndReason;
 use swarm_platform::profiles::AppDirs;
@@ -47,6 +47,28 @@ enum Command {
         /// Print one frame and exit.
         #[arg(long)]
         once: bool,
+    },
+    /// Work through the inbox with every logged-in agent: triage, plan, run in parallel, merge.
+    /// Returns when nothing is left to do. Ctrl+C stops every run.
+    Run {
+        /// Main checkout of the game repo (must be on the target branch, no tracked changes).
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Branch to merge into.
+        #[arg(long, default_value = "main")]
+        target: String,
+        /// Project profile (TOML) with the checks to run. Without it no checks run.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
+        /// Folder the worktrees live in (default: C:\swarm-wt, or /tmp/swarm-wt).
+        #[arg(long, value_name = "PATH")]
+        worktree_root: Option<PathBuf>,
+        /// Minutes one worker run may take before its process tree is killed.
+        #[arg(long, default_value_t = 30)]
+        timeout_mins: u64,
+        /// Minutes one orchestrator question (triage or plan) may take.
+        #[arg(long, default_value_t = 10)]
+        orchestrator_timeout_mins: u64,
     },
 }
 
@@ -222,6 +244,42 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
         }
         Command::Task(command) => {
             return runtime()?.block_on(task_command(&mut cli, command, &mut out));
+        }
+        Command::Run {
+            repo,
+            target,
+            profile,
+            worktree_root,
+            timeout_mins,
+            orchestrator_timeout_mins,
+        } => {
+            let repo =
+                std::path::absolute(&repo).with_context(|| format!("invalid repo {repo:?}"))?;
+            let root = match worktree_root {
+                Some(path) => std::path::absolute(&path)
+                    .with_context(|| format!("invalid worktree folder {path:?}"))?,
+                None => swarm_git::default_root(),
+            };
+            let opts = run_inbox::RunOptions {
+                repo: &repo,
+                target: &target,
+                profile: profile.as_deref(),
+                worktree_root: &root,
+                run_timeout: Duration::from_secs(timeout_mins.max(1).saturating_mul(60)),
+                orchestrator_timeout: Duration::from_secs(
+                    orchestrator_timeout_mins.max(1).saturating_mul(60),
+                ),
+            };
+            runtime()?.block_on(async {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let on_ctrl_c = cancel.clone();
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        on_ctrl_c.cancel();
+                    }
+                });
+                run_inbox::run(&mut cli, &opts, cancel, &mut out).await
+            })?;
         }
         Command::Agent(command) => match command {
             AgentCommand::Add {

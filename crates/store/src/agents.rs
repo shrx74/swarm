@@ -145,7 +145,9 @@ impl Store {
     /// Make `id` the orchestrator (and no one else), or clear the role with `None`.
     pub fn set_orchestrator(&mut self, id: Option<&AgentId>) -> Result<(), StoreError> {
         let now = ms_to_sql(Timestamp::now().0);
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE agents SET is_orchestrator = 0, updated_at_ms = ?1 WHERE is_orchestrator = 1",
             [now],

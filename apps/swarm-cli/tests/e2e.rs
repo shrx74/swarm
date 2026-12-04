@@ -307,3 +307,34 @@ async fn a_rate_limited_agent_is_refused_until_its_limit_resets() {
     let rows = s.cli.store.tasks().unwrap();
     assert_eq!(rows[0].state(), &TaskState::Queued);
 }
+
+#[tokio::test]
+async fn run_works_through_the_whole_inbox_and_merges() {
+    let mut s = setup("run").await;
+    let first = task::submit(&s.cli, "!quick add task0", &mut Vec::new()).unwrap();
+    let second = task::submit(&s.cli, "!quick add task1", &mut Vec::new()).unwrap();
+    let (repo, root) = (s.repo.clone(), s.worktrees.clone());
+    let opts = swarm_cli::run::RunOptions {
+        repo: &repo,
+        target: "main",
+        profile: None,
+        worktree_root: &root,
+        run_timeout: Duration::from_secs(60),
+        orchestrator_timeout: Duration::from_secs(30),
+    };
+    let mut out = Vec::new();
+    swarm_cli::run::run(&mut s.cli, &opts, CancellationToken::new(), &mut out)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&out);
+    for id in [first.id, second.id] {
+        assert_eq!(
+            s.cli.store.task(id).unwrap().unwrap().state(),
+            &TaskState::Merged,
+            "{text}"
+        );
+    }
+    assert!(text.contains("Done: 2 merged."), "{text}");
+    // `run` builds one adapter per agent, so both runs of the one fake agent write task0.txt.
+    assert!(s.repo.join("task0.txt").is_file());
+}
