@@ -116,10 +116,10 @@ impl Provider for ClaudeProvider {
             args.push("--json-schema".into());
             args.push(schema.to_string().into());
         }
-        Invocation {
+        Invocation::new(
             args,
-            stdin: StdinSource::Bytes(request.prompt.clone().into_bytes()),
-        }
+            StdinSource::Bytes(request.prompt.clone().into_bytes()),
+        )
     }
 
     fn parser(&self, request: &RunRequest) -> Box<dyn EventParser> {

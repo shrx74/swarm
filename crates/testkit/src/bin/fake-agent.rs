@@ -17,6 +17,7 @@
 //!   --prompt-stdin         read the prompt from stdin instead of `-p`
 //!   --session <ID>         emit a `session` event with this conversation id
 //!   --say <TEXT>           emit a `text` event (repeatable)
+//!   --cat <PATH>           emit a `text` event with the file's contents (`<unreadable>` if not)
 //!   --usage <IN>,<OUT>     emit a `usage` event before the result
 //!   --structured <JSON>    put this raw JSON value in the result as `structured`
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
@@ -93,6 +94,11 @@ fn main() -> ExitCode {
             "--prompt-stdin" => prompt_stdin = true,
             "--session" => session = args.next(),
             "--say" => say.push(args.next().unwrap_or_default()),
+            "--cat" => say.push(
+                args.next()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_else(|| "<unreadable>".into()),
+            ),
             "--usage" => usage = args.next(),
             "--structured" => structured = args.next(),
             "--crash" => crash = true,

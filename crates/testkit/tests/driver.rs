@@ -293,3 +293,45 @@ async fn two_profiles_have_independent_logins() {
     assert_eq!(login_of(&a).await, LoginStatus::LoggedIn);
     assert_eq!(login_of(&b).await, LoginStatus::LoggedOut);
 }
+
+#[tokio::test]
+async fn run_files_are_written_to_the_profile_and_removed_after() {
+    let mut s = setup("run files", &["--cat", "{schema}"]);
+    s.provider.files.push(swarm_providers::RunFile {
+        placeholder: "{schema}".into(),
+        extension: "json".into(),
+        contents: r#"{"type":"object"}"#.into(),
+    });
+    let (summary, events) = run_all(&s, request(&s, "plan"), CancellationToken::new()).await;
+    assert_eq!(summary.status, RunStatus::Success);
+    assert!(
+        events.contains(&AgentEvent::Text {
+            text: r#"{"type":"object"}"#.into()
+        }),
+        "{events:#?}"
+    );
+    let dir = s.ctx.profile.dir.join(driver::RUN_FILES_DIR);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(!s.worktree.join("{schema}").exists());
+}
+
+#[tokio::test]
+async fn run_file_placeholder_must_appear_once() {
+    let mut s = setup("run files missing", &[]);
+    s.provider.files.push(swarm_providers::RunFile {
+        placeholder: "{nowhere}".into(),
+        extension: "json".into(),
+        contents: "{}".into(),
+    });
+    let (tx, _rx) = mpsc::channel(8);
+    let err = driver::run(
+        &s.provider,
+        &s.ctx,
+        request(&s, "x"),
+        tx,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ProviderError::InvalidRequest(_)), "{err}");
+}

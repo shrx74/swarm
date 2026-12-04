@@ -10,7 +10,8 @@ use swarm_core::{ProviderKind, SessionId, Timestamp};
 use swarm_platform::process::{OutputLine, ProcessOutcome, StdinSource, Stream};
 use swarm_platform::profiles::Profile;
 use swarm_providers::{
-    AgentEvent, EventParser, Invocation, LoginStatus, Provider, RunRequest, RunStatus, Usage,
+    AgentEvent, EventParser, Invocation, LoginStatus, Provider, RunFile, RunRequest, RunStatus,
+    Usage,
 };
 
 /// Name of the fake agent executable built by this crate.
@@ -26,6 +27,8 @@ pub struct FakeProvider {
     pub extra_args: Vec<String>,
     /// Which provider kind to report (the fake stands in for any of them).
     pub kind: ProviderKind,
+    /// Run files for every run (their placeholders go in `extra_args`).
+    pub files: Vec<RunFile>,
 }
 
 impl FakeProvider {
@@ -35,6 +38,7 @@ impl FakeProvider {
             exe: exe.into(),
             extra_args: Vec::new(),
             kind: ProviderKind::Claude,
+            files: Vec::new(),
         }
     }
 
@@ -109,6 +113,7 @@ impl Provider for FakeProvider {
         Invocation {
             args,
             stdin: StdinSource::Bytes(request.prompt.clone().into_bytes()),
+            files: self.files.clone(),
         }
     }
 

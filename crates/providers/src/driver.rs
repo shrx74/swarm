@@ -14,11 +14,12 @@ use swarm_platform::process::{
 };
 use swarm_platform::profiles::Profile;
 use swarm_platform::program::{self, Launch, ResolveError};
+use swarm_platform::prompt_file::PromptFile;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, RunStatus, Usage};
-use crate::provider::{LoginStatus, Provider, RunRequest};
+use crate::provider::{Invocation, LoginStatus, Provider, RunRequest};
 
 /// Errors that stop a run or check before it produces a result.
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +33,9 @@ pub enum ProviderError {
     /// The request itself is unusable (e.g. the worktree does not exist).
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// A file the run needs (e.g. a JSON schema) could not be written.
+    #[error("could not write a run file: {0}")]
+    RunFile(#[source] std::io::Error),
 }
 
 /// Everything needed to start one agent's CLI: its profile and the resolved program.
@@ -116,7 +120,9 @@ pub async fn run(
             request.worktree
         )));
     }
-    let invocation = provider.run(&request);
+    let mut invocation = provider.run(&request);
+    // Kept alive until the process has ended; each file is deleted on drop.
+    let _run_files = write_run_files(&ctx.profile, &mut invocation)?;
     let mut spec =
         base_spec(provider, ctx, invocation.args, request.timeout).cwd(request.worktree.clone());
     spec.stdin = invocation.stdin;
@@ -145,6 +151,35 @@ pub async fn run(
         tracker.observe(event).await;
     }
     Ok(tracker.finish(outcome).await)
+}
+
+/// Folder inside a profile where run files live (never the worktree, so agents cannot commit
+/// them).
+pub const RUN_FILES_DIR: &str = "run-files";
+
+fn write_run_files(
+    profile: &Profile,
+    invocation: &mut Invocation,
+) -> Result<Vec<PromptFile>, ProviderError> {
+    let dir = profile.dir.join(RUN_FILES_DIR);
+    let mut written = Vec::with_capacity(invocation.files.len());
+    for file in std::mem::take(&mut invocation.files) {
+        let mut slots = invocation
+            .args
+            .iter_mut()
+            .filter(|a| a.as_os_str() == file.placeholder.as_str());
+        let (Some(slot), None) = (slots.next(), slots.next()) else {
+            return Err(ProviderError::InvalidRequest(format!(
+                "run file placeholder {:?} must appear exactly once in the arguments",
+                file.placeholder
+            )));
+        };
+        let guard = PromptFile::create_with_extension(&dir, &file.extension, &file.contents)
+            .map_err(ProviderError::RunFile)?;
+        *slot = guard.path().as_os_str().to_owned();
+        written.push(guard);
+    }
+    Ok(written)
 }
 
 /// Forwards events, remembers what the final event needs, and holds back any `Finished` the

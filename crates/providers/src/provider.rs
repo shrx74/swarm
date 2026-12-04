@@ -36,6 +36,32 @@ pub struct Invocation {
     pub args: Vec<OsString>,
     /// What the CLI reads on stdin.
     pub stdin: StdinSource,
+    /// Files the CLI reads by path (e.g. a JSON schema). The driver writes each one to the
+    /// agent's profile folder for the length of the run and puts its path in place of the
+    /// argument equal to its placeholder.
+    pub files: Vec<RunFile>,
+}
+
+impl Invocation {
+    /// An invocation with no run files.
+    pub fn new(args: Vec<OsString>, stdin: StdinSource) -> Self {
+        Self {
+            args,
+            stdin,
+            files: Vec::new(),
+        }
+    }
+}
+
+/// A file a run needs on disk, referenced from the arguments by a placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFile {
+    /// The argument to replace with the file's path. Must occur exactly once.
+    pub placeholder: String,
+    /// File extension, without the dot (e.g. `json`).
+    pub extension: String,
+    /// What to write.
+    pub contents: String,
 }
 
 /// Result of a login check.
