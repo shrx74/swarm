@@ -9,12 +9,14 @@
 
 pub mod claude;
 pub mod codex;
+pub mod cursor;
 pub mod driver;
 pub mod event;
 pub mod provider;
 
 pub use claude::ClaudeProvider;
 pub use codex::CodexProvider;
+pub use cursor::CursorProvider;
 pub use driver::{AgentContext, ProviderError, RunSummary};
 pub use event::{AgentEvent, RunStatus, Usage};
 pub use provider::{EventParser, Invocation, LoginStatus, Provider, RunFile, RunRequest};

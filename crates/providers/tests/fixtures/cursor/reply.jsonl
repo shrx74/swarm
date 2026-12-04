@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"C:\\work","session_id":"00000000-0000-4000-8000-000000000001","model":"Auto","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Reply with exactly the word OK and nothing else."}]},"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"thinking","subtype":"delta","text":"The","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1796366171390}
+{"type":"thinking","subtype":"delta","text":" user wants me to reply with exactly the word \"OK\" and nothing else.","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1796366171394}
+{"type":"thinking","subtype":"completed","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1796366171395}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK"}]},"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"result","subtype":"success","duration_ms":2222,"duration_api_ms":2222,"is_error":false,"result":"OK","session_id":"00000000-0000-4000-8000-000000000001","request_id":"00000000-0000-4000-8000-000000000002","usage":{"inputTokens":9762,"outputTokens":18,"cacheReadTokens":4224,"cacheWriteTokens":0,"reasoningTokens":17}}

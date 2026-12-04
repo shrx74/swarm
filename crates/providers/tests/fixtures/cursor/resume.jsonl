@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"C:\\work","session_id":"00000000-0000-4000-8000-000000000001","model":"Auto","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"What word did you reply with last time? Reply with that word only."}]},"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"thinking","subtype":"delta","text":"The","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1796366195151}
+{"type":"thinking","subtype":"delta","text":" user wants me to reply with only the word I replied with last time, which was \"OK\".","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1796366195155}
+{"type":"thinking","subtype":"completed","session_id":"00000000-0000-4000-8000-000000000001","timestamp_ms":1796366195187}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK"}]},"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"result","subtype":"success","duration_ms":2411,"duration_api_ms":2411,"is_error":false,"result":"OK","session_id":"00000000-0000-4000-8000-000000000001","request_id":"00000000-0000-4000-8000-000000000009","usage":{"inputTokens":113,"outputTokens":22,"cacheReadTokens":13952,"cacheWriteTokens":0,"reasoningTokens":21}}
