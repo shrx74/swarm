@@ -45,6 +45,12 @@ pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Default deadline for one orchestrator question started from the app.
 pub const DEFAULT_ORCHESTRATOR_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// Diff text larger than this is truncated on a char boundary before it reaches the UI.
+pub const DIFF_TEXT_CAP: usize = 2 * 1024 * 1024;
+
+/// Merge target used for [`Command::LoadDiff`] when no runner has been started yet.
+pub const DEFAULT_DIFF_TARGET: &str = "main";
+
 /// Builds a provider adapter for `(kind, model override)`.
 pub type ProviderFactory =
     Arc<dyn Fn(ProviderKind, Option<String>) -> Box<dyn Provider> + Send + Sync>;
@@ -99,8 +105,22 @@ pub enum Command {
     },
     /// Cancel the running inbox runner, if any.
     StopRunner,
+    /// Load a unified diff for a task's worktree branch vs the runner's merge target.
+    LoadDiff {
+        /// Task id (`TaskId.0`).
+        task: u64,
+    },
     /// Stop the background thread.
     Shutdown,
+}
+
+/// Diff payload for [`Event::Diff`]: either the text or a one-line reason it is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffBody {
+    /// Unified diff text (may be truncated at [`DIFF_TEXT_CAP`]).
+    Text(String),
+    /// One-line reason the diff could not be produced.
+    Unavailable(String),
 }
 
 /// Plain agent row for the UI. Built from [`swarm_store::BoardAgent`].
@@ -254,6 +274,13 @@ pub enum Event {
         /// Short status for the run bar.
         message: String,
     },
+    /// Diff for one task (from [`Command::LoadDiff`]).
+    Diff {
+        /// Task that was requested.
+        task: TaskId,
+        /// Diff text or a clear unavailable reason.
+        body: DiffBody,
+    },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -395,6 +422,8 @@ fn engine_thread(
     };
     let mut last_snapshot: Option<Snapshot> = None;
     let mut active_runner: Option<ActiveRunner> = None;
+    // Branch the last successfully started runner merges into; DEFAULT_DIFF_TARGET until then.
+    let mut merge_target = DEFAULT_DIFF_TARGET.to_owned();
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
     }
@@ -479,24 +508,33 @@ fn engine_thread(
                 profile,
                 worktree_root,
             }) => match store.as_ref() {
-                Some(store) => start_runner(
-                    StartRunnerCtx {
-                        store,
-                        app: &app,
-                        providers: &providers,
-                        runtime: &runtime,
-                        data_dir: &data_dir,
-                        event_tx: &event_tx,
-                        waker: &waker,
-                    },
-                    StartRunnerArgs {
-                        repo,
-                        target,
-                        profile,
-                        worktree_root,
-                    },
-                    &mut active_runner,
-                ),
+                Some(store) => {
+                    let started = start_runner(
+                        StartRunnerCtx {
+                            store,
+                            app: &app,
+                            providers: &providers,
+                            runtime: &runtime,
+                            data_dir: &data_dir,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        StartRunnerArgs {
+                            repo,
+                            target: target.clone(),
+                            profile,
+                            worktree_root,
+                        },
+                        &mut active_runner,
+                    );
+                    if started {
+                        merge_target = if target.trim().is_empty() {
+                            DEFAULT_DIFF_TARGET.to_owned()
+                        } else {
+                            target
+                        };
+                    }
+                }
                 None => emit(
                     &event_tx,
                     &waker,
@@ -507,6 +545,17 @@ fn engine_thread(
                 ),
             },
             Ok(Command::StopRunner) => stop_runner(&mut active_runner, &event_tx, &waker),
+            Ok(Command::LoadDiff { task }) => match store.as_ref() {
+                Some(store) => load_diff(
+                    store,
+                    &runtime,
+                    TaskId(task),
+                    &merge_target,
+                    &event_tx,
+                    &waker,
+                ),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(store) = store.as_ref() {
                     push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
@@ -607,7 +656,12 @@ fn stop_runner(active: &mut Option<ActiveRunner>, event_tx: &Sender<Event>, wake
     );
 }
 
-fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Option<ActiveRunner>) {
+/// Returns whether the runner thread was actually started.
+fn start_runner(
+    ctx: StartRunnerCtx<'_>,
+    args: StartRunnerArgs,
+    active: &mut Option<ActiveRunner>,
+) -> bool {
     reap_runner_if_finished(active, ctx.event_tx, ctx.waker);
     if active.is_some() {
         emit(
@@ -618,7 +672,7 @@ fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Opt
                 message: "a runner is already running".into(),
             },
         );
-        return;
+        return false;
     }
 
     let profile = match args.profile.as_ref() {
@@ -633,7 +687,7 @@ fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Opt
                         message: format!("could not load profile: {err}"),
                     },
                 );
-                return;
+                return false;
             }
         },
         None => ProjectProfile::without_checks("none"),
@@ -657,7 +711,7 @@ fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Opt
                     message: err,
                 },
             );
-            return;
+            return false;
         }
     };
     if agents.is_empty() {
@@ -669,7 +723,7 @@ fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Opt
                 message: "no logged-in agents; log one in before starting".into(),
             },
         );
-        return;
+        return false;
     }
 
     let orchestrator = match ctx.store.orchestrator() {
@@ -685,7 +739,7 @@ fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Opt
                     message: err.to_string(),
                 },
             );
-            return;
+            return false;
         }
     };
 
@@ -732,7 +786,7 @@ fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Opt
                     message: format!("could not start the runner thread: {err}"),
                 },
             );
-            return;
+            return false;
         }
     };
 
@@ -745,6 +799,55 @@ fn start_runner(ctx: StartRunnerCtx<'_>, args: StartRunnerArgs, active: &mut Opt
             message,
         },
     );
+    true
+}
+
+fn load_diff(
+    store: &Store,
+    runtime: &tokio::runtime::Runtime,
+    task: TaskId,
+    merge_target: &str,
+    event_tx: &Sender<Event>,
+    waker: &dyn Fn(),
+) {
+    let body = match store.task_run(task) {
+        Ok(None) => DiffBody::Unavailable("no run recorded for this task".into()),
+        Ok(Some(run)) => {
+            if !run.worktree.is_dir() {
+                DiffBody::Unavailable(format!("worktree is gone: {}", run.worktree.display()))
+            } else {
+                let target = if merge_target.trim().is_empty() {
+                    DEFAULT_DIFF_TARGET
+                } else {
+                    merge_target
+                };
+                let worktree = run.worktree.clone();
+                match runtime.block_on(swarm_git::branch_diff(&worktree, target)) {
+                    Ok(text) => DiffBody::Text(cap_diff_text(text)),
+                    Err(err) => DiffBody::Unavailable(format!("git diff failed: {err}")),
+                }
+            }
+        }
+        Err(err) => DiffBody::Unavailable(format!("could not read the task run: {err}")),
+    };
+    emit(event_tx, waker, Event::Diff { task, body });
+}
+
+/// Truncate `text` to at most [`DIFF_TEXT_CAP`] bytes on a char boundary.
+fn cap_diff_text(text: String) -> String {
+    if text.len() <= DIFF_TEXT_CAP {
+        return text;
+    }
+    let mut end = DIFF_TEXT_CAP;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let Some(kept) = text.get(..end) else {
+        return text;
+    };
+    let mut out = kept.to_owned();
+    out.push_str("\n… (diff truncated at 2 MB)");
+    out
 }
 
 fn run_inbox_on_thread(
@@ -1252,8 +1355,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
+    use swarm_core::TaskState;
     use swarm_providers::{AntigravityProvider, ClaudeProvider, CodexProvider, CursorProvider};
-    use swarm_store::{DB_FILE, NewAgent, Store};
+    use swarm_store::{DB_FILE, NewAgent, Store, TaskRun};
     use swarm_testkit::FakeProvider;
 
     use super::*;
@@ -2120,6 +2224,113 @@ mod tests {
         assert_ne!(
             task.state, "running",
             "task left running after StopRunner: {task:?}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn add_branch_worktree(repo: &Path, worktree: &Path, branch: &str, file: &str, contents: &str) {
+        run_git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                worktree.to_str().expect("utf-8 worktree path"),
+                "main",
+            ],
+        );
+        std::fs::write(worktree.join(file), contents).unwrap();
+        run_git(worktree, &["add", file]);
+        run_git(worktree, &["commit", "-m", "task change"]);
+    }
+
+    #[test]
+    fn load_diff_returns_text_for_task_with_worktree() {
+        let dir = temp_data_dir("load-diff-ok");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktree = dir.join("wt-task");
+        add_branch_worktree(
+            &repo,
+            &worktree,
+            "swarm/t1",
+            "changed.txt",
+            "hello from task\n",
+        );
+        let worktree = dunce::canonicalize(&worktree).unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::SubmitTask("show me the diff".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        let mut store = Store::open(&dir.join(DB_FILE)).unwrap();
+        store.transition_task(task_id, TaskState::Running).unwrap();
+        store
+            .set_task_run(&TaskRun {
+                task: task_id,
+                agent: AgentId::new("worker").unwrap(),
+                worktree: worktree.clone(),
+                branch: "swarm/t1".into(),
+                session_id: None,
+            })
+            .unwrap();
+        drop(store);
+
+        handle.send(Command::LoadDiff { task: task_id.0 }).unwrap();
+        let Event::Diff { task, body } = wait_for(&handle, |e| matches!(e, Event::Diff { .. }))
+        else {
+            panic!("expected Diff");
+        };
+        assert_eq!(task, task_id);
+        let DiffBody::Text(text) = body else {
+            panic!("expected DiffBody::Text, got {body:?}");
+        };
+        assert!(
+            text.contains("changed.txt") && text.contains("hello from task"),
+            "diff missing expected content: {text}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_diff_unavailable_when_task_has_no_run() {
+        let dir = temp_data_dir("load-diff-none");
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::SubmitTask("queued only".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+
+        handle.send(Command::LoadDiff { task: task_id.0 }).unwrap();
+        let Event::Diff { task, body } = wait_for(&handle, |e| matches!(e, Event::Diff { .. }))
+        else {
+            panic!("expected Diff");
+        };
+        assert_eq!(task, task_id);
+        let DiffBody::Unavailable(msg) = body else {
+            panic!("expected DiffBody::Unavailable, got {body:?}");
+        };
+        assert!(
+            msg.to_lowercase().contains("no run"),
+            "unexpected unavailable message: {msg}"
         );
 
         handle.shutdown();
