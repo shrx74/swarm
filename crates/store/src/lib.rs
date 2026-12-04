@@ -10,13 +10,15 @@
 
 pub mod agents;
 pub mod migrate;
+pub mod tasks;
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
-use swarm_core::Timestamp;
+use swarm_core::{TaskId, Timestamp};
 
 pub use agents::{AgentRecord, NewAgent};
+pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 2;
@@ -68,6 +70,19 @@ pub enum StoreError {
     /// No agent with this id.
     #[error("no agent named {0:?}")]
     AgentNotFound(String),
+    /// No task with this id.
+    #[error("no task {0}")]
+    TaskNotFound(TaskId),
+    /// A state change the task state machine does not allow. Nothing was written.
+    #[error("task {id} cannot go from {from} to {to}")]
+    InvalidTaskTransition {
+        /// The task.
+        id: TaskId,
+        /// State before the attempted change.
+        from: String,
+        /// Requested state.
+        to: String,
+    },
     /// A value is out of range.
     #[error("invalid value: {0}")]
     InvalidValue(String),

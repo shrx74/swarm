@@ -42,7 +42,10 @@ fn agents_survive_a_reopen() {
     let dir = TempDir::new("reopen");
     {
         let store = Store::open(&dir.db()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            swarm_store::migrate::latest_version()
+        );
         let mut new = NewAgent::new(id("claude-1"), ProviderKind::Claude);
         new.display_name = "  Claude (work)  ".into();
         new.concurrency_cap = 2;
@@ -221,7 +224,7 @@ fn a_database_from_a_newer_swarm_is_refused() {
         Store::open(&dir.db()),
         Err(StoreError::TooNew {
             found: 99,
-            supported: 1
-        })
+            supported,
+        }) if supported == swarm_store::migrate::latest_version()
     ));
 }

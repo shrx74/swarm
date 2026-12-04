@@ -28,13 +28,13 @@ Legend: [x] done · [ ] open
 - [x] M1.12 SQLite store, migrations, agents table
 - [x] M1.13 `swarm-cli agent add | list | login | status | remove` (`--data-dir`, `--json`; login
   in a raw-mode terminal, Ctrl+] aborts; remove asks or needs `--yes`)
-- [ ] M1.14 Login-status check for every provider through its own CLI (`claude auth status`,
+- [x] M1.14 Login-status check for every provider through its own CLI (`claude auth status`,
   `codex login status`, `cursor-agent status`, `agy usage --json`)
 - [ ] M1.15 Prove isolation with two real Claude logins side by side; record in `providers.md`
 - [x] M1.16 Block a second `agy` agent on the same OS user with a clear message (done in M1.13)
 
 ## M2 — One task end to end
-- [ ] M2.1 Tasks table + task states (queued / running / reviewing / merged / failed / held)
+- [x] M2.1 Tasks table + task states (queued / running / reviewing / merged / failed / held)
 - [ ] M2.2 `swarm-cli task submit` — returns instantly; inbox you can spam
 - [ ] M2.3 Worktree manager: create on a short path outside the repo, `core.longpaths`, lock while
   running, unlock + remove after, retry deletes on Windows file locks, never junctions

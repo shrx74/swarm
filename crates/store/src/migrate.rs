@@ -21,11 +21,18 @@ pub struct Migration {
 }
 
 /// Every migration this build knows, oldest first.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "agents",
-    sql: include_str!("../migrations/0001_agents.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "agents",
+        sql: include_str!("../migrations/0001_agents.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "tasks",
+        sql: include_str!("../migrations/0002_tasks.sql"),
+    },
+];
 
 /// Schema version this build writes.
 pub fn latest_version() -> u32 {
@@ -193,6 +200,7 @@ mod tests {
     #[test]
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
-        assert_eq!(latest_version(), 1);
+        assert_eq!(latest_version(), 2);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("tasks"));
     }
 }
