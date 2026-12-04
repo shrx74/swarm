@@ -31,6 +31,7 @@
 //! runner's executable search and relative program paths are relative to the worktree. The default
 //! timeout is 120 seconds per check.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
@@ -107,6 +108,8 @@ pub struct ProjectProfile {
     resources: Vec<String>,
     #[serde(default)]
     effort: EffortRules,
+    #[serde(default)]
+    review: ReviewRules,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -116,6 +119,22 @@ struct EffortRules {
     heavy_paths: Vec<CompiledGlob>,
     #[serde(default)]
     heavy_keywords: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ReviewRules {
+    cross_model: bool,
+    by_type: BTreeMap<String, bool>,
+}
+
+impl Default for ReviewRules {
+    fn default() -> Self {
+        Self {
+            cross_model: true,
+            by_type: BTreeMap::new(),
+        }
+    }
 }
 
 fn deserialize_heavy_paths<'de, D>(deserializer: D) -> Result<Vec<CompiledGlob>, D::Error>
@@ -307,6 +326,15 @@ pub enum CheckError {
 }
 
 impl ProjectProfile {
+    /// Whether a planned task type prefers a reviewer from a different provider.
+    pub fn cross_model_review(&self, task_type: &str) -> bool {
+        self.review
+            .by_type
+            .get(task_type)
+            .copied()
+            .unwrap_or(self.review.cross_model)
+    }
+
     /// Read and validate a profile before any check can run.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, CheckError> {
         let path = dunce::simplified(path.as_ref());
@@ -415,6 +443,7 @@ impl ProjectProfile {
             jest_tests: Vec::new(),
             resources: Vec::new(),
             effort: EffortRules::default(),
+            review: ReviewRules::default(),
         }
     }
 

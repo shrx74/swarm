@@ -17,7 +17,7 @@ use swarm_git::Worktrees;
 use swarm_platform::process::{self, ProcessSpec, Stream};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
-use swarm_store::{Backoff, NewAgent, Store};
+use swarm_store::{Backoff, NewAgent, RunOutcome, RunRole, Store};
 use swarm_testkit::FakeProvider;
 use tokio_util::sync::CancellationToken;
 
@@ -313,6 +313,12 @@ async fn another_idle_agent_merges_the_subtask_before_the_limit_lifts() {
     let mut store = Store::open(&cfg.db).unwrap();
     let limited = agent(&tmp, &store, "a-limited", &["--rate-limit"]);
     let healthy = agent(&tmp, &store, "b-healthy", &["--write", "done.txt=ok"]);
+    let reviewer = agent(
+        &tmp,
+        &store,
+        "z-reviewer",
+        &["--structured", r#"{"verdict":"pass","reasons":[]}"#],
+    );
     let parent = store.add_task("change the shop").unwrap().id;
     let plan = parse_plan(
         r#"{"kind":"multi","subtasks":[{
@@ -326,8 +332,12 @@ async fn another_idle_agent_merges_the_subtask_before_the_limit_lifts() {
     store.transition_task(parent, TaskState::Running).unwrap();
     let mut runner = Runner::new(
         cfg,
-        vec![limited.runner_agent(), healthy.runner_agent()],
-        None,
+        vec![
+            limited.runner_agent(),
+            healthy.runner_agent(),
+            reviewer.runner_agent(),
+        ],
+        Some(reviewer.id.clone()),
         CancellationToken::new(),
     )
     .unwrap();
@@ -350,6 +360,11 @@ async fn another_idle_agent_merges_the_subtask_before_the_limit_lifts() {
     assert_eq!(assignments, [&limited.id, &healthy.id]);
     assert!(log.iter().any(|event| event.kind == "requeue"));
     assert!(!log.iter().any(|event| event.kind == "retry"));
+    let attempts = store.attempts_for_task(subtask).unwrap();
+    assert_eq!(attempts[0].outcome, RunOutcome::RateLimited);
+    assert_eq!(attempts[1].outcome, RunOutcome::Passed);
+    assert_eq!(attempts[2].role, RunRole::Review);
+    assert_eq!(attempts[2].agent, reviewer.id);
 }
 
 #[tokio::test]

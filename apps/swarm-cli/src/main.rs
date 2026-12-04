@@ -51,6 +51,9 @@ enum Command {
     Agent(AgentCommand),
     /// Per-agent token windows and remaining / budget summary.
     Usage {
+        /// Show attempts, worker pass rates and tokens grouped by effort tier.
+        #[arg(long)]
+        by_tier: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -340,7 +343,14 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                 &mut out,
             )?;
         }
-        Command::Usage { json } => usage::show(&open_cli()?, json, &mut out)?,
+        Command::Usage { json, by_tier } => {
+            let cli = open_cli()?;
+            if by_tier {
+                usage::show_by_tier(&cli, json, &mut out)?;
+            } else {
+                usage::show(&cli, json, &mut out)?;
+            }
+        }
         Command::Task(command) => {
             let mut cli = open_cli()?;
             return runtime()?.block_on(task_command(&mut cli, command, &mut out));

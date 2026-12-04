@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use swarm_core::{AgentId, EffortTier, TaskId, TaskState};
+use swarm_core::{AgentId, EffortTier, ProviderKind, TaskId, TaskState};
 use swarm_engine::orchestrator::{OrchestratorCheckout, OrchestratorCheckouts, plan};
 use swarm_engine::{
     CliOrchestrator, MergeQueue, PlanInput, ProjectProfile, Runner, RunnerAgent, RunnerConfig,
@@ -20,7 +20,7 @@ use swarm_git::Worktrees;
 use swarm_platform::process::{self, ProcessSpec, Stream};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
-use swarm_store::{Store, TriageKind};
+use swarm_store::{RunOutcome, RunRole, Store, TriageKind};
 use swarm_testkit::FakeProvider;
 use tokio_util::sync::CancellationToken;
 
@@ -72,8 +72,14 @@ async fn game_repo(tmp: &Temp) -> PathBuf {
 }
 
 fn agent(app: &AppDirs, id: &str, args: &[&str]) -> RunnerAgent {
+    agent_with_provider(app, id, args, ProviderKind::Claude)
+}
+
+fn agent_with_provider(app: &AppDirs, id: &str, args: &[&str], kind: ProviderKind) -> RunnerAgent {
     let exe = swarm_testkit::fake_agent_exe().expect("fake-agent is not built");
-    let provider = FakeProvider::new(exe.to_string_lossy().into_owned()).with_args(args.to_vec());
+    let mut provider =
+        FakeProvider::new(exe.to_string_lossy().into_owned()).with_args(args.to_vec());
+    provider.kind = kind;
     let id = AgentId::new(id).unwrap();
     let profile = app.ensure_profile(&id, provider.kind).unwrap();
     let context = AgentContext::resolve(&provider, profile).unwrap();
@@ -134,6 +140,101 @@ fn one_subtask_plan() -> String {
         ]
     })
     .to_string()
+}
+
+async fn assert_reviewer(tag: &str, claude: bool, settings: &str, expected: &str, fallback: bool) {
+    let s = setup(tag).await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan add a.txt").unwrap().id;
+    let plan = one_subtask_plan();
+    let mut agents = vec![
+        agent_with_provider(
+            &s.app,
+            "orch",
+            &["--structured", &plan, "--structured-if", PASS],
+            ProviderKind::Codex,
+        ),
+        agent_with_provider(
+            &s.app,
+            "w1",
+            &["--write", "a.txt=right"],
+            ProviderKind::Codex,
+        ),
+    ];
+    if claude {
+        agents.push(agent(&s.app, "claude", &["--structured-if", PASS]));
+    }
+    let mut cfg = config(&s);
+    let profile = s._tmp.0.join("review.toml");
+    std::fs::write(
+        &profile,
+        format!("version = 1\nname = \"test\"\n{settings}"),
+    )
+    .unwrap();
+    cfg.profile = ProjectProfile::load(&profile).unwrap();
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let child = store.children(parent).unwrap()[0];
+    assert_eq!(
+        *store.task(child).unwrap().unwrap().state(),
+        TaskState::Merged
+    );
+    let attempts = store.attempts_for_task(child).unwrap();
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(attempts[0].role, RunRole::Worker);
+    assert_eq!(attempts[0].agent.as_str(), "w1");
+    assert_eq!(attempts[0].outcome, RunOutcome::Passed);
+    assert_eq!(attempts[1].role, RunRole::Review);
+    assert_eq!(attempts[1].agent.as_str(), expected);
+    assert_eq!(attempts[1].outcome, RunOutcome::Passed);
+    assert_eq!(
+        store.attempts_for_task(parent).unwrap()[0].role,
+        RunRole::Plan
+    );
+    assert_eq!(kinds(&store, child).iter().any(|(kind, text)| kind == "review"
+        && text == "cross-model review unavailable: no logged-in agent with a different provider"),
+        fallback);
+}
+
+#[tokio::test]
+async fn cross_model_review_chooses_claude_for_codex_work() {
+    assert_reviewer("review-cross-model", true, "", "claude", false).await;
+}
+
+#[tokio::test]
+async fn cross_model_review_logs_same_provider_fallback() {
+    assert_reviewer("review-fallback", false, "", "orch", true).await;
+}
+
+#[tokio::test]
+async fn cross_model_review_can_be_disabled() {
+    assert_reviewer(
+        "review-off",
+        true,
+        "[review]\ncross_model = false",
+        "orch",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn task_type_can_override_the_review_default() {
+    assert_reviewer(
+        "review-type",
+        true,
+        "[review]\ncross_model = false\n[review.by_type]\n\"a.txt\" = true",
+        "claude",
+        false,
+    )
+    .await;
 }
 
 fn kinds(store: &Store, task: swarm_core::TaskId) -> Vec<(String, String)> {
@@ -703,6 +804,12 @@ async fn orchestrator_worktree_keeps_two_concurrent_plans_isolated() {
         tokio::join!(plan(&a, &first_input), plan(&b, &second_input), observe);
     assert!(first_result.unwrap_err().to_string().contains("cancelled"));
     assert!(second_result.unwrap_err().to_string().contains("cancelled"));
+    for task in [first, second] {
+        let attempts = store.attempts_for_task(task).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].role, RunRole::Plan);
+        assert_eq!(attempts[0].outcome, RunOutcome::Cancelled);
+    }
     assert_ne!(a, b);
     pool.cleanup(&mut store).await.unwrap();
     assert!(!a.exists());
@@ -1217,6 +1324,16 @@ async fn a_simple_task_that_fails_its_checks_is_retried_with_the_check_output() 
         log.iter()
             .any(|(k, m)| k == "retry" && m.contains("retrying at heavy (was light)"))
     );
+    let outcomes: Vec<_> = store
+        .attempts_for_task(t)
+        .unwrap()
+        .into_iter()
+        .map(|run| (run.attempt, run.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [(1, RunOutcome::FailedChecks), (2, RunOutcome::Passed)]
+    );
     // Verification already ran the checks at this commit and main did not move.
     assert!(
         log.iter()
@@ -1340,12 +1457,20 @@ args = ["-c", '''alias.swarm-check=!if test -f first.txt && test -f second.txt; 
     })
     .await
     .unwrap();
+    assert_eq!(
+        store.worker_outcome(first).unwrap(),
+        Some(RunOutcome::Running)
+    );
     let merged = MergeQueue::new(&s.repo, "main")
         .unwrap()
         .merge(&mut store, first, &cfg.profile, &worktrees(&s), cancel)
         .await
         .unwrap();
     assert_eq!(merged.state, TaskState::Merged);
+    assert_eq!(
+        store.worker_outcome(first).unwrap(),
+        Some(RunOutcome::Passed)
+    );
 
     runner.run_until_idle(&mut store).await.unwrap();
     let log = kinds(&store, second);
@@ -1358,6 +1483,9 @@ args = ["-c", '''alias.swarm-check=!if test -f first.txt && test -f second.txt; 
         .position(|(kind, msg)| kind == "checks" && msg.contains("checks failed after rebasing"))
         .unwrap();
     assert!(approved < rebase_failure, "{log:?}");
+    let attempts = store.attempts_for_task(second).unwrap();
+    assert_eq!(attempts[0].outcome, RunOutcome::FailedChecks);
+    assert!(attempts[0].ended_at.is_some());
     (s, store, second)
 }
 

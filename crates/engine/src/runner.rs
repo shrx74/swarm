@@ -29,7 +29,7 @@ use swarm_git::{GitError, Worktrees, branch_changed_paths, branch_diff, rev_pars
 use swarm_locks::{LockGuard, LockManager};
 use swarm_providers::Provider;
 use swarm_providers::driver::AgentContext;
-use swarm_store::{Backoff, Store, StoreError, SubtaskSpec, TaskRecord, TriageKind};
+use swarm_store::{Backoff, RunOutcome, Store, StoreError, SubtaskSpec, TaskRecord, TriageKind};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -162,6 +162,7 @@ enum Done {
     },
     Verify {
         task: TaskId,
+        reviewer: Option<AgentId>,
         result: Verified,
     },
     Headroom {
@@ -197,7 +198,11 @@ enum Verified {
         head: Option<String>,
     },
     /// Checks or review failed; `feedback` goes to the agent, `why` to the log.
-    Rejected { why: String, feedback: String },
+    Rejected {
+        why: String,
+        feedback: String,
+        outcome: RunOutcome,
+    },
     /// The orchestrator hit its usage limit before it could review.
     OrchestratorLimited {
         agent: AgentId,
@@ -205,6 +210,7 @@ enum Verified {
     },
     /// The run must wait for the person (the safety net caught it).
     Hold(String),
+    Cancelled,
     /// Verification itself could not run.
     Error(String),
 }
@@ -294,7 +300,18 @@ impl Runner {
         if self.cancel.is_cancelled() || result.is_err() {
             self.cancel.cancel();
             self.work.shutdown().await;
-            while self.verifications.join_next().await.is_some() {}
+            let mut report = StepReport::default();
+            while let Some(done) = self.verifications.join_next().await {
+                self.finish(store, done, &mut report)?;
+            }
+            for &task in &self.active {
+                if store
+                    .task(task)?
+                    .is_some_and(|task| task.state() == &TaskState::Running)
+                {
+                    store.finish_worker_attempt(task, RunOutcome::Cancelled)?;
+                }
+            }
             self.active.clear();
             self.running.clear();
         }
@@ -400,6 +417,7 @@ impl Runner {
                     *n = n.saturating_sub(1);
                 }
                 if let Err(err) = result {
+                    store.finish_worker_attempt(task, RunOutcome::RunFailed)?;
                     fail_if_open(store, task, &format!("run could not be recorded: {err}"))?;
                 }
                 self.send_back_if_retryable(store, task)?;
@@ -453,8 +471,17 @@ impl Runner {
                     Err(err) => self.log_conflict_scan_error(store, &err)?,
                 }
             }
-            Done::Verify { task, result } => {
+            Done::Verify {
+                task,
+                reviewer,
+                result,
+            } => {
                 self.active.remove(&task);
+                if let Some(reviewer) = reviewer
+                    && let Some(n) = self.running.get_mut(&reviewer)
+                {
+                    *n = n.saturating_sub(1);
+                }
                 self.verified(store, task, result, report)?;
                 report.finished.push(task);
             }
@@ -477,11 +504,17 @@ impl Runner {
         }
         match result {
             Verified::Approved { note, head } => {
+                store.finish_worker_attempt(task, RunOutcome::Passed)?;
                 store.add_event("review", Some(task), None, &format!("approved: {note}"))?;
                 self.approved.insert(task, head);
                 report.approved.push(task);
             }
-            Verified::Rejected { why, feedback } => {
+            Verified::Rejected {
+                why,
+                feedback,
+                outcome,
+            } => {
+                store.finish_worker_attempt(task, outcome)?;
                 let used = retries_used(store, task)?;
                 if used < self.cfg.max_retries {
                     store.add_event(
@@ -520,10 +553,18 @@ impl Runner {
                 "review",
             )?,
             Verified::Hold(reason) => {
+                store.finish_worker_attempt(task, RunOutcome::Held)?;
                 store.add_event("safety", Some(task), None, &reason)?;
                 store.transition_task(task, held(&reason))?;
             }
+            Verified::Cancelled => {
+                store.finish_worker_attempt(task, RunOutcome::Cancelled)?;
+                let reason = "cancelled during verification";
+                store.add_event("hold", Some(task), None, reason)?;
+                store.transition_task(task, held(reason))?;
+            }
             Verified::Error(err) => {
+                store.finish_worker_attempt(task, RunOutcome::Held)?;
                 let reason = format!("could not verify the run: {err}");
                 store.add_event("hold", Some(task), None, &reason)?;
                 store.transition_task(task, held(&reason))?;
@@ -1194,6 +1235,32 @@ impl Runner {
         }
     }
 
+    fn has_capacity(&self, agent: &RunnerAgent) -> bool {
+        self.running.get(&agent.id).copied().unwrap_or(0) < agent.concurrency_cap.max(1)
+    }
+
+    fn cross_model_candidates(
+        &self,
+        store: &Store,
+        worker: &AgentId,
+        now: Timestamp,
+    ) -> Result<Vec<&RunnerAgent>, StoreError> {
+        let worker_kind = match self.agent(worker) {
+            Some(agent) => Some(agent.provider.kind()),
+            None => store.agent(worker)?.map(|agent| agent.provider),
+        };
+        let mut candidates = Vec::new();
+        for agent in &self.agents {
+            if &agent.id != worker
+                && worker_kind.is_some_and(|kind| kind != agent.provider.kind())
+                && store.rate_limit(&agent.id, now)?.is_none()
+            {
+                candidates.push(agent);
+            }
+        }
+        Ok(candidates)
+    }
+
     /// Verify finished runs: checks in the worktree, then the orchestrator's review for
     /// planned subtasks. A simple task in a profile without checks is approved at once.
     fn verify_reviewed(
@@ -1214,16 +1281,61 @@ impl Runner {
                 continue; // a planned task closing, never merged itself
             };
             let spec = store.subtask_spec(task.id)?;
-            let orchestrator = match self.orchestrator_agent().cloned() {
-                Some(agent) if store.rate_limit(&agent.id, now)?.is_some() => {
+            let cross_model = spec.as_ref().is_some_and(|spec| {
+                self.cfg
+                    .profile
+                    .cross_model_review(&task_type_of(&spec.owns))
+            });
+            let mut fallback = false;
+            let mut orchestrator = self.orchestrator_agent();
+            if cross_model {
+                let candidates = self.cross_model_candidates(store, &run.agent, now)?;
+                if candidates.is_empty() {
+                    fallback = true;
+                    orchestrator = orchestrator.filter(|agent| agent.id != run.agent);
+                } else {
+                    orchestrator = candidates
+                        .into_iter()
+                        .filter(|agent| self.has_capacity(agent))
+                        .max_by_key(|agent| self.headroom.get(&agent.id).and_then(|(h, _)| *h));
+                    if orchestrator.is_none() {
+                        tracing_skip(store, task.id, "cross-model review waits for a free agent")?;
+                        continue;
+                    }
+                }
+            }
+            let orchestrator = match orchestrator {
+                Some(agent)
+                    if store.rate_limit(&agent.id, now)?.is_some() || !self.has_capacity(agent) =>
+                {
                     if spec.is_some() {
                         tracing_skip(store, task.id, "review waits for the orchestrator")?;
                         continue;
                     }
                     None
                 }
-                other => other,
+                other => other.cloned(),
             };
+            if fallback {
+                store.add_event(
+                    "review",
+                    Some(task.id),
+                    orchestrator.as_ref().map(|agent| &agent.id),
+                    "cross-model review unavailable: no logged-in agent with a different provider",
+                )?;
+            }
+            if spec.is_some() && orchestrator.is_none() {
+                self.verified(
+                    store,
+                    task.id,
+                    Verified::Hold(
+                        "no eligible orchestrator is available to review this subtask".into(),
+                    ),
+                    report,
+                )?;
+                report.finished.push(task.id);
+                continue;
+            }
             // A result the person accepted is not stopped by the safety net again.
             let accepted = store
                 .events_for_task(task.id)?
@@ -1256,9 +1368,15 @@ impl Runner {
                     None,
                     "approved: no checks, and no orchestrator to review",
                 )?;
+                store.finish_worker_attempt(task.id, RunOutcome::Passed)?;
                 self.approved.insert(task.id, None);
                 report.approved.push(task.id);
                 continue;
+            }
+            let reviewer_id = reviewer.as_ref().map(|agent| agent.id.clone());
+            if let Some(agent) = &reviewer_id {
+                let running = self.running.entry(agent.clone()).or_default();
+                *running = running.saturating_add(1);
             }
             self.active.insert(task.id);
             let id = task.id;
@@ -1274,7 +1392,11 @@ impl Runner {
             };
             self.verifications.spawn(async move {
                 let result = verify(job).await;
-                Done::Verify { task: id, result }
+                Done::Verify {
+                    task: id,
+                    reviewer: reviewer_id,
+                    result,
+                }
             });
         }
         Ok(())
@@ -1579,7 +1701,7 @@ async fn verify(job: VerifyJob) -> Verified {
     let head = rev_parse(&worktree, "HEAD").await.ok();
     let checks_summary = match report.status {
         GateStatus::Passed => format!("{} check(s) passed", report.checks.len()),
-        GateStatus::Cancelled => return Verified::Error("cancelled during checks".into()),
+        GateStatus::Cancelled => return Verified::Cancelled,
         GateStatus::Failed => {
             let (why, output) = check_failure(&report);
             return rejected_check(why, output);
@@ -1595,13 +1717,16 @@ async fn verify(job: VerifyJob) -> Verified {
         Ok(diff) => diff,
         Err(err) => return Verified::Error(format!("diff for review: {err}")),
     };
-    let o = cli(&agent, &cfg, &orchestrator_checkouts, task, cancel);
+    let o = cli(&agent, &cfg, &orchestrator_checkouts, task, cancel.clone());
     let input = ReviewInput {
         acceptance: &acceptance,
         diff: &diff,
         checks_summary: &checks_summary,
     };
     let outcome = review::review(&o, &input, None).await;
+    if cancel.is_cancelled() {
+        return Verified::Cancelled;
+    }
     if o.had_success()
         && let Err(err) =
             Store::open(&cfg.db).and_then(|store| store.reset_rate_limit_streak(&agent.id))
@@ -1631,7 +1756,11 @@ async fn verify(job: VerifyJob) -> Verified {
                     .map(|r| format!("- {r}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                Verified::Rejected { why, feedback }
+                Verified::Rejected {
+                    why,
+                    feedback,
+                    outcome: RunOutcome::Rejected,
+                }
             }
         },
         Err(ReviewError::Orchestrator(OrchestratorError::RateLimited { reset_at })) => {
@@ -1666,7 +1795,11 @@ fn rejected_check(why: String, output: String) -> Verified {
     } else {
         format!("{why}\n\n{output}")
     };
-    Verified::Rejected { why, feedback }
+    Verified::Rejected {
+        why,
+        feedback,
+        outcome: RunOutcome::FailedChecks,
+    }
 }
 
 /// Retries charged to `task`, including across restarts.

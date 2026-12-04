@@ -67,6 +67,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "usage_windows",
         sql: include_str!("../migrations/0009_usage_windows.sql"),
     },
+    Migration {
+        version: 10,
+        name: "run_attempts",
+        sql: include_str!("../migrations/0010_run_attempts.sql"),
+    },
 ];
 
 /// Schema version this build writes.
@@ -235,8 +240,8 @@ mod tests {
     #[test]
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
-        assert_eq!(latest_version(), 8);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("usage_windows"));
+        assert_eq!(latest_version(), 10);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("run_attempts"));
     }
 
     #[test]
@@ -264,7 +269,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9]);
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9, 10]);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         assert_eq!(
             store.task_triage(task.id).unwrap(),
@@ -323,9 +328,9 @@ mod tests {
 
         assert_eq!(
             migrate(&mut store.conn, MIGRATIONS, 2).unwrap(),
-            [5, 6, 7, 8]
+            [5, 6, 7, 8, 9, 10]
         );
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 10);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         let worker = store.agent(&agent).unwrap().unwrap();
         assert_eq!(worker.provider, ProviderKind::Codex);
@@ -337,6 +342,63 @@ mod tests {
         };
         store.record_usage(task.id, &agent, &usage).unwrap();
         assert_eq!(store.usage_for_task(task.id).unwrap(), [usage]);
+    }
+
+    #[test]
+    fn attempt_migration_keeps_v9_data() {
+        use crate::{NewAgent, Store, UsageRecord};
+        use swarm_core::{AgentId, EffortTier, ProviderKind, Timestamp};
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::configure(&conn).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..9], 1).unwrap();
+        let mut store = Store { conn };
+        let agent = AgentId::new("worker").unwrap();
+        store
+            .add_agent(NewAgent::new(agent.clone(), ProviderKind::Codex))
+            .unwrap();
+        let task = store.add_task("existing task").unwrap();
+        let usage = UsageRecord {
+            input_tokens: Some(23),
+            ..UsageRecord::default()
+        };
+        store.conn.execute(
+            "INSERT INTO run_usage (task_id, agent_id, recorded_at_ms, input_tokens, effort_tier)
+             VALUES (1, 'worker', 10, 23, 'heavy')",
+            [],
+        ).unwrap();
+        let event = store
+            .add_event("finished", Some(task.id), Some(&agent), "ok")
+            .unwrap();
+        // v9 represented a live pause on the agents row.
+        store.conn.execute(
+            "UPDATE agents SET updated_at_ms = 11, rate_limited_until_ms = 20, rate_limit_streak = 1",
+            [],
+        ).unwrap();
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [10]);
+        assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
+        assert_eq!(store.usage_for_task(task.id).unwrap(), [usage]);
+        assert_eq!(
+            store.runs_for_task(task.id).unwrap()[0].tier,
+            Some(EffortTier::Heavy)
+        );
+        assert_eq!(store.events_for_task(task.id).unwrap(), [event]);
+        assert!(store.attempts_for_task(task.id).unwrap().is_empty());
+        assert_eq!(
+            store
+                .rate_limit(&agent, Timestamp(15))
+                .unwrap()
+                .unwrap()
+                .until,
+            Timestamp(20)
+        );
+        store.expire_rate_limits(Timestamp(21)).unwrap();
+        assert_eq!(
+            store
+                .rate_limit_pauses(&agent, Timestamp(0), Timestamp(30))
+                .unwrap(),
+            [(Timestamp(11), Timestamp(20))]
+        );
     }
 
     #[test]
@@ -365,11 +427,19 @@ mod tests {
             cost_usd_micros: Some(100),
             ..UsageRecord::default()
         };
-        store.record_usage(task.id, &agent, &usage).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO run_usage (task_id, agent_id, recorded_at_ms, input_tokens,
+                                    output_tokens, cost_usd_micros)
+             VALUES (1, 'worker', 10, 9, 1, 100)",
+                [],
+            )
+            .unwrap();
         assert_eq!(store.schema_version().unwrap(), 7);
 
-        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9]);
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9, 10]);
+        assert_eq!(store.schema_version().unwrap(), 10);
         let worker = store.agent(&agent).unwrap().unwrap();
         assert_eq!(worker.provider, ProviderKind::Claude);
         assert_eq!(store.usage_for_task(task.id).unwrap(), [usage]);
