@@ -28,8 +28,9 @@ pub use dispatch::{
 };
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use orchestrator::{
-    Answer, CliOrchestrator, Orchestrator, OrchestratorError, PLAN_PREFIX, PlanOutcome,
-    QUICK_PREFIX, Triage, TriageDecision, TriageSource, override_of, parse_triage_word,
+    Answer, CliOrchestrator, HEAVY_PREFIX, LIGHT_PREFIX, Orchestrator, OrchestratorError,
+    Overrides, PLAN_PREFIX, PlanOutcome, QUICK_PREFIX, Triage, TriageDecision, TriageSource,
+    override_of, overrides_of, parse_triage_word,
 };
 pub use ownership::{OwnershipError, StrayPath, StrayReason, hold_reason, stray_paths};
 pub use prompts::{

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use swarm_core::{AgentId, Plan, PlanError, SessionId, TaskId, Timestamp, parse_plan};
+use swarm_core::{AgentId, EffortTier, Plan, PlanError, SessionId, TaskId, Timestamp, parse_plan};
 use swarm_git::{DetachedWorktree, GitError, Worktrees, changed_paths, committed_changed_paths};
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{Provider, ProviderError, RunRequest, RunStatus};
@@ -26,6 +26,21 @@ use crate::prompts::{PlanInput, PromptError, TriageInput, render_plan, render_tr
 pub const QUICK_PREFIX: &str = "!quick";
 /// Prefix that forces a task to be planned.
 pub const PLAN_PREFIX: &str = "!plan";
+/// Prefix that forces a task to run at the light effort tier.
+pub const LIGHT_PREFIX: &str = "!light";
+/// Prefix that forces a task to run at the heavy effort tier.
+pub const HEAVY_PREFIX: &str = "!heavy";
+
+/// User override prefixes parsed from the start of a task prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overrides<'a> {
+    /// Forced triage (`!quick` or `!plan`), if present.
+    pub triage: Option<Triage>,
+    /// Forced effort tier (`!light` or `!heavy`), if present.
+    pub tier: Option<EffortTier>,
+    /// The remaining task text after the parsed prefixes (trimmed).
+    pub rest: &'a str,
+}
 
 /// How a task will be handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,23 +139,68 @@ pub struct PlanOutcome {
     pub attempts: u32,
 }
 
-/// `!quick` / `!plan` at the very start (case-insensitive, then whitespace or the end).
-/// Returns the forced triage and the task without the prefix.
-pub fn override_of(task: &str) -> Option<(Triage, &str)> {
-    let trimmed = task.trim_start();
-    for (prefix, triage) in [(QUICK_PREFIX, Triage::Simple), (PLAN_PREFIX, Triage::Multi)] {
-        let Some(head) = trimmed.get(..prefix.len()) else {
-            continue;
-        };
-        if !head.eq_ignore_ascii_case(prefix) {
-            continue;
-        }
-        let rest = trimmed.get(prefix.len()..).unwrap_or_default();
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            return Some((triage, rest.trim()));
+fn strip_prefix_word<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let after = input.get(prefix.len()..)?;
+    if after.is_empty() || after.starts_with(char::is_whitespace) {
+        Some(after.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Parse zero or one triage prefix (`!quick` / `!plan`) and zero or one effort-tier prefix
+/// (`!light` / `!heavy`) from the start of `task`, in either order, case-insensitive.
+///
+/// Each prefix must be followed by whitespace or the end of the string. A repeated or conflicting
+/// prefix stops parsing at that word and leaves it in `rest`.
+pub fn overrides_of(task: &str) -> Overrides<'_> {
+    let mut triage = None;
+    let mut tier = None;
+    let mut rest = task.trim();
+
+    loop {
+        if let Some(after) = strip_prefix_word(rest, QUICK_PREFIX) {
+            if triage.is_some() {
+                break;
+            }
+            triage = Some(Triage::Simple);
+            rest = after;
+        } else if let Some(after) = strip_prefix_word(rest, PLAN_PREFIX) {
+            if triage.is_some() {
+                break;
+            }
+            triage = Some(Triage::Multi);
+            rest = after;
+        } else if let Some(after) = strip_prefix_word(rest, LIGHT_PREFIX) {
+            if tier.is_some() {
+                break;
+            }
+            tier = Some(EffortTier::Light);
+            rest = after;
+        } else if let Some(after) = strip_prefix_word(rest, HEAVY_PREFIX) {
+            if tier.is_some() {
+                break;
+            }
+            tier = Some(EffortTier::Heavy);
+            rest = after;
+        } else {
+            break;
         }
     }
-    None
+
+    Overrides { triage, tier, rest }
+}
+
+/// `!quick` / `!plan` at the very start (case-insensitive, then whitespace or the end),
+/// optionally combined with `!light` / `!heavy`. Returns the forced triage and the task without
+/// any parsed override prefixes.
+pub fn override_of(task: &str) -> Option<(Triage, &str)> {
+    let parsed = overrides_of(task);
+    parsed.triage.map(|triage| (triage, parsed.rest))
 }
 
 /// The triage word, if the whole answer is exactly `simple` or `multi` (case, surrounding
@@ -725,6 +785,79 @@ mod tests {
         assert_eq!(override_of("fix !quick"), None);
         assert_eq!(override_of("!pl"), None);
         assert_eq!(override_of("!é"), None);
+        assert_eq!(override_of("!light fix x"), None);
+        assert_eq!(
+            override_of("!heavy !plan add y"),
+            Some((Triage::Multi, "add y"))
+        );
+    }
+
+    #[test]
+    fn overrides_of_parses_triage_and_tier_in_either_order() {
+        assert_eq!(
+            overrides_of("!light fix x"),
+            Overrides {
+                triage: None,
+                tier: Some(EffortTier::Light),
+                rest: "fix x",
+            }
+        );
+        assert_eq!(
+            overrides_of("!heavy !plan add y"),
+            Overrides {
+                triage: Some(Triage::Multi),
+                tier: Some(EffortTier::Heavy),
+                rest: "add y",
+            }
+        );
+        assert_eq!(
+            overrides_of("!PLAN   !Heavy add y"),
+            Overrides {
+                triage: Some(Triage::Multi),
+                tier: Some(EffortTier::Heavy),
+                rest: "add y",
+            }
+        );
+        assert_eq!(
+            overrides_of("!quick !plan x"),
+            Overrides {
+                triage: Some(Triage::Simple),
+                tier: None,
+                rest: "!plan x",
+            }
+        );
+        assert_eq!(
+            overrides_of("!light !heavy x"),
+            Overrides {
+                triage: None,
+                tier: Some(EffortTier::Light),
+                rest: "!heavy x",
+            }
+        );
+        assert_eq!(
+            overrides_of("!lightweight x"),
+            Overrides {
+                triage: None,
+                tier: None,
+                rest: "!lightweight x",
+            }
+        );
+        assert_eq!(
+            overrides_of(""),
+            Overrides {
+                triage: None,
+                tier: None,
+                rest: "",
+            }
+        );
+        assert_eq!(
+            overrides_of("!heavy"),
+            Overrides {
+                triage: None,
+                tier: Some(EffortTier::Heavy),
+                rest: "",
+            }
+        );
     }
 
     #[test]

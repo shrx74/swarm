@@ -14,6 +14,7 @@ pub mod cursor;
 pub mod driver;
 pub mod event;
 pub mod provider;
+pub mod tiers;
 
 pub use antigravity::AntigravityProvider;
 pub use claude::ClaudeProvider;
@@ -24,6 +25,7 @@ pub use event::{AgentEvent, RunStatus, Usage};
 pub use provider::{
     EventParser, Invocation, LoginIsolation, LoginStatus, Provider, RunFile, RunRequest,
 };
+pub use tiers::{tier_args, tier_args_for};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 2;
