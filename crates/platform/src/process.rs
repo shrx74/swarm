@@ -95,6 +95,8 @@ pub struct ProcessSpec {
     pub timeout: Duration,
     /// Output caps.
     pub output_limit: OutputLimit,
+    /// Split stdout at NUL bytes and preserve embedded line endings.
+    pub nul_delimited_stdout: bool,
 }
 
 impl ProcessSpec {
@@ -109,6 +111,7 @@ impl ProcessSpec {
             stdin: StdinSource::Closed,
             timeout,
             output_limit: OutputLimit::default(),
+            nul_delimited_stdout: false,
         }
     }
 
@@ -296,6 +299,11 @@ pub async fn run(
         readers.push(tokio::spawn(pump(
             out,
             Stream::Stdout,
+            if spec.nul_delimited_stdout {
+                b'\0'
+            } else {
+                b'\n'
+            },
             max_line,
             Arc::clone(&budget),
             lines.clone(),
@@ -305,6 +313,7 @@ pub async fn run(
         readers.push(tokio::spawn(pump(
             err,
             Stream::Stderr,
+            b'\n',
             max_line,
             Arc::clone(&budget),
             lines.clone(),
@@ -532,6 +541,7 @@ impl Budget {
 async fn pump<R: AsyncRead + Unpin>(
     pipe: R,
     stream: Stream,
+    delimiter: u8,
     max_line: usize,
     budget: Arc<Budget>,
     lines: mpsc::Sender<OutputLine>,
@@ -541,17 +551,22 @@ async fn pump<R: AsyncRead + Unpin>(
     let mut receiver_open = true;
     loop {
         buf.clear();
-        let truncated = match read_line_capped(&mut reader, &mut buf, max_line).await {
+        let truncated = match read_record_capped(&mut reader, &mut buf, max_line, delimiter).await {
             Ok(Some(truncated)) => truncated,
             Ok(None) | Err(_) => break,
         };
-        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let len = buf.len().saturating_add(usize::from(delimiter == b'\0'));
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
         if !budget.take(len) || !receiver_open {
             continue; // keep draining so the child never blocks on a full pipe
         }
         let line = OutputLine {
             stream,
-            text: decode_line(&buf),
+            text: if delimiter == b'\n' {
+                decode_line(&buf)
+            } else {
+                String::from_utf8_lossy(&buf).into_owned()
+            },
             truncated,
         };
         if lines.send(line).await.is_err() {
@@ -560,13 +575,14 @@ async fn pump<R: AsyncRead + Unpin>(
     }
 }
 
-/// Read one line (up to `\n`) into `buf`, keeping at most `max` bytes. Returns `None` at end of
-/// input, otherwise whether the line was cut. The rest of an over-long line is skipped without
+/// Read one delimited record into `buf`, keeping at most `max` bytes. Returns `None` at end of
+/// input, otherwise whether the record was cut. The rest of an over-long record is skipped without
 /// being stored, so memory stays bounded.
-pub(crate) async fn read_line_capped<R: AsyncBufRead + Unpin>(
+async fn read_record_capped<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max: usize,
+    delimiter: u8,
 ) -> std::io::Result<Option<bool>> {
     let mut truncated = false;
     let mut saw_any = false;
@@ -576,15 +592,15 @@ pub(crate) async fn read_line_capped<R: AsyncBufRead + Unpin>(
             return Ok(if saw_any { Some(truncated) } else { None });
         }
         saw_any = true;
-        let newline = available.iter().position(|&b| b == b'\n');
-        let chunk_len = newline.unwrap_or(available.len());
+        let end = available.iter().position(|&b| b == delimiter);
+        let chunk_len = end.unwrap_or(available.len());
         let chunk = available.get(..chunk_len).unwrap_or_default();
         let room = max.saturating_sub(buf.len());
         if chunk.len() > room {
             truncated = true;
         }
         buf.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
-        match newline {
+        match end {
             Some(i) => {
                 reader.consume(i.saturating_add(1));
                 return Ok(Some(truncated));
@@ -607,7 +623,10 @@ mod tests {
         let mut reader = BufReader::with_capacity(4, input);
         let mut out = Vec::new();
         let mut buf = Vec::new();
-        while let Some(t) = read_line_capped(&mut reader, &mut buf, max).await.unwrap() {
+        while let Some(t) = read_record_capped(&mut reader, &mut buf, max, b'\n')
+            .await
+            .unwrap()
+        {
             out.push((decode_line(&buf), t));
             buf.clear();
         }

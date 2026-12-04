@@ -11,12 +11,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use swarm_core::{AgentId, TaskId, TaskState};
-use swarm_engine::{IdleAgent, MergeError, MergeQueue, ProjectProfile, dispatch_one};
+use swarm_engine::{
+    ConflictWarning, ConflictWatch, IdleAgent, MergeError, MergeQueue, ProjectProfile,
+    dispatch_one, scan,
+};
 use swarm_git::{Worktree, Worktrees};
 use swarm_platform::process::{self, ProcessSpec, Stream};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
-use swarm_store::Store;
+use swarm_store::{Store, TaskRun};
 use swarm_testkit::FakeProvider;
 use tokio_util::sync::CancellationToken;
 
@@ -138,6 +141,116 @@ fn kinds(store: &Store, task: TaskId) -> Vec<String> {
         .into_iter()
         .map(|e| e.kind)
         .collect()
+}
+
+fn running_task(store: &mut Store, repo: &Path, branch: &str) -> TaskId {
+    let task = store.add_task(branch).unwrap().id;
+    store.transition_task(task, TaskState::Running).unwrap();
+    store
+        .set_task_run(&TaskRun {
+            task,
+            agent: AgentId::new("fake-1").unwrap(),
+            worktree: repo.to_owned(),
+            branch: branch.into(),
+            session_id: None,
+        })
+        .unwrap();
+    task
+}
+
+#[tokio::test]
+async fn scans_the_target_and_each_active_pair_and_skips_deleted_branches() {
+    let tmp = Temp::new("preview");
+    let repo = game_repo(&tmp).await;
+    let mut setup = reviewed_task(&tmp, &repo, "README=reviewed change").await;
+    git(&repo, &["branch", "deleted", &setup.worktree.branch]).await;
+    running_task(&mut setup.store, &repo, "deleted");
+    git(&repo, &["tag", "deleted", &setup.worktree.branch]).await;
+    git(&repo, &["branch", "-D", "deleted"]).await;
+
+    commit_on_main(&repo, "README", "main change\n").await;
+    git(&repo, &["branch", "running"]).await;
+    let running = running_task(&mut setup.store, &repo, "running");
+    let unassigned = setup.store.add_task("no worktree yet").unwrap().id;
+    setup
+        .store
+        .transition_task(unassigned, TaskState::Running)
+        .unwrap();
+    let finished = running_task(&mut setup.store, &repo, "running");
+    setup
+        .store
+        .transition_task(
+            finished,
+            TaskState::Failed {
+                reason: "stopped".into(),
+            },
+        )
+        .unwrap();
+
+    let against_target = ConflictWarning {
+        a: setup.task,
+        b: None,
+        paths: vec!["README".into()],
+    };
+    let pair = ConflictWarning {
+        b: Some(running),
+        ..against_target.clone()
+    };
+    assert_eq!(
+        scan(&setup.store, &repo, "main").await.unwrap(),
+        vec![against_target, pair]
+    );
+}
+
+#[test]
+fn conflict_watch_records_each_warning_once_and_clears_it_once() {
+    let store = Store::open_in_memory().unwrap();
+    let a = store.add_task("first").unwrap().id;
+    let b = store.add_task("second").unwrap().id;
+    let target = ConflictWarning {
+        a,
+        b: None,
+        paths: vec!["README".into()],
+    };
+    let pair = ConflictWarning {
+        b: Some(b),
+        paths: vec!["other.luau".into()],
+        ..target.clone()
+    };
+    let mut watch = ConflictWatch::new();
+    watch
+        .record(&store, &[target.clone(), pair.clone(), target.clone()])
+        .unwrap();
+    watch
+        .record(&store, &[pair.clone(), target.clone()])
+        .unwrap();
+    watch.record(&store, std::slice::from_ref(&pair)).unwrap();
+    watch.record(&store, &[pair, target]).unwrap();
+    watch.record(&store, &[]).unwrap();
+    watch.record(&store, &[]).unwrap();
+
+    let events = store.events_for_task(a).unwrap();
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "conflict_warning",
+            "conflict_warning",
+            "conflict_cleared",
+            "conflict_warning",
+            "conflict_cleared",
+            "conflict_cleared",
+        ]
+    );
+    assert_eq!(
+        events[0].message,
+        format!("{a} conflicts with target branch in: README")
+    );
+    assert_eq!(
+        events[1].message,
+        format!("{a} and {b} conflict in: other.luau")
+    );
+    assert_eq!(events[2].message, format!("Cleared: {}", events[0].message));
 }
 
 #[tokio::test]
