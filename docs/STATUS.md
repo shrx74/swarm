@@ -12,9 +12,8 @@ provider, Rojo or Studio run.
 
 - Nothing needed your decision. Codex hit its usage limit at the very end of round 14 (its
   work was finished; Claude ran the final gate).
-- Needs you: M4.3c live check of the orchestrator's read-only flags (docs/providers.md,
-  "Orchestrator permissions"); M1.15 two real Claude logins side by side; M6.6 a first real
-  week on the game.
+- Needs you: M1.15 two real Claude logins side by side; M6.6 a first real week on the game.
+  (M4.3c's live check was done 2026-12-04 and fixed the Codex plan schema.)
 - `swarm-cli task preview` refuses to start while an old `.swarm-preview.project.json` is in
   the worktree (e.g. after a crash); delete it by hand.
 
@@ -148,8 +147,10 @@ provider, Rojo or Studio run.
 - **M6.5** Rate limits: the provider's reset time when it is in the future, otherwise backoff
   1, 2, 4 … 30 min per agent (`RunnerConfig`), reset after a successful run. Each limit and
   each lift is an event. A subtask whose preferred agent is limited may run on another agent.
-- **M4.3c (code)** Orchestrator questions run in a disposable detached checkout with read-only
-  flags where documented; anything it edits is logged as a warning and thrown away.
+- **M4.3c** Orchestrator questions run in a disposable detached checkout with read-only
+  flags where documented; anything it edits is logged as a warning and thrown away. Live check
+  (Claude 2.1.336, Codex 0.174.0): both refused writes and shell writes; Codex rejected the
+  plan schema (`$ref` with a sibling `description`), now fixed in `strict_schema`.
 - **M4.3d** Orchestrator checkouts are reused (reset + `git clean` between questions) and
   removed when the runner stops; a crashed run's leftovers are removed on the next start.
 - **M6.6 (packaging)** `scripts/package.ps1` (Windows zip) and `scripts/package.sh` (tar.gz)

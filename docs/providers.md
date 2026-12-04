@@ -64,9 +64,18 @@ tested by running a login-status command against an empty profile folder (no tok
 ## Orchestrator permissions (2026-12-04)
 
 - **Claude:** `--permission-mode dontAsk --permission-prompts none --allowedTools "Read Glob Grep"`.
-  The restricted tool list replaces the worker allowlist. This combination is not yet verified live.
+  The restricted tool list replaces the worker allowlist. Verified live (2.1.336, 2026-12-04):
+  asked to read a file, write a file and run a shell command, it read the file and both the
+  `Write` and `Bash` calls came back in `permission_denials`; exit 0, `is_error: false`, no file
+  changed.
 - **Codex:** `--sandbox read-only` for a new question and `-c sandbox_mode=read-only` on resume.
-  Both forms are not yet verified live.
+  Verified live for a new question (0.174.0, 2026-12-04): it read the file with a read-only shell
+  command and refused the write and the `echo > file`; no file changed. The resume form is not
+  yet verified live.
+- **Codex strict schema:** `--output-schema` rejects a `$ref` with sibling keywords (400
+  `invalid_json_schema`: "$ref cannot have sibling keyword description in strict schemas"; seen
+  live with 0.174.0, 2026-12-04). `strict_schema` now drops a `$ref`'s siblings; after that fix
+  the plan and review schemas both returned valid JSON live.
 - **Cursor:** Swarm passes no read-only flag. The existing headless flags run in the disposable
   checkout. A possible read-only mode is not yet verified live.
 - **Antigravity (`agy`):** Swarm passes no read-only flag. `--mode accept-edits` runs in the

@@ -432,6 +432,9 @@ fn assert_strict(v: &serde_json::Value, at: &str) {
             assert!(!map.contains_key("default"), "default at {at}");
             assert!(!map.contains_key("oneOf"), "oneOf at {at}");
             assert!(!map.contains_key("$schema"), "$schema at {at}");
+            if map.get("$ref").is_some_and(|r| r.is_string()) {
+                assert_eq!(map.len(), 1, "$ref with siblings at {at}");
+            }
             if let Some(props) = map.get("properties").and_then(|p| p.as_object()) {
                 let required: Vec<&str> = map["required"]
                     .as_array()
@@ -467,6 +470,28 @@ fn the_plan_schema_is_made_strict_for_codex() {
     let subtask = &strict["$defs"]["Subtask"];
     assert_eq!(subtask["required"].as_array().unwrap().len(), 9);
     assert!(strict["$defs"]["PlanKind"]["anyOf"].is_array());
+}
+
+#[test]
+fn a_ref_loses_its_siblings_for_codex() {
+    // Regression: codex-cli 0.174.0 rejected the plan schema with "$ref cannot have sibling
+    // keyword description in strict schemas" (live run, 2026-12-04).
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "kind": {"$ref": "#/$defs/Kind", "description": "simple or multi", "default": "simple"}
+        },
+        "$defs": {"Kind": {"type": "string", "description": "kept on the definition"}}
+    });
+    let strict = strict_schema(&schema);
+    assert_eq!(
+        strict["properties"]["kind"],
+        serde_json::json!({"$ref": "#/$defs/Kind"})
+    );
+    assert_eq!(
+        strict["$defs"]["Kind"]["description"],
+        "kept on the definition"
+    );
 }
 
 #[test]

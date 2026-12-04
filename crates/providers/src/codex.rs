@@ -37,13 +37,20 @@ pub const SCHEMA_PLACEHOLDER: &str = "{swarm:output-schema}";
 
 /// Rewrite a JSON schema into the subset Codex's `--output-schema` (strict structured output)
 /// accepts: every object lists all its properties as required and forbids extra ones, `oneOf`
-/// becomes `anyOf`, and `default` / `$schema` are dropped. A property that was optional keeps
+/// becomes `anyOf`, `default` / `$schema` are dropped, and a `$ref` loses its sibling keywords
+/// (strict mode rejects `$ref` next to `description`; seen live with codex-cli 0.174.0,
+/// 2026-12-04). A property that was optional keeps
 /// its type, so the model sends an empty list or `null` where it used to leave it out; Swarm's
 /// plan parser accepts both.
 pub fn strict_schema(schema: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match schema {
         Value::Object(map) => {
+            if let Some(reference) = map.get("$ref").filter(|r| r.is_string()) {
+                let mut out = serde_json::Map::with_capacity(1);
+                out.insert("$ref".to_owned(), reference.clone());
+                return Value::Object(out);
+            }
             let mut out = serde_json::Map::with_capacity(map.len());
             for (key, value) in map {
                 match key.as_str() {
