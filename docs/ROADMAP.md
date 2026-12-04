@@ -213,8 +213,10 @@ M6.6. Provider and tool flags below are unverified until checked with `--help` a
 - [ ] M12.4 Follow-ups found in rounds 15–17 (added 2026-12-04):
   `recent_task_usage` fills `tier` from the run's effort tier (still `None`); the MSI never
   deletes data or profiles on uninstall (M7.2 asked for "ask first" — decide whether to add a
-  prompt); M7.5 has no self-update (dist's updater is off); `orchestrator_worktree_*` runner
-  tests can time out under full parallel load
+  prompt); M7.5 has no self-update (dist's updater is off); timing flakes under load:
+  `orchestrator_worktree_*` runner tests, `checks::cancels_a_running_check_and_keeps_its_output`
+  and `preview::serves_a_custom_project_and_cleans_up_when_cancelled` (fixed start-up timeouts on
+  slow CI runners)
 
 ## M13 — Cloud CI and assets (experimental)
 - [ ] M13.1 Open Cloud Luau Execution tests in GitHub Actions for the game repo (test place, API
