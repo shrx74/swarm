@@ -182,11 +182,14 @@ fn is_port_free(port: u16) -> bool {
 ///
 /// `project_file` must be a plain relative path inside `worktree`; absolute paths and any `..`
 /// component are rejected.
+///
+/// Returns `(path, removed_stale)`. When a leftover preview file already exists it is removed
+/// first (`removed_stale = true`) so a crashed earlier run does not block a new preview.
 pub fn write_preview_project(
     worktree: &Path,
     project_file: &str,
     port: u16,
-) -> Result<PathBuf, PreviewError> {
+) -> Result<(PathBuf, bool), PreviewError> {
     let rel = validate_project_file(project_file)?;
     let source_path = worktree.join(rel);
     let raw =
@@ -224,6 +227,10 @@ pub fn write_preview_project(
         worktree.to_path_buf()
     };
     let dest_path = dest_dir.join(PREVIEW_PROJECT_FILE);
+    let removed_stale = dest_path.exists();
+    if removed_stale {
+        remove_preview_project(&dest_path)?;
+    }
     let mut rendered =
         serde_json::to_string_pretty(&value).map_err(|source| PreviewError::WriteProject {
             path: dest_path.clone(),
@@ -243,7 +250,7 @@ pub fn write_preview_project(
             source,
         });
     }
-    Ok(dest_path)
+    Ok((dest_path, removed_stale))
 }
 
 fn validate_project_file(project_file: &str) -> Result<&Path, PreviewError> {
@@ -328,7 +335,23 @@ pub fn remove_preview_project(path: &Path) -> Result<(), PreviewError> {
     }
 }
 
+/// Store / event-log message when a leftover preview project file is cleared (M6.7.2).
+pub const STALE_PREVIEW_REMOVED: &str = "removed a leftover preview file from an earlier run";
+
+/// A preview server plus whether a stale project file had to be cleared first.
+#[derive(Debug)]
+pub struct StartedPreview {
+    /// Running Rojo (or stand-in) process.
+    pub server: PreviewServer,
+    /// `true` when an existing `.swarm-preview.project.json` was removed before start.
+    pub removed_stale: bool,
+}
+
 /// Allocate a port, write the preview project, and start the server.
+///
+/// If `.swarm-preview.project.json` already exists (leftover from a crashed run) it is removed
+/// and [`StartedPreview::removed_stale`] is set so the caller can log a warning. Callers that
+/// already have a preview running for `task` must refuse before calling this.
 ///
 /// On failure the port is released. Requires an active Tokio runtime
 /// ([`PreviewServer::start_project`]).
@@ -338,10 +361,13 @@ pub fn start_managed(
     worktree: &Path,
     project_file: &str,
     rojo: &str,
-) -> Result<PreviewServer, PreviewError> {
+) -> Result<StartedPreview, PreviewError> {
     let port = pool.allocate(task)?;
     match PreviewServer::start_project(worktree, project_file, port, rojo) {
-        Ok(server) => Ok(server),
+        Ok((server, removed_stale)) => Ok(StartedPreview {
+            server,
+            removed_stale,
+        }),
         Err(err) => {
             pool.release(task);
             Err(err)
@@ -384,20 +410,22 @@ impl PreviewServer {
     ///
     /// `rojo` is the executable name or path (usually `"rojo"`). If blank, the default program
     /// from [`serve_command`] is used.
-    pub fn start(worktree: &Path, port: u16, rojo: &str) -> Result<Self, PreviewError> {
+    pub fn start(worktree: &Path, port: u16, rojo: &str) -> Result<(Self, bool), PreviewError> {
         Self::start_project(worktree, DEFAULT_PROJECT_FILE, port, rojo)
     }
 
     /// Start Rojo with a preview copy of a worktree-relative project file.
     /// The caller removes the generated file after the server stops.
+    ///
+    /// The `bool` is `true` when a leftover `.swarm-preview.project.json` was removed first.
     pub fn start_project(
         worktree: &Path,
         project_file: &str,
         port: u16,
         rojo: &str,
-    ) -> Result<Self, PreviewError> {
+    ) -> Result<(Self, bool), PreviewError> {
         tokio::runtime::Handle::try_current().map_err(|_| PreviewError::NoRuntime)?;
-        let preview_file = write_preview_project(worktree, project_file, port)?;
+        let (preview_file, removed_stale) = write_preview_project(worktree, project_file, port)?;
         let (default_program, mut args) = serve_command(dunce::simplified(&preview_file));
         args.extend(["--address".to_owned(), Ipv4Addr::LOCALHOST.to_string()]);
         let program = if rojo.trim().is_empty() {
@@ -407,7 +435,7 @@ impl PreviewServer {
         };
         let mut server = Self::start_with(worktree, port, program, args)?;
         server.project_path = Some(preview_file);
-        Ok(server)
+        Ok((server, removed_stale))
     }
 
     /// Start an arbitrary program and argument list in `worktree` as a preview server on `port`.
@@ -534,7 +562,8 @@ mod tests {
 
     use super::{
         DEFAULT_PORT_END, DEFAULT_PORT_START, PREVIEW_PROJECT_FILE, PortPool, PreviewError,
-        PreviewServer, RECENT_OUTPUT_LIMIT, serve_command, write_preview_project,
+        PreviewServer, RECENT_OUTPUT_LIMIT, STALE_PREVIEW_REMOVED, serve_command,
+        write_preview_project,
     };
 
     struct TempDir {
@@ -690,9 +719,10 @@ mod tests {
 "#;
         std::fs::write(dir.path().join("default.project.json"), original).unwrap();
 
-        let preview_path =
+        let (preview_path, removed_stale) =
             write_preview_project(dir.path(), "default.project.json", 34875).unwrap();
         assert_eq!(preview_path, dir.path().join(PREVIEW_PROJECT_FILE));
+        assert!(!removed_stale);
 
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&preview_path).unwrap()).unwrap();
@@ -709,6 +739,31 @@ mod tests {
 
         let untouched = std::fs::read_to_string(dir.path().join("default.project.json")).unwrap();
         assert_eq!(untouched, original);
+    }
+
+    #[test]
+    fn write_preview_project_removes_a_leftover_file() {
+        let dir = TempDir::new("stale");
+        std::fs::write(
+            dir.path().join("default.project.json"),
+            r#"{"name":"demo","servePort":1,"tree":{}}"#,
+        )
+        .unwrap();
+        let leftover = dir.path().join(PREVIEW_PROJECT_FILE);
+        std::fs::write(&leftover, r#"{"name":"old","servePort":9,"tree":{}}"#).unwrap();
+
+        let (preview_path, removed_stale) =
+            write_preview_project(dir.path(), "default.project.json", 34875).unwrap();
+        assert!(removed_stale);
+        assert_eq!(preview_path, leftover);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&preview_path).unwrap()).unwrap();
+        assert_eq!(parsed["servePort"], serde_json::json!(34875));
+        assert_eq!(parsed["name"], "demo");
+        assert_eq!(
+            STALE_PREVIEW_REMOVED,
+            "removed a leftover preview file from an earlier run"
+        );
     }
 
     #[test]
@@ -883,7 +938,9 @@ mod tests {
         .unwrap();
 
         let fake = fake_agent();
-        let server = PreviewServer::start(dir.path(), 34878, &fake.to_string_lossy()).unwrap();
+        let (server, removed_stale) =
+            PreviewServer::start(dir.path(), 34878, &fake.to_string_lossy()).unwrap();
+        assert!(!removed_stale);
         assert_eq!(server.port(), 34878);
 
         tokio::time::timeout(Duration::from_secs(5), async {

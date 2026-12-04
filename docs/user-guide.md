@@ -33,7 +33,7 @@ Both share the same SQLite database and profile folders, stored in `%LOCALAPPDAT
 .\target\release\swarm-cli.exe --help
 ```
 
-Everything you can run from the desktop app has a CLI equivalent, and interactive agent login is currently done through `swarm-cli`.
+Everything you can run from the desktop app has a CLI equivalent. Interactive agent login can be started from the app or from `swarm-cli`.
 
 ## 2. Add agents and log them in
 
@@ -52,7 +52,13 @@ swarm-cli agent add antigravity agy-1
 
 Optional flags on `agent add`: `--name <NAME>`, `--cap <1-16>` (parallel runs on this login, default `1`; the app slider offers `1-8`), `--model <MODEL>`, and `--orchestrator`.
 
-Log each agent in from an interactive terminal (press `Ctrl+]` to abort):
+### Log in from the desktop app
+
+In the **Agents** panel, each logged-out agent has a **Log in** button (logged-in agents show **Log in again**). On Windows the app opens a new console window running `swarm-cli agent login <id>` with the same data folder as the app; when that window closes, Swarm re-checks login status and updates the panel. The button stays disabled while the window is open. Keep `swarm-cli` next to the Swarm executable so the app can find it; if it is missing (or you are not on Windows), the panel shows a clear message to run `swarm-cli agent login <id>` yourself.
+
+### Log in from the CLI
+
+You can also log each agent in from an interactive terminal (press `Ctrl+]` to abort):
 
 ```powershell
 swarm-cli agent login claude-1

@@ -1,6 +1,6 @@
 //! Agents side panel: list, add, remove, orchestrator, login status.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use swarm_core::ProviderKind;
 use swarm_engine::{AgentRow, Command, LOGIN_STATUS_CHECKING};
@@ -31,6 +31,10 @@ pub struct AgentsPanelState {
     pub confirm_remove: Option<String>,
     /// Last known login status per agent id.
     pub login_status: HashMap<String, String>,
+    /// Agents whose interactive login console is currently open.
+    pub login_window_open: HashSet<String>,
+    /// Last [`swarm_engine::Event::LoginWindow`] message per agent.
+    pub login_window_message: HashMap<String, String>,
 }
 
 impl Default for AgentsPanelState {
@@ -45,6 +49,8 @@ impl Default for AgentsPanelState {
             add_error: None,
             confirm_remove: None,
             login_status: HashMap::new(),
+            login_window_open: HashSet::new(),
+            login_window_message: HashMap::new(),
         }
     }
 }
@@ -55,9 +61,23 @@ impl AgentsPanelState {
         self.login_status.insert(id, status);
     }
 
+    /// Record a login-window lifecycle event from the engine.
+    pub fn set_login_window(&mut self, id: String, message: String) {
+        if message == "opened" {
+            self.login_window_open.insert(id.clone());
+        } else {
+            self.login_window_open.remove(&id);
+        }
+        self.login_window_message.insert(id, message);
+    }
+
     /// Drop cached status for agents that are no longer in the snapshot.
     pub fn prune_login_status(&mut self, agents: &[AgentRow]) {
         self.login_status
+            .retain(|id, _| agents.iter().any(|a| a.id == *id));
+        self.login_window_open
+            .retain(|id| agents.iter().any(|a| a.id == *id));
+        self.login_window_message
             .retain(|id, _| agents.iter().any(|a| a.id == *id));
         if let Some(pending) = self.confirm_remove.as_ref()
             && !agents.iter().any(|a| a.id == *pending)
@@ -65,6 +85,11 @@ impl AgentsPanelState {
             self.confirm_remove = None;
         }
     }
+}
+
+/// Whether the cached status string means the agent is logged in.
+pub fn status_is_logged_in(status: &str) -> bool {
+    status == "logged in"
 }
 
 /// Validated fields ready to send as [`Command::AddAgent`].
@@ -218,6 +243,8 @@ fn show_agent_row(
         .cloned()
         .unwrap_or_else(|| "not checked".into());
     let checking = status == LOGIN_STATUS_CHECKING;
+    let window_open = state.login_window_open.contains(&agent.id);
+    let logged_in = status_is_logged_in(&status);
     ui.horizontal(|ui| {
         ui.label(format!("login: {status}"));
         if ui
@@ -229,7 +256,19 @@ fn show_agent_row(
                 id: agent.id.clone(),
             });
         }
+        let login_label = if logged_in { "Log in again" } else { "Log in" };
+        if ui
+            .add_enabled(!window_open, egui::Button::new(login_label))
+            .clicked()
+        {
+            commands.push(Command::OpenLogin {
+                id: agent.id.clone(),
+            });
+        }
     });
+    if let Some(msg) = state.login_window_message.get(&agent.id) {
+        ui.weak(format!("login window: {msg}"));
+    }
     ui.weak(login_command(&agent.id));
 
     ui.horizontal(|ui| {
@@ -399,10 +438,12 @@ mod tests {
         let mut state = AgentsPanelState::default();
         state.set_login_status("a".into(), "logged in".into());
         state.set_login_status("b".into(), "logged out".into());
+        state.set_login_window("b".into(), "opened".into());
         state.confirm_remove = Some("b".into());
         state.prune_login_status(&[sample_agent("a", false)]);
         assert!(state.login_status.contains_key("a"));
         assert!(!state.login_status.contains_key("b"));
+        assert!(!state.login_window_open.contains("b"));
         assert!(state.confirm_remove.is_none());
     }
 
@@ -415,5 +456,20 @@ mod tests {
             state.login_status.get("a").map(String::as_str),
             Some(LOGIN_STATUS_CHECKING)
         );
+    }
+
+    #[test]
+    fn login_window_tracks_open_and_closed() {
+        let mut state = AgentsPanelState::default();
+        state.set_login_window("a".into(), "opened".into());
+        assert!(state.login_window_open.contains("a"));
+        state.set_login_window("a".into(), "closed".into());
+        assert!(!state.login_window_open.contains("a"));
+        assert_eq!(
+            state.login_window_message.get("a").map(String::as_str),
+            Some("closed")
+        );
+        assert!(status_is_logged_in("logged in"));
+        assert!(!status_is_logged_in("logged out"));
     }
 }

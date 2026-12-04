@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use swarm_cli::{Cli, preview};
 use swarm_core::{AgentId, ProviderKind, TaskId, TaskState};
-use swarm_engine::preview::{DEFAULT_PROJECT_FILE, PREVIEW_PROJECT_FILE};
+use swarm_engine::preview::{DEFAULT_PROJECT_FILE, PREVIEW_PROJECT_FILE, STALE_PREVIEW_REMOVED};
 use swarm_platform::process::{self, ProcessSpec, Stream};
 use swarm_platform::profiles::AppDirs;
 use swarm_store::{NewAgent, TaskRun};
@@ -234,4 +234,53 @@ async fn cli_reports_an_unexpected_exit_with_its_output_and_cleans_up() {
     let events = fixture.preview_events();
     assert!(events.first().unwrap().starts_with("serving on port "));
     assert_eq!(events.last().unwrap(), "stopped");
+}
+
+#[tokio::test]
+async fn removes_a_leftover_preview_file_and_continues() {
+    let mut fixture = Fixture::new("stale");
+    fixture.record_run();
+    std::fs::create_dir_all(&fixture.worktree).unwrap();
+    std::fs::write(
+        fixture.worktree.join(DEFAULT_PROJECT_FILE),
+        r#"{"name":"demo","tree":{},"fakeAgentSleepMs":60000}"#,
+    )
+    .unwrap();
+    let leftover = fixture.worktree.join(PREVIEW_PROJECT_FILE);
+    std::fs::write(&leftover, r#"{"name":"old","servePort":9,"tree":{}}"#).unwrap();
+
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    drop(occupied);
+    let opts = preview::PreviewOptions {
+        rojo: fake_rojo(),
+        project: DEFAULT_PROJECT_FILE.into(),
+        port: Some(port),
+    };
+    let cancel = CancellationToken::new();
+    let mut out = Vec::new();
+    let inspect = async {
+        while !leftover.exists() || TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let warnings: Vec<_> = fixture
+            .cli
+            .store
+            .events_for_task(fixture.id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "warning")
+            .map(|e| e.message)
+            .collect();
+        assert_eq!(warnings, [STALE_PREVIEW_REMOVED.to_owned()]);
+        cancel.cancel();
+    };
+    let serving = preview::run(&fixture.cli, fixture.id, &opts, cancel.clone(), &mut out);
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serving, inspect)
+    })
+    .await
+    .expect("stale preview did not start or stop in time");
+    result.unwrap();
+    assert!(!leftover.exists());
 }

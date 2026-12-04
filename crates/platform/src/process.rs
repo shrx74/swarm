@@ -260,6 +260,73 @@ pub enum ProcessError {
     },
 }
 
+/// Windows `CREATE_NEW_CONSOLE`: give the child its own visible console window.
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+/// A child started with [`spawn_console`]. Wait on a tokio worker — never the engine or UI thread.
+#[derive(Debug)]
+pub struct ConsoleChild {
+    child: std::process::Child,
+    program: PathBuf,
+}
+
+impl ConsoleChild {
+    /// OS process id of the direct child, when the OS reported one.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Block until the child exits. Prefer [`Self::wait_async`] from async code.
+    pub fn wait(mut self) -> Result<std::process::ExitStatus, ProcessError> {
+        self.child.wait().map_err(|source| ProcessError::Supervise {
+            program: self.program,
+            source,
+        })
+    }
+
+    /// Wait for the child on a blocking tokio worker so the caller stays free.
+    pub async fn wait_async(self) -> Result<std::process::ExitStatus, ProcessError> {
+        let program = self.program.clone();
+        tokio::task::spawn_blocking(move || self.wait())
+            .await
+            .map_err(|source| ProcessError::Supervise {
+                program,
+                source: std::io::Error::other(source.to_string()),
+            })?
+    }
+}
+
+/// Start `program` in a **new visible console window** (Windows `CREATE_NEW_CONSOLE`).
+///
+/// This is the one place Swarm builds a `std::process::Command` directly: interactive login
+/// needs a real console the person can type into, which the headless [`run`] path deliberately
+/// never creates. On non-Windows the child is started without a terminal emulator guess — callers
+/// that need a TTY on Unix should tell the user to run the CLI themselves.
+///
+/// Stdin/stdout/stderr stay connected to the new console (not piped). The returned handle is only
+/// for waiting on exit; kill-on-drop and job objects are intentionally not applied so the login
+/// window outlives Swarm if the person keeps it open.
+pub fn spawn_console(
+    program: impl Into<PathBuf>,
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+) -> Result<ConsoleChild, ProcessError> {
+    let program = program.into();
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    let child = cmd.spawn().map_err(|source| ProcessError::Spawn {
+        program: program.clone(),
+        source,
+    })?;
+    Ok(ConsoleChild { child, program })
+}
+
 /// Run `spec`, sending each output line to `lines` as it arrives, until the process tree ends,
 /// times out or `cancel` fires. A closed `lines` receiver is fine: output is then discarded.
 pub async fn run(
@@ -735,5 +802,17 @@ mod tests {
         assert!(!b.take(1)); // would fit in the 4 left, but the budget is closed
         assert!(b.capped());
         assert_eq!(b.dropped(), 2);
+    }
+
+    #[tokio::test]
+    async fn spawn_console_waits_for_a_short_lived_child() {
+        #[cfg(windows)]
+        let (program, args): (PathBuf, Vec<&str>) =
+            (PathBuf::from("cmd.exe"), vec!["/C", "exit", "0"]);
+        #[cfg(not(windows))]
+        let (program, args): (PathBuf, Vec<&str>) = (PathBuf::from("true"), vec![]);
+        let child = spawn_console(&program, args).expect("spawn_console");
+        let status = child.wait_async().await.expect("wait_async");
+        assert!(status.success(), "{status}");
     }
 }
