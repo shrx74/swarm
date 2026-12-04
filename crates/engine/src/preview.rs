@@ -5,12 +5,21 @@
 //! assigns a dedicated localhost port, writes a temporary `.swarm-preview.project.json` with
 //! `servePort` overridden, and builds the `rojo serve` command for `swarm_platform::process`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
+use std::io::Write as _;
 use std::net::{Ipv4Addr, TcpListener};
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use swarm_core::TaskId;
+use swarm_platform::process::{self, OutputLimit, OutputLine, ProcessSpec};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 /// First port in the default Rojo preview range (one above Rojo's default `34872`).
 pub const DEFAULT_PORT_START: u16 = 34873;
@@ -18,8 +27,22 @@ pub const DEFAULT_PORT_START: u16 = 34873;
 /// Last port (inclusive) in the default Rojo preview range.
 pub const DEFAULT_PORT_END: u16 = 34899;
 
+/// Default Rojo project file name in a worktree.
+pub const DEFAULT_PROJECT_FILE: &str = "default.project.json";
+
 /// Name of the temporary Rojo project file written into a task worktree.
 pub const PREVIEW_PROJECT_FILE: &str = ".swarm-preview.project.json";
+
+/// Maximum number of recent output lines retained by a [`PreviewServer`].
+pub const RECENT_OUTPUT_LIMIT: usize = 50;
+
+/// Wall-clock deadline for a long-running preview server process (12 hours).
+pub const PREVIEW_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+
+const PREVIEW_OUTPUT_LIMIT: OutputLimit = OutputLimit {
+    max_total_bytes: 4 * 1024 * 1024,
+    max_line_bytes: 8 * 1024,
+};
 
 /// Why a preview port could not be allocated or a preview project file could not be written.
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +96,9 @@ pub enum PreviewError {
         #[source]
         source: std::io::Error,
     },
+    /// Starting a preview server requires an active Tokio runtime.
+    #[error("could not start preview server: no active Tokio runtime")]
+    NoRuntime,
 }
 
 /// Allocates localhost preview ports to tasks from a configurable inclusive range.
@@ -152,7 +178,7 @@ fn is_port_free(port: u16) -> bool {
 }
 
 /// Read `project_file` from `worktree`, override its top-level `servePort` with `port`, and write
-/// the result to `.swarm-preview.project.json` in `worktree`.
+/// the result to `.swarm-preview.project.json` beside the source project.
 ///
 /// `project_file` must be a plain relative path inside `worktree`; absolute paths and any `..`
 /// component are rejected.
@@ -178,17 +204,45 @@ pub fn write_preview_project(
     };
     obj.insert("servePort".to_owned(), serde_json::Value::from(port));
 
-    let dest_path = worktree.join(PREVIEW_PROJECT_FILE);
+    let parent = rel.parent().filter(|parent| !parent.as_os_str().is_empty());
+    let dest_dir = if let Some(parent) = parent {
+        let canonical_dir = |path: &Path| {
+            dunce::canonicalize(path).map_err(|source| PreviewError::WriteProject {
+                path: path.join(PREVIEW_PROJECT_FILE),
+                source,
+            })
+        };
+        let dir = canonical_dir(&worktree.join(parent))?;
+        if !dir.starts_with(canonical_dir(worktree)?) {
+            return Err(PreviewError::InvalidProjectFile {
+                path: rel.to_path_buf(),
+                reason: "project directory must be inside the worktree",
+            });
+        }
+        dir
+    } else {
+        worktree.to_path_buf()
+    };
+    let dest_path = dest_dir.join(PREVIEW_PROJECT_FILE);
     let mut rendered =
         serde_json::to_string_pretty(&value).map_err(|source| PreviewError::WriteProject {
             path: dest_path.clone(),
             source: std::io::Error::other(source),
         })?;
     rendered.push('\n');
-    std::fs::write(&dest_path, rendered).map_err(|source| PreviewError::WriteProject {
-        path: dest_path.clone(),
-        source,
-    })?;
+    let mut file =
+        std::fs::File::create_new(&dest_path).map_err(|source| PreviewError::WriteProject {
+            path: dest_path.clone(),
+            source,
+        })?;
+    if let Err(source) = file.write_all(rendered.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(PreviewError::WriteProject {
+            path: dest_path,
+            source,
+        });
+    }
     Ok(dest_path)
 }
 
@@ -249,19 +303,238 @@ pub fn serve_command(preview_file: &Path) -> (String, Vec<String>) {
     )
 }
 
+/// Whether a project profile runs Rojo (so the app may offer a per-task preview).
+pub fn profile_has_rojo(profile: &crate::checks::ProjectProfile) -> bool {
+    profile
+        .checks()
+        .iter()
+        .any(|check| check.program.trim() == "rojo")
+}
+
+/// Task states that keep a worktree on disk and may host a preview.
+pub fn previewable_state(state: &str) -> bool {
+    matches!(state, "running" | "reviewing" | "held")
+}
+
+/// Delete a generated `.swarm-preview.project.json`. Missing files are ignored.
+pub fn remove_preview_project(path: &Path) -> Result<(), PreviewError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(PreviewError::WriteProject {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Allocate a port, write the preview project, and start the server.
+///
+/// On failure the port is released. Requires an active Tokio runtime
+/// ([`PreviewServer::start_project`]).
+pub fn start_managed(
+    pool: &mut PortPool,
+    task: TaskId,
+    worktree: &Path,
+    project_file: &str,
+    rojo: &str,
+) -> Result<PreviewServer, PreviewError> {
+    let port = pool.allocate(task)?;
+    match PreviewServer::start_project(worktree, project_file, port, rojo) {
+        Ok(server) => Ok(server),
+        Err(err) => {
+            pool.release(task);
+            Err(err)
+        }
+    }
+}
+
+/// Stop a preview server, remove its project file, and release its port.
+pub async fn stop_managed(
+    pool: &mut PortPool,
+    task: TaskId,
+    server: PreviewServer,
+) -> Result<(), PreviewError> {
+    let project_path = server.project_path().map(Path::to_path_buf);
+    server.stop().await;
+    pool.release(task);
+    if let Some(path) = project_path {
+        remove_preview_project(&path)?;
+    }
+    Ok(())
+}
+
+/// A running `rojo serve` process (or stand-in executable) serving one task's preview port.
+///
+/// The child process runs through `swarm_platform::process` on a background Tokio task with a
+/// 12-hour deadline and capped output. Calling [`PreviewServer::stop`] or dropping the handle
+/// cancels the token and tears down the whole process tree.
+#[derive(Debug)]
+pub struct PreviewServer {
+    port: u16,
+    project_path: Option<PathBuf>,
+    cancel: CancellationToken,
+    running: Arc<AtomicBool>,
+    recent_output: Arc<Mutex<VecDeque<String>>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl PreviewServer {
+    /// Write `.swarm-preview.project.json` in `worktree` for `port` and start `rojo serve`.
+    ///
+    /// `rojo` is the executable name or path (usually `"rojo"`). If blank, the default program
+    /// from [`serve_command`] is used.
+    pub fn start(worktree: &Path, port: u16, rojo: &str) -> Result<Self, PreviewError> {
+        Self::start_project(worktree, DEFAULT_PROJECT_FILE, port, rojo)
+    }
+
+    /// Start Rojo with a preview copy of a worktree-relative project file.
+    /// The caller removes the generated file after the server stops.
+    pub fn start_project(
+        worktree: &Path,
+        project_file: &str,
+        port: u16,
+        rojo: &str,
+    ) -> Result<Self, PreviewError> {
+        tokio::runtime::Handle::try_current().map_err(|_| PreviewError::NoRuntime)?;
+        let preview_file = write_preview_project(worktree, project_file, port)?;
+        let (default_program, mut args) = serve_command(dunce::simplified(&preview_file));
+        args.extend(["--address".to_owned(), Ipv4Addr::LOCALHOST.to_string()]);
+        let program = if rojo.trim().is_empty() {
+            default_program
+        } else {
+            rojo.to_owned()
+        };
+        let mut server = Self::start_with(worktree, port, program, args)?;
+        server.project_path = Some(preview_file);
+        Ok(server)
+    }
+
+    /// Start an arbitrary program and argument list in `worktree` as a preview server on `port`.
+    pub fn start_with<I, S>(
+        worktree: &Path,
+        port: u16,
+        program: impl Into<PathBuf>,
+        args: I,
+    ) -> Result<Self, PreviewError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| PreviewError::NoRuntime)?;
+        let cancel = CancellationToken::new();
+        let running = Arc::new(AtomicBool::new(true));
+        let recent_output = Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_OUTPUT_LIMIT)));
+
+        let spec = ProcessSpec::new(program, PREVIEW_TIMEOUT)
+            .args(args)
+            .cwd(dunce::simplified(worktree))
+            .output_limit(PREVIEW_OUTPUT_LIMIT);
+
+        let task_cancel = cancel.clone();
+        let task_running = Arc::clone(&running);
+        let task_output = Arc::clone(&recent_output);
+
+        let task = handle.spawn(async move {
+            let (tx, mut rx) = mpsc::channel::<OutputLine>(64);
+            let output_buf = Arc::clone(&task_output);
+            let collect = async move {
+                while let Some(line) = rx.recv().await {
+                    push_recent_line(&output_buf, line.text);
+                }
+            };
+            let (run_result, ()) = tokio::join!(process::run(spec, tx, task_cancel), collect);
+            if let Err(err) = run_result {
+                push_recent_line(&task_output, format!("preview process error: {err}"));
+            }
+            task_running.store(false, Ordering::Release);
+        });
+
+        Ok(Self {
+            port,
+            project_path: None,
+            cancel,
+            running,
+            recent_output,
+            task: Some(task),
+        })
+    }
+
+    /// Preview port this server was started for.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Path of the generated project, if this server started from a Rojo project.
+    pub fn project_path(&self) -> Option<&Path> {
+        self.project_path.as_deref()
+    }
+
+    /// Most recent output lines (up to [`RECENT_OUTPUT_LIMIT`]) from stdout and stderr.
+    pub fn recent_output(&self) -> Vec<String> {
+        let guard = self
+            .recent_output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.iter().cloned().collect()
+    }
+
+    /// Whether the background preview process task is still running.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+            && self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    /// Wait for the process and its output collector to finish. Safe to cancel and call again.
+    pub async fn wait(&mut self) {
+        if let Some(task) = &mut self.task {
+            let _ = task.await;
+            self.task = None;
+        }
+        self.running.store(false, Ordering::Release);
+    }
+
+    /// Cancel the preview process (killing its process tree) and wait for the task to finish.
+    pub async fn stop(mut self) {
+        self.cancel.cancel();
+        self.wait().await;
+    }
+}
+
+impl Drop for PreviewServer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+fn push_recent_line(buf: &Mutex<VecDeque<String>>, line: String) {
+    let mut guard = buf.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= RECENT_OUTPUT_LIMIT {
+        guard.pop_front();
+    }
+    guard.push_back(line);
+}
+
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )]
 
     use std::net::{Ipv4Addr, TcpListener};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
 
     use swarm_core::TaskId;
 
     use super::{
         DEFAULT_PORT_END, DEFAULT_PORT_START, PREVIEW_PROJECT_FILE, PortPool, PreviewError,
-        serve_command, write_preview_project,
+        PreviewServer, RECENT_OUTPUT_LIMIT, serve_command, write_preview_project,
     };
 
     struct TempDir {
@@ -368,23 +641,36 @@ mod tests {
 
     #[test]
     fn release_frees_port_for_reuse() {
-        let (probe, port) = bind_ephemeral();
-        drop(probe);
-        let mut pool = PortPool::new(port..=port);
+        const MAX_ATTEMPTS: usize = 10;
+        for _ in 0..MAX_ATTEMPTS {
+            let (probe, port) = bind_ephemeral();
+            drop(probe);
+            let mut pool = PortPool::new(port..=port);
 
-        let first = pool.allocate(TaskId(1)).unwrap();
-        assert_eq!(first, port);
-        assert!(matches!(
-            pool.allocate(TaskId(2)),
-            Err(PreviewError::NoFreePort { .. })
-        ));
+            let first = match pool.allocate(TaskId(1)) {
+                Ok(allocated) => allocated,
+                Err(PreviewError::NoFreePort { .. }) => continue,
+                Err(err) => panic!("unexpected error allocating port {port}: {err}"),
+            };
+            assert_eq!(first, port);
+            assert!(matches!(
+                pool.allocate(TaskId(2)),
+                Err(PreviewError::NoFreePort { .. })
+            ));
 
-        pool.release(TaskId(1));
-        assert_eq!(pool.port_of(TaskId(1)), None);
+            pool.release(TaskId(1));
+            assert_eq!(pool.port_of(TaskId(1)), None);
 
-        let reused = pool.allocate(TaskId(2)).unwrap();
-        assert_eq!(reused, port);
-        assert_eq!(pool.port_of(TaskId(2)), Some(port));
+            let reused = match pool.allocate(TaskId(2)) {
+                Ok(allocated) => allocated,
+                Err(PreviewError::NoFreePort { .. }) => continue,
+                Err(err) => panic!("unexpected error re-allocating port {port}: {err}"),
+            };
+            assert_eq!(reused, port);
+            assert_eq!(pool.port_of(TaskId(2)), Some(port));
+            return;
+        }
+        panic!("ephemeral port was reclaimed by another socket on all {MAX_ATTEMPTS} attempts");
     }
 
     #[test]
@@ -500,6 +786,123 @@ mod tests {
                 "serve".to_owned(),
                 "C:\\swarm-wt\\t1\\.swarm-preview.project.json".to_owned(),
             ]
+        );
+    }
+
+    fn fake_agent() -> PathBuf {
+        swarm_testkit::fake_agent_exe().expect("build swarm-testkit's fake-agent")
+    }
+
+    #[tokio::test]
+    async fn preview_server_starts_collects_output_and_stops() {
+        let dir = TempDir::new("server-stop");
+        let server =
+            PreviewServer::start_with(dir.path(), 34875, fake_agent(), ["--sleep-ms", "60000"])
+                .unwrap();
+
+        assert_eq!(server.port(), 34875);
+        assert!(server.is_running());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.recent_output().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake-agent never emitted its first line");
+
+        assert!(server.is_running());
+        assert!(
+            server
+                .recent_output()
+                .iter()
+                .any(|line| line.contains(r#""type":"start""#))
+        );
+
+        let running = Arc::clone(&server.running);
+        tokio::time::timeout(Duration::from_secs(5), server.stop())
+            .await
+            .expect("preview server did not stop in time");
+        assert!(!running.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn dropping_preview_server_stops_the_process() {
+        let dir = TempDir::new("server-drop");
+        let server =
+            PreviewServer::start_with(dir.path(), 34876, fake_agent(), ["--sleep-ms", "60000"])
+                .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.recent_output().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake-agent never emitted its first line");
+
+        assert!(server.is_running());
+        let running = Arc::clone(&server.running);
+        drop(server);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while running.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("dropping PreviewServer did not stop the process");
+    }
+
+    #[tokio::test]
+    async fn preview_server_caps_recent_output_lines() {
+        let dir = TempDir::new("server-cap");
+        let server =
+            PreviewServer::start_with(dir.path(), 34877, fake_agent(), ["--spam", "80"]).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.is_running() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake-agent did not exit in time");
+
+        let lines = server.recent_output();
+        assert_eq!(lines.len(), RECENT_OUTPUT_LIMIT);
+        assert!(lines.last().unwrap().contains(r#""type":"result""#));
+    }
+
+    #[tokio::test]
+    async fn preview_server_start_writes_project_file_and_runs_program() {
+        let dir = TempDir::new("server-start");
+        std::fs::write(
+            dir.path().join("default.project.json"),
+            r#"{"name":"demo","tree":{"$className":"DataModel"}}"#,
+        )
+        .unwrap();
+
+        let fake = fake_agent();
+        let server = PreviewServer::start(dir.path(), 34878, &fake.to_string_lossy()).unwrap();
+        assert_eq!(server.port(), 34878);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.is_running() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake-agent did not exit in time");
+
+        let preview_path = dir.path().join(PREVIEW_PROJECT_FILE);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&preview_path).unwrap()).unwrap();
+        assert_eq!(parsed["servePort"], serde_json::json!(34878));
+        assert!(
+            server
+                .recent_output()
+                .iter()
+                .any(|line| line.contains(r#""type":"start""#))
         );
     }
 }

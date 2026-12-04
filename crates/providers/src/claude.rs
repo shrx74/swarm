@@ -93,14 +93,21 @@ impl Provider for ClaudeProvider {
             "stream-json",
             "--verbose",
             "--permission-mode",
-            "acceptEdits",
+            if request.read_only {
+                "dontAsk"
+            } else {
+                "acceptEdits"
+            },
             "--permission-prompts",
             "none",
         ]
         .into_iter()
         .map(OsString::from)
         .collect();
-        if !self.allowed_tools.is_empty() {
+        if request.read_only {
+            args.push("--allowedTools".into());
+            args.push("Read Glob Grep".into());
+        } else if !self.allowed_tools.is_empty() {
             args.push("--allowedTools".into());
             args.push(self.allowed_tools.join(" ").into());
         }

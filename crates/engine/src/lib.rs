@@ -12,6 +12,7 @@ pub mod orchestrator;
 pub mod ownership;
 pub mod preview;
 pub mod prompts;
+pub mod recover;
 pub mod review;
 pub mod runner;
 pub mod schedule;
@@ -22,7 +23,9 @@ pub use checks::{
     CheckCommand, CheckError, CheckReport, CheckResult, GateStatus, ProjectProfile, run_checks,
 };
 pub use conflicts::{ConflictScanError, ConflictWarning, ConflictWatch, scan};
-pub use dispatch::{Dispatched, EngineError, IdleAgent, Job, dispatch_one, dispatch_task};
+pub use dispatch::{
+    Dispatched, EngineError, IdleAgent, Job, RetryJob, dispatch_one, dispatch_task, retry_task,
+};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use orchestrator::{
     Answer, CliOrchestrator, Orchestrator, OrchestratorError, PLAN_PREFIX, PlanOutcome,
@@ -34,12 +37,18 @@ pub use prompts::{
     WorkerInput, neutralize_closing_tag, render_plan, render_retry, render_review,
     render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
 };
+pub use recover::{RecoverError, Recovered, accept, discard, requeue};
 pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
-pub use runner::{Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport};
+pub use runner::{
+    DEFAULT_CONFLICT_SCAN_EVERY, DEFAULT_MAX_RETRIES, DEFAULT_RATE_LIMIT_BACKOFF,
+    DEFAULT_SIMPLE_FILE_LIMIT, Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport,
+};
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
 pub use service::{
-    AgentRow, Command, EngineHandle, EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT,
-    ProviderFactory, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError,
+    AGENT_OUTPUT_KINDS, AGENT_OUTPUT_LIMIT, AgentRow, Command, DEFAULT_DIFF_TARGET,
+    DEFAULT_ORCHESTRATOR_TIMEOUT, DEFAULT_RUN_TIMEOUT, DIFF_TEXT_CAP, DiffBody, EngineHandle,
+    EngineService, Event, EventRow, LOGIN_CHECK_TIMEOUT, LOGIN_STATUS_CHECKING, ProviderFactory,
+    RUNNER_IDLE_POLL, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH, ServiceError,
     Snapshot, TaskRow,
 };
 

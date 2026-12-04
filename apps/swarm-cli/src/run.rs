@@ -111,6 +111,10 @@ pub async fn run(
         profile,
         run_timeout: opts.run_timeout,
         orchestrator_timeout: opts.orchestrator_timeout,
+        rate_limit_backoff: swarm_engine::DEFAULT_RATE_LIMIT_BACKOFF,
+        max_retries: swarm_engine::DEFAULT_MAX_RETRIES,
+        simple_file_limit: swarm_engine::DEFAULT_SIMPLE_FILE_LIMIT,
+        conflict_scan_every: swarm_engine::DEFAULT_CONFLICT_SCAN_EVERY,
     };
     let mut runner =
         Runner::new(cfg, agents, orchestrator, cancel).context("could not start the runner")?;

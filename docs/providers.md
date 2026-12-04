@@ -6,12 +6,8 @@ tested by running a login-status command against an empty profile folder (no tok
 
 > **2026-12-04 update — Google provider is now Antigravity CLI (`agy`).** Gemini CLI stopped serving
 > Google AI Pro/Ultra and free accounts on 2026-06-18 (API keys only, a non-goal). The Gemini column
-> below is kept for reference only. `agy` is **not installed on this machine yet**, so none of its
-> flags are verified here; the baseline from CLAUDE.md to confirm with `agy --help`:
-> `agy -p --output-format stream-json`, `--json-schema`, `--mode accept-edits`, `--print-timeout`,
-> `--add-dir`; state in `~/.gemini/antigravity-cli/`; no documented profile variable (try
-> `USERPROFILE`/`HOME` override). Known issues: may drop stdout or hang without a TTY; denied tool
-> calls go to stderr with exit 0.
+> below is kept for reference only. `agy` was installed and verified later the same day: see the
+> Antigravity section further down for the recorded flags, login check and headless behaviour.
 
 | | Claude Code | Codex CLI | Gemini CLI (superseded) | Cursor Agent |
 |---|---|---|---|---|
@@ -64,6 +60,17 @@ tested by running a login-status command against an empty profile folder (no tok
 - **Cursor:** `-p --force --trust --output-format stream-json --workspace <worktree>`. On Windows the
   launcher runs PowerShell 5.1, which strips `"` from arguments: send prompts on stdin or by file.
 - **All:** prompts via stdin or temp file, never as a large argv string.
+
+## Orchestrator permissions (2026-12-04)
+
+- **Claude:** `--permission-mode dontAsk --permission-prompts none --allowedTools "Read Glob Grep"`.
+  The restricted tool list replaces the worker allowlist. This combination is not yet verified live.
+- **Codex:** `--sandbox read-only` for a new question and `-c sandbox_mode=read-only` on resume.
+  Both forms are not yet verified live.
+- **Cursor:** Swarm passes no read-only flag. The existing headless flags run in the disposable
+  checkout. A possible read-only mode is not yet verified live.
+- **Antigravity (`agy`):** Swarm passes no read-only flag. `--mode accept-edits` runs in the
+  disposable checkout. A mode that permits reads without edits is not yet verified live.
 
 ## Claude Code — recorded behaviour (2.1.336, 2026-12-04)
 
@@ -162,6 +169,7 @@ on the user's signed-in account (approved); scrubbed fixtures in
   `agy usage --json` → `{"status":"SUCCESS","response":"<table>","command":{"data":{"groups":[{name,
   buckets:[{id,window:"weekly"|"5h",remaining_fraction,reset_time}]}]}}}` (also the quota
   source for headroom). Logged-out shape not observed (cannot log out one profile).
+- Headroom is the smallest `remaining_fraction` across all groups and buckets, in permille.
 - `-p`/`--print` takes the prompt as its **value** (`-p -` is the literal prompt "-"; `-p` last
   errors "flag needs an argument"). For stdin use `--input-format stream-json` (with
   `--output-format stream-json`, no `-p`): one NDJSON line per turn,

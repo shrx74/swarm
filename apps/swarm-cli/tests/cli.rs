@@ -223,6 +223,63 @@ async fn a_second_machine_wide_agent_is_refused() {
 }
 
 #[tokio::test]
+async fn agent_orchestrator_switches_clears_and_refuses_unknown() {
+    let data = DataDir::new("orch");
+    let out = swarm(&data, &["agent", "add", "claude", "claude-1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let out = swarm(&data, &["agent", "add", "codex", "codex-1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+
+    let out = swarm(&data, &["agent", "list", "--json"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let list: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(list[0]["id"], "claude-1");
+    assert_eq!(list[0]["orchestrator"], true);
+    assert_eq!(list[1]["orchestrator"], false);
+
+    let out = swarm(&data, &["agent", "orchestrator", "codex-1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(
+        out.stdout.contains("Orchestrator is now codex-1") && out.stdout.contains("was claude-1"),
+        "{}",
+        out.stdout
+    );
+
+    let out = swarm(&data, &["agent", "list", "--json"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let list: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let list = list.as_array().unwrap();
+    let claude = list.iter().find(|a| a["id"] == "claude-1").unwrap();
+    let codex = list.iter().find(|a| a["id"] == "codex-1").unwrap();
+    assert_eq!(claude["orchestrator"], false);
+    assert_eq!(codex["orchestrator"], true);
+
+    let out = swarm(&data, &["agent", "orchestrator", "--none"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(
+        out.stdout.contains("Cleared the orchestrator") && out.stdout.contains("codex-1"),
+        "{}",
+        out.stdout
+    );
+
+    let out = swarm(&data, &["agent", "list", "--json"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let list: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["orchestrator"] == false),
+        "{}",
+        out.stdout
+    );
+
+    let out = swarm(&data, &["agent", "orchestrator", "ghost"]).await;
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("no agent named"), "{}", out.stderr);
+}
+
+#[tokio::test]
 async fn a_data_folder_in_temp_is_refused() {
     let dir = std::env::temp_dir().join(format!("swarm cli temp {}", std::process::id()));
     let spec = ProcessSpec::new(env!("CARGO_BIN_EXE_swarm-cli"), Duration::from_secs(60))
