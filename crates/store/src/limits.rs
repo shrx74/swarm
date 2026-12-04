@@ -49,8 +49,9 @@ pub struct RateLimit {
 }
 
 impl Store {
-    /// Record that `agent` hit a usage limit at `now`. Uses the provider's `reset_at` when
-    /// supplied, otherwise `backoff` grown by the streak.
+    /// Record that `agent` hit a usage limit at `now`. Uses the provider's `reset_at` when it is
+    /// in the future, otherwise `backoff` grown by the streak (a reset time already past, e.g.
+    /// from clock skew, must not let the agent retry at once in a loop).
     pub fn record_rate_limit(
         &self,
         agent: &AgentId,
@@ -69,7 +70,10 @@ impl Store {
             .optional()?
             .ok_or_else(|| StoreError::InvalidValue(format!("no agent {agent}")))?;
         let streak = u32::try_from(streak).unwrap_or(u32::MAX).saturating_add(1);
-        let until = reset_at.unwrap_or_else(|| now.saturating_add(backoff.wait(streak)));
+        let until = match reset_at {
+            Some(at) if at > now => at,
+            _ => now.saturating_add(backoff.wait(streak)),
+        };
         tx.execute(
             "UPDATE agents SET rate_limited_until_ms = ?1, rate_limit_streak = ?2,
                                updated_at_ms = ?3
@@ -180,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_reset_time_wins_even_if_it_already_passed() {
+    fn provider_reset_time_wins_when_in_the_future() {
         let (store, id) = store_with("a");
         let now = Timestamp(1_000_000);
         let got = store
@@ -194,13 +198,13 @@ mod tests {
             }
         );
         assert_eq!(store.rate_limit(&id, now).unwrap(), Some(got));
-        // A provider deadline that already passed does not impose a new delay.
+        // A reset time in the past falls back to the backoff, so the agent cannot spin.
         let got = store
             .record_rate_limit(&id, Some(Timestamp(1)), now, Backoff::default())
             .unwrap();
         assert_eq!(got.streak, 2);
-        assert_eq!(got.until, Timestamp(1));
-        assert_eq!(store.rate_limit(&id, now).unwrap(), None);
+        assert_eq!(got.until, Timestamp(1_000_000 + 120_000));
+        assert!(store.rate_limit(&id, now).unwrap().is_some());
     }
 
     #[test]
