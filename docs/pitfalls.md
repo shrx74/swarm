@@ -58,3 +58,9 @@
 - **Windows reports key releases** to raw-mode readers; ignore `KeyEventKind::Release` or every
   key is typed twice.
 
+- **GitHub's Windows runners set TEMP to a short 8.3 path** (`C:\Users\RUNNER~1\...`). Paths that
+  went through `dunce::canonicalize` come back long, so compare canonical against canonical. To
+  reproduce locally: `subst S: <folder>` and run the tests with `TEMP=S:\`.
+- **Code behind `#[cfg(windows)]` is not linted on Linux.** A function whose Windows-only block
+  sits between `return true` and `false` trips `clippy::needless_bool` on Linux only; split the
+  platform part into its own `#[cfg]` function.

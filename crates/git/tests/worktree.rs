@@ -61,7 +61,14 @@ async fn creates_locks_and_removes_outside_the_repo() {
     let repo = repo(&tmp.0).await;
     let trees = Worktrees::new(tmp.0.join("wt")).unwrap();
     let wt = trees.create(&repo, TaskId(7)).await.unwrap();
-    assert!(wt.path.starts_with(trees.root()));
+    // Worktree paths are canonical; the root as given may be a short (8.3) or subst path,
+    // e.g. TEMP on GitHub's Windows runners is C:\Users\RUNNER~1\...
+    let root = dunce::canonicalize(trees.root()).unwrap();
+    assert!(
+        wt.path.starts_with(&root),
+        "{:?} not under {root:?}",
+        wt.path
+    );
     assert!(!wt.path.starts_with(&repo));
     assert!(wt.path.join("README").is_file());
     assert_eq!(wt.branch, "swarm/t7");
