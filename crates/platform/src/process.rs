@@ -1,0 +1,619 @@
+//! The one way Swarm starts external programs.
+//!
+//! Every agent CLI, `git` call and project check goes through [`run`]. It guarantees:
+//!
+//! - **stdin is closed** unless the caller supplies bytes ([`StdinSource::Bytes`]), which are written
+//!   and then the pipe is closed, so a child never waits for keyboard input;
+//! - **a deadline**: after [`ProcessSpec::timeout`] the whole process tree is killed;
+//! - **cancellation**: cancelling the token kills the whole process tree;
+//! - **capped output**: lines are cut at [`OutputLimit::max_line_bytes`] and, after
+//!   [`OutputLimit::max_total_bytes`], further lines are counted but dropped. Pipes keep being
+//!   drained so a chatty child never blocks on a full pipe;
+//! - **no orphans**: on Windows the child starts suspended inside a job object that is killed as a
+//!   whole and is also killed by Windows when Swarm exits or crashes (kill-on-job-close); on Unix
+//!   the child leads a new process group that is killed as a whole. Dropping a running child also
+//!   kills it.
+//!
+//! A run ends when the **whole tree** has exited, not just the direct child: a grandchild left
+//! running keeps the run alive until the deadline kills it. Callers must therefore turn off
+//! background daemons in the CLIs they start (e.g. Codex `--no-daemon`).
+//!
+//! Output arrives line by line on a channel as it is produced. Output is untrusted: it is decoded
+//! lossily as UTF-8 and never interpreted here.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// How long to keep reading pipes after the process tree has ended, in case something we could
+/// not kill still holds them open.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Upper bound used when a caller asks for an effectively unlimited timeout.
+const MAX_TIMEOUT: Duration = Duration::from_secs(60 * 60 * 24 * 365);
+
+/// Longest command line Swarm will start: Windows allows 32,767 UTF-16 units including quoting,
+/// so keep a safety margin. Enforced on every platform so behaviour is the same everywhere.
+pub const MAX_COMMAND_LINE: usize = 30_000;
+
+/// Windows `CREATE_NO_WINDOW`: do not flash a console window for each child of the GUI app.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// What the child reads on stdin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum StdinSource {
+    /// stdin is closed (the child sees end-of-file at once).
+    #[default]
+    Closed,
+    /// These bytes are written to stdin, then stdin is closed. Used to send prompts.
+    Bytes(Vec<u8>),
+}
+
+/// Output caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputLimit {
+    /// Bytes of output (both streams together) passed on before further lines are dropped.
+    pub max_total_bytes: u64,
+    /// Longest line passed on; longer lines are cut and marked truncated.
+    pub max_line_bytes: usize,
+}
+
+impl Default for OutputLimit {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: 16 * 1024 * 1024,
+            max_line_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// Everything needed to run one program.
+#[derive(Debug, Clone)]
+pub struct ProcessSpec {
+    /// Program to run (a path, or a name looked up on `PATH`).
+    pub program: PathBuf,
+    /// Arguments, passed as separate values (no shell).
+    pub args: Vec<OsString>,
+    /// Working directory; `None` keeps Swarm's own.
+    pub cwd: Option<PathBuf>,
+    /// Environment variables to set (e.g. a provider's profile folder variable).
+    pub env_set: Vec<(OsString, OsString)>,
+    /// Environment variables to remove.
+    pub env_remove: Vec<OsString>,
+    /// What the child reads on stdin.
+    pub stdin: StdinSource,
+    /// Wall-clock deadline for the whole process tree.
+    pub timeout: Duration,
+    /// Output caps.
+    pub output_limit: OutputLimit,
+}
+
+impl ProcessSpec {
+    /// A spec with closed stdin, no extra environment, default caps and the given timeout.
+    pub fn new(program: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env_set: Vec::new(),
+            env_remove: Vec::new(),
+            stdin: StdinSource::Closed,
+            timeout,
+            output_limit: OutputLimit::default(),
+        }
+    }
+
+    /// A spec for a resolved [`Launch`](crate::program::Launch): its interpreter and script
+    /// arguments come first and its environment is applied. Add the caller's arguments after.
+    pub fn from_launch(launch: crate::program::Launch, timeout: Duration) -> Self {
+        let mut spec = Self::new(launch.program, timeout);
+        spec.args = launch.prefix_args;
+        spec.env_set = launch.env;
+        spec
+    }
+
+    /// Add one argument.
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Add several arguments.
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Set the working directory.
+    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Set an environment variable for the child.
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env_set.push((key.into(), value.into()));
+        self
+    }
+
+    /// Remove an environment variable for the child.
+    pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
+        self.env_remove.push(key.into());
+        self
+    }
+
+    /// Send these bytes on stdin, then close it.
+    pub fn stdin_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.stdin = StdinSource::Bytes(bytes.into());
+        self
+    }
+
+    /// Replace the output caps.
+    pub fn output_limit(mut self, limit: OutputLimit) -> Self {
+        self.output_limit = limit;
+        self
+    }
+}
+
+/// Which pipe a line came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// One line of output, without its line ending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputLine {
+    /// Which pipe it came from.
+    pub stream: Stream,
+    /// The text, decoded lossily as UTF-8.
+    pub text: String,
+    /// Whether the line was longer than [`OutputLimit::max_line_bytes`] and was cut.
+    pub truncated: bool,
+}
+
+/// Why the process stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndReason {
+    /// It exited by itself.
+    Exited,
+    /// It ran past its timeout and was killed.
+    TimedOut,
+    /// The caller cancelled it and it was killed.
+    Cancelled,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessOutcome {
+    /// Process id of the direct child, if the OS reported one.
+    pub pid: Option<u32>,
+    /// Why it stopped.
+    pub end: EndReason,
+    /// Exit code; `None` when killed by a signal or when the code is unknown.
+    pub exit_code: Option<i32>,
+    /// Whether the total output cap was reached.
+    pub output_capped: bool,
+    /// Lines dropped because of the total output cap.
+    pub lines_dropped: u64,
+    /// Wall-clock time from spawn to end.
+    pub elapsed: Duration,
+}
+
+impl ProcessOutcome {
+    /// Exited by itself with code 0.
+    pub fn success(&self) -> bool {
+        self.end == EndReason::Exited && self.exit_code == Some(0)
+    }
+}
+
+/// Errors starting or supervising a process.
+#[derive(Debug, thiserror::Error)]
+pub enum ProcessError {
+    /// The program could not be started (not found, no permission, bad working directory, ...).
+    #[error("could not start {program:?}: {source}")]
+    Spawn {
+        /// Program that failed to start.
+        program: PathBuf,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The arguments would not fit on a Windows command line. Send large text (prompts) on
+    /// stdin or in a file instead.
+    #[error("arguments for {program:?} are {chars} characters; the limit is {limit}")]
+    CommandLineTooLong {
+        /// Program that was not started.
+        program: PathBuf,
+        /// Estimated command-line length.
+        chars: usize,
+        /// Swarm's limit (below the Windows maximum of 32,767).
+        limit: usize,
+    },
+    /// Waiting for or killing the process failed.
+    #[error("error supervising {program:?}: {source}")]
+    Supervise {
+        /// Program being supervised.
+        program: PathBuf,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Run `spec`, sending each output line to `lines` as it arrives, until the process tree ends,
+/// times out or `cancel` fires. A closed `lines` receiver is fine: output is then discarded.
+pub async fn run(
+    spec: ProcessSpec,
+    lines: mpsc::Sender<OutputLine>,
+    cancel: CancellationToken,
+) -> Result<ProcessOutcome, ProcessError> {
+    let program = spec.program.clone();
+    let chars = command_line_len(&spec);
+    if chars > MAX_COMMAND_LINE {
+        return Err(ProcessError::CommandLineTooLong {
+            program,
+            chars,
+            limit: MAX_COMMAND_LINE,
+        });
+    }
+    let mut child = spawn(&spec).map_err(|source| ProcessError::Spawn {
+        program: program.clone(),
+        source,
+    })?;
+    let started = Instant::now();
+    let pid = child.id();
+
+    let stdin_task = match (child.stdin().take(), spec.stdin) {
+        (Some(mut pipe), StdinSource::Bytes(bytes)) => Some(tokio::spawn(async move {
+            // A child that exits without reading gives a broken pipe; that is not our error.
+            let _ = pipe.write_all(&bytes).await;
+            let _ = pipe.shutdown().await;
+        })),
+        _ => None,
+    };
+
+    let budget = Arc::new(Budget::new(spec.output_limit.max_total_bytes));
+    let max_line = spec.output_limit.max_line_bytes;
+    let mut readers = Vec::with_capacity(2);
+    if let Some(out) = child.stdout().take() {
+        readers.push(tokio::spawn(pump(
+            out,
+            Stream::Stdout,
+            max_line,
+            Arc::clone(&budget),
+            lines.clone(),
+        )));
+    }
+    if let Some(err) = child.stderr().take() {
+        readers.push(tokio::spawn(pump(
+            err,
+            Stream::Stderr,
+            max_line,
+            Arc::clone(&budget),
+            lines.clone(),
+        )));
+    }
+    drop(lines);
+
+    let timeout = spec.timeout.min(MAX_TIMEOUT);
+    let deadline = started + timeout;
+
+    let waited = {
+        let wait = child.wait();
+        tokio::select! {
+            status = wait => Ok(status),
+            () = tokio::time::sleep_until(deadline) => Err(EndReason::TimedOut),
+            () = cancel.cancelled() => Err(EndReason::Cancelled),
+        }
+    };
+
+    let supervise = |source| ProcessError::Supervise {
+        program: program.clone(),
+        source,
+    };
+    let (end, status) = match waited {
+        Ok(status) => (EndReason::Exited, status.map_err(supervise)?),
+        Err(reason) => {
+            // Kill the whole tree; an "already exited" race is fine.
+            let _ = child.start_kill();
+            (reason, child.wait().await.map_err(supervise)?)
+        }
+    };
+    let elapsed = started.elapsed();
+
+    if let Some(task) = stdin_task {
+        task.abort();
+    }
+    for reader in readers {
+        let abort = reader.abort_handle();
+        if tokio::time::timeout(PIPE_DRAIN_GRACE, reader)
+            .await
+            .is_err()
+        {
+            abort.abort();
+        }
+    }
+
+    Ok(ProcessOutcome {
+        pid,
+        end,
+        exit_code: status.code(),
+        output_capped: budget.capped(),
+        lines_dropped: budget.dropped(),
+        elapsed,
+    })
+}
+
+/// Run `spec` and collect all output lines (subject to the caps). For short commands such as
+/// `git` and login checks.
+pub async fn run_collect(
+    spec: ProcessSpec,
+    cancel: CancellationToken,
+) -> Result<(ProcessOutcome, Vec<OutputLine>), ProcessError> {
+    let (tx, mut rx) = mpsc::channel(256);
+    let collector = tokio::spawn(async move {
+        let mut all = Vec::new();
+        while let Some(line) = rx.recv().await {
+            all.push(line);
+        }
+        all
+    });
+    let outcome = run(spec, tx, cancel).await?;
+    let lines = collector.await.unwrap_or_default();
+    Ok((outcome, lines))
+}
+
+/// Upper estimate of the command-line length in UTF-16 units: each argument may need two quotes,
+/// a separating space, and a backslash before every embedded quote.
+fn command_line_len(spec: &ProcessSpec) -> usize {
+    std::iter::once(spec.program.as_os_str())
+        .chain(spec.args.iter().map(OsString::as_os_str))
+        .map(|a| {
+            let s = a.to_string_lossy();
+            let quotes = s.matches('"').count();
+            s.encode_utf16()
+                .count()
+                .saturating_add(quotes)
+                .saturating_add(3)
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+fn spawn(spec: &ProcessSpec) -> std::io::Result<Box<dyn ChildWrapper>> {
+    let mut cmd = tokio::process::Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .stdin(match spec.stdin {
+            StdinSource::Closed => std::process::Stdio::null(),
+            StdinSource::Bytes(_) => std::process::Stdio::piped(),
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = &spec.cwd {
+        cmd.current_dir(dir);
+    }
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in &spec.env_set {
+        cmd.env(key, value);
+    }
+
+    let mut wrapped = CommandWrap::from(cmd);
+    #[cfg(windows)]
+    {
+        use process_wrap::tokio::{CreationFlags, JobObject};
+        wrapped.wrap(CreationFlags(CREATE_NO_WINDOW));
+        wrapped.wrap(JobObject);
+    }
+    #[cfg(unix)]
+    {
+        use process_wrap::tokio::ProcessGroup;
+        wrapped.wrap(ProcessGroup::leader());
+    }
+    wrapped.wrap(KillOnDrop);
+    wrapped.spawn()
+}
+
+/// Shared byte budget for both output streams.
+struct Budget {
+    remaining: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl Budget {
+    fn new(max: u64) -> Self {
+        Self {
+            remaining: AtomicU64::new(max),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Take `n` bytes from the budget; false (and the line is counted as dropped) if not enough.
+    fn take(&self, n: u64) -> bool {
+        let taken = self
+            .remaining
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(n)
+            })
+            .is_ok();
+        if !taken {
+            // Once one line does not fit, close the budget so later small lines don't sneak in.
+            self.remaining.store(0, Ordering::Release);
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+        taken
+    }
+
+    fn capped(&self) -> bool {
+        self.dropped.load(Ordering::Acquire) > 0
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Acquire)
+    }
+}
+
+async fn pump<R: AsyncRead + Unpin>(
+    pipe: R,
+    stream: Stream,
+    max_line: usize,
+    budget: Arc<Budget>,
+    lines: mpsc::Sender<OutputLine>,
+) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::new();
+    let mut receiver_open = true;
+    loop {
+        buf.clear();
+        let truncated = match read_line_capped(&mut reader, &mut buf, max_line).await {
+            Ok(Some(truncated)) => truncated,
+            Ok(None) | Err(_) => break,
+        };
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if !budget.take(len) || !receiver_open {
+            continue; // keep draining so the child never blocks on a full pipe
+        }
+        let line = OutputLine {
+            stream,
+            text: decode_line(&buf),
+            truncated,
+        };
+        if lines.send(line).await.is_err() {
+            receiver_open = false;
+        }
+    }
+}
+
+/// Read one line (up to `\n`) into `buf`, keeping at most `max` bytes. Returns `None` at end of
+/// input, otherwise whether the line was cut. The rest of an over-long line is skipped without
+/// being stored, so memory stays bounded.
+pub(crate) async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<bool>> {
+    let mut truncated = false;
+    let mut saw_any = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if saw_any { Some(truncated) } else { None });
+        }
+        saw_any = true;
+        let newline = available.iter().position(|&b| b == b'\n');
+        let chunk_len = newline.unwrap_or(available.len());
+        let chunk = available.get(..chunk_len).unwrap_or_default();
+        let room = max.saturating_sub(buf.len());
+        if chunk.len() > room {
+            truncated = true;
+        }
+        buf.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+        match newline {
+            Some(i) => {
+                reader.consume(i.saturating_add(1));
+                return Ok(Some(truncated));
+            }
+            None => reader.consume(chunk_len),
+        }
+    }
+}
+
+fn decode_line(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn lines_of(input: &[u8], max: usize) -> Vec<(String, bool)> {
+        let mut reader = BufReader::with_capacity(4, input);
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        while let Some(t) = read_line_capped(&mut reader, &mut buf, max).await.unwrap() {
+            out.push((decode_line(&buf), t));
+            buf.clear();
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn splits_lines_and_strips_crlf() {
+        let got = lines_of(b"one\r\ntwo\nthree", 100).await;
+        assert_eq!(
+            got,
+            vec![
+                ("one".into(), false),
+                ("two".into(), false),
+                ("three".into(), false)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cuts_long_lines_across_buffer_refills() {
+        let got = lines_of(b"abcdefghij\nxy\n", 5).await;
+        assert_eq!(got, vec![("abcde".into(), true), ("xy".into(), false)]);
+    }
+
+    #[tokio::test]
+    async fn empty_lines_and_eof() {
+        assert_eq!(
+            lines_of(b"\n\n", 10).await,
+            vec![("".into(), false), ("".into(), false)]
+        );
+        assert!(lines_of(b"", 10).await.is_empty());
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced_not_rejected() {
+        assert_eq!(decode_line(b"a\xffb"), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn command_line_length_counts_quotes_and_utf16() {
+        let spec = ProcessSpec::new("p", Duration::from_secs(1)).args(["ab", "a\"b", "ü"]);
+        // "p" 1+3, "ab" 2+3, a"b 3+1+3, ü 1+3
+        assert_eq!(command_line_len(&spec), 4 + 5 + 7 + 4);
+    }
+
+    #[tokio::test]
+    async fn refuses_command_lines_that_are_too_long() {
+        let spec = ProcessSpec::new("p", Duration::from_secs(1)).arg("x".repeat(MAX_COMMAND_LINE));
+        let (tx, _rx) = mpsc::channel(1);
+        let err = run(spec, tx, CancellationToken::new()).await.unwrap_err();
+        assert!(
+            matches!(err, ProcessError::CommandLineTooLong { .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn budget_closes_after_first_overflow() {
+        let b = Budget::new(10);
+        assert!(b.take(6));
+        assert!(!b.take(6));
+        assert!(!b.take(1)); // would fit in the 4 left, but the budget is closed
+        assert!(b.capped());
+        assert_eq!(b.dropped(), 2);
+    }
+}

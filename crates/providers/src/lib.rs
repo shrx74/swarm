@@ -1,7 +1,21 @@
-//! Provider adapters for agent CLIs (Claude, Codex, Gemini, Cursor).
+//! Provider adapters for agent CLIs (Claude, Codex, Antigravity, Cursor).
 //!
 //! Layer: L2. May depend only on lower layers (see `CLAUDE.md`).
+//!
+//! - [`Provider`]: what Swarm needs to know about one CLI (no I/O).
+//! - [`driver`]: runs a provider through `platform::process` and guarantees one final event.
+//! - [`AgentEvent`] / [`Usage`]: provider output, normalised.
 #![forbid(unsafe_code)]
+
+pub mod claude;
+pub mod driver;
+pub mod event;
+pub mod provider;
+
+pub use claude::ClaudeProvider;
+pub use driver::{AgentContext, ProviderError, RunSummary};
+pub use event::{AgentEvent, RunStatus, Usage};
+pub use provider::{EventParser, Invocation, LoginStatus, Provider, RunRequest};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 2;

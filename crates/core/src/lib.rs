@@ -1,7 +1,19 @@
 //! Ids, domain types and error types for Project Swarm.
 //!
-//! Layer: L0. May depend only on lower layers (see `CLAUDE.md`).
+//! Layer: L0. Depends on no other workspace crate (see `CLAUDE.md`).
 #![forbid(unsafe_code)]
+
+pub mod agent;
+pub mod error;
+pub mod ids;
+pub mod provider;
+pub mod time;
+
+pub use agent::{Agent, AgentState};
+pub use error::CoreError;
+pub use ids::{AgentId, SessionId, SubtaskId, TaskId};
+pub use provider::ProviderKind;
+pub use time::Timestamp;
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 0;

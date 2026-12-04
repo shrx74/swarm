@@ -1,0 +1,4 @@
+# Keep LF in the repo and in checkouts so `cargo fmt --check` behaves the same on Windows and Linux.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf

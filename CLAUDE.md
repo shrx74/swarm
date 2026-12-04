@@ -16,7 +16,7 @@ The engine must stay project-agnostic; Roblox support is a profile, not hard-cod
 ### Core features (v1)
 
 1. **Agent objects.** The user adds agents from the UI: pick a provider (Claude Code, Codex CLI,
-   Gemini CLI, Cursor Agent CLI), give it a name, then press *Log in*. Each agent gets its own
+   Antigravity CLI, Cursor Agent CLI), give it a name, then press *Log in*. Each agent gets its own
    profile folder so two accounts of the same provider (e.g. two Claude accounts) never share a
    login. Swarm never stores tokens itself — the provider's CLI keeps its own credentials inside
    that profile folder.
@@ -99,15 +99,52 @@ do (headless first).
 
 ### Provider adapters
 `trait Provider` with: `login_command(profile)`, `is_logged_in(profile)`,
-`run(task_prompt, worktree, profile) -> stream of AgentEvent`, `detect_rate_limit(event)`.
-Expected headless invocations (verify each with `--help` before coding; record findings in
-`docs/providers.md`):
-- Claude Code: `claude -p --output-format stream-json`, profile via `CLAUDE_CONFIG_DIR`
-- Codex CLI: `codex exec --json`, profile via `CODEX_HOME`
-- Gemini CLI: `gemini -p ... --output-format json` (check profile isolation; fall back to a
-  per-profile `HOME`/`USERPROFILE` override if there is no dedicated variable)
-- Cursor Agent CLI: `cursor-agent -p --output-format stream-json` (check profile isolation the same way)
+`run(task_prompt, worktree, profile) -> stream of AgentEvent`, `resume(session_id, prompt)`,
+`detect_rate_limit(event)`, `usage(result) -> Option<Usage>`.
+`docs/providers.md` is the source of truth for flags; every row there carries the CLI version and
+date it was verified. Re-verify when a CLI updates — these tools change monthly.
+
+Baseline invocations (researched 2026-12-04; confirm against `docs/providers.md`):
+- **Claude Code:** `claude -p --output-format stream-json --verbose --permission-mode acceptEdits
+  --permission-prompts none --allowedTools "<list>"`, profile via `CLAUDE_CONFIG_DIR`.
+  Since v2.1.302 `-p` starts in Manual mode, so without a permission mode/allow list edits are
+  silently denied. **Never `--bare`** (it ignores the subscription login). Plans use
+  `--output-format json --json-schema` → read `structured_output` and treat a missing field as
+  failure. Rate limits arrive as `system/api_retry` events with `error: "rate_limit"`; the final
+  `result` carries a client-side cost estimate. Retries reuse the session with `--resume <id>`.
+- **Codex CLI:** `codex exec --json --sandbox workspace-write -C <worktree> -` (prompt on stdin),
+  profile via `CODEX_HOME` (not under `%TEMP%`). Plans use `--output-schema <file>`. `--full-auto`
+  is gone. JSONL events include `turn.completed`, `turn.failed`, `error`. Retries: `codex exec resume`.
+- **Antigravity CLI (`agy`) — Google provider.** Gemini CLI stopped serving Google AI Pro/Ultra
+  and free accounts on 2026-06-18; it only works with paid API keys (a non-goal), so the Google
+  agent uses `agy`. Headless: `agy -p --output-format stream-json` (+ `--json-schema` for plans,
+  `--mode accept-edits`, `--print-timeout`, `--add-dir`). Known issues: some versions drop stdout
+  or hang when stdout is not a TTY, and unapproved tool calls are denied on stderr while still
+  exiting 0. So: check the JSON `status` field, not only the exit code; capture stderr; enforce a
+  deadline; keep a PTY fallback in the adapter. Profile isolation: no documented variable yet
+  (state lives in `~/.gemini/antigravity-cli/`) — try a per-profile `USERPROFILE`/`HOME` override
+  and verify with two logins. Headless reuses cached credentials from one interactive login.
+- **Cursor Agent CLI:** `cursor-agent -p --force --trust --output-format stream-json
+  --workspace <worktree>` (binary also named `agent`), profile via `USERPROFILE` + `HOME` override.
+  The Windows launcher (`agent.cmd`) runs PowerShell 5.1, which strips `"` from arguments — send
+  prompts on stdin or by file, or invoke the CLI's `node` entry directly. On Windows it has been seen
+  importing Claude Code hooks from `~/.claude/settings.json`; give it a clean profile. A Cursor team
+  admin can disable headless mode — surface that error clearly.
+
+**All providers:** deliver prompts via stdin or a temp file, never as one giant argv string
+(Windows command lines cap at ~32K chars and quoting breaks). Resolve npm `.cmd` shims explicitly.
 Adapters parse structured output only — never scrape free text when a JSON mode exists.
+
+### Accounts, limits and usage
+- **Per-account concurrency cap** (default 1, configurable): two Swarm runs on one login share one
+  usage limit, so more parallel runs on the same account just hit the cap sooner.
+- Record usage/cost from every result into the store and show it per agent; pick the agent with
+  the most headroom when several are idle.
+- `RateLimited(until)`: parse reset time when the provider gives one, otherwise back off
+  exponentially; re-queue the subtask to another agent.
+- As of 2026-12-04, `claude -p` signed in with a Claude plan draws from normal plan limits
+  (Anthropic paused its separate Agent-SDK credit pool). Re-check this in `docs/providers.md` —
+  it has changed several times in 2026.
 
 ### Agent states
 `LoggedOut → Idle → Busy(subtask) → Idle`, plus `RateLimited(until)` and `Error`. The scheduler

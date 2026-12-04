@@ -1,0 +1,113 @@
+//! The `Provider` trait: what Swarm needs to know about one agent CLI.
+//!
+//! A provider does no I/O. It says how to invoke the CLI and how to read its output; the
+//! [`driver`](crate::driver) runs the process through `platform::process`. That keeps every
+//! adapter testable with recorded output and no subscriptions.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use swarm_core::{ProviderKind, SessionId, Timestamp};
+use swarm_platform::process::{OutputLine, ProcessOutcome, StdinSource};
+use swarm_platform::profiles::Profile;
+
+use crate::event::{AgentEvent, RunStatus, Usage};
+
+/// What to run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunRequest {
+    /// Full, standalone instructions for the agent.
+    pub prompt: String,
+    /// The worktree the agent works in.
+    pub worktree: PathBuf,
+    /// Continue this conversation instead of starting a new one (retries with feedback).
+    pub resume: Option<SessionId>,
+    /// Ask for a final answer matching this JSON schema (orchestrator plans and verdicts).
+    pub output_schema: Option<serde_json::Value>,
+    /// Wall-clock limit for the run.
+    pub timeout: Duration,
+}
+
+/// How to invoke the CLI for one run: arguments after the resolved program, and stdin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    /// Arguments (the prompt should normally go on stdin, not here).
+    pub args: Vec<OsString>,
+    /// What the CLI reads on stdin.
+    pub stdin: StdinSource,
+}
+
+/// Result of a login check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginStatus {
+    /// The profile has a working login.
+    LoggedIn,
+    /// The profile has no login.
+    LoggedOut,
+    /// Could not tell (unexpected output, CLI error). The reason goes to the event log.
+    Unknown {
+        /// Why.
+        reason: String,
+    },
+}
+
+/// Turns one run's output lines into events. One parser per run; it may keep state.
+pub trait EventParser: Send {
+    /// Events for one output line (stdout or stderr). Must never panic on any input.
+    fn line(&mut self, line: &OutputLine) -> Vec<AgentEvent>;
+
+    /// Events once the process has ended. Should include the final
+    /// [`AgentEvent::Finished`] if the output contained enough to build it; the driver supplies
+    /// one otherwise.
+    fn finish(&mut self, outcome: &ProcessOutcome) -> Vec<AgentEvent>;
+}
+
+/// One agent CLI.
+pub trait Provider: Send + Sync {
+    /// Which provider this is.
+    fn kind(&self) -> ProviderKind;
+
+    /// Name of the CLI to look up on `PATH` (e.g. `claude`, `codex`, `cursor-agent`).
+    fn executable(&self) -> &str;
+
+    /// Environment that points the CLI at the agent's profile folder, so each account keeps its
+    /// own login (e.g. `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `HOME` + `USERPROFILE`).
+    fn profile_env(&self, profile: &Profile) -> Vec<(OsString, OsString)>;
+
+    /// Arguments that start the CLI's interactive login. Run in a terminal by the caller.
+    fn login_command(&self) -> Vec<OsString>;
+
+    /// Arguments for a quick, non-interactive login check.
+    fn login_check_command(&self) -> Vec<OsString>;
+
+    /// Interpret the login check's result.
+    fn is_logged_in(&self, outcome: &ProcessOutcome, lines: &[OutputLine]) -> LoginStatus;
+
+    /// How to invoke the CLI for `request` (new run or resume).
+    fn run(&self, request: &RunRequest) -> Invocation;
+
+    /// A fresh parser for one run's output (it may need to know what was requested, e.g.
+    /// whether structured output is expected).
+    fn parser(&self, request: &RunRequest) -> Box<dyn EventParser>;
+
+    /// If `event` means "usage limit hit", when the limit resets (if known).
+    fn detect_rate_limit(&self, event: &AgentEvent) -> Option<Option<Timestamp>> {
+        match event {
+            AgentEvent::RateLimited { reset_at }
+            | AgentEvent::Finished {
+                status: RunStatus::RateLimited { reset_at },
+                ..
+            } => Some(*reset_at),
+            _ => None,
+        }
+    }
+
+    /// Usage reported in a run's final event.
+    fn usage(&self, finished: &AgentEvent) -> Option<Usage> {
+        match finished {
+            AgentEvent::Finished { usage, .. } => usage.clone(),
+            _ => None,
+        }
+    }
+}

@@ -14,3 +14,13 @@ name = "fake-agent"
 path = "src/bin/fake-agent.rs"
 
 [dependencies]
+serde_json.workspace = true
+swarm-core.workspace = true
+swarm-platform.workspace = true
+swarm-providers.workspace = true
+
+[dev-dependencies]
+dunce.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml = "0.9"
