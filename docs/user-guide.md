@@ -193,7 +193,6 @@ Common reasons:
 
 ### Recovering or cancelling a task
 
-<!-- verify against main.rs once M2.10 CLI lands -->
 For a `held` or `failed` task, you can recover or clean it up from the CLI or with the **Requeue**, **Accept**, and **Discard** buttons in the desktop app (for a planned task with subtasks, act on the subtasks — requeuing or accepting a held subtask puts its held parent back to `running`):
 
 ```powershell
