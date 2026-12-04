@@ -91,6 +91,7 @@ Legend: [x] done · [ ] open
 - [x] M6.1 Roblox profile: `selene`, `stylua --check`, `rojo build`
 - [ ] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time)
 - [ ] M6.3 Optional per-task Rojo preview port
-- [ ] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
+- [x] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
+- [ ] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
 - [ ] M6.5 Rate-limit failover polish (reset times, backoff)
 - [ ] M6.6 Packaging and first real week of use on the game; collect pain points here

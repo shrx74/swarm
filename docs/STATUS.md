@@ -76,6 +76,11 @@ _Last updated: 2026-12-04_
   (Enter submits, Shift+Enter new line), event log with filters, error banner. The engine thread
   refreshes every second and only sends changed snapshots. No live window checked yet.
 
+- **M6.4** `swarm-cli task conflicts --repo <path> [--target main] [--json]`: previews each
+  running/reviewing task branch against the target and against each other with
+  `git merge-tree --write-tree` (Git 2.38+; nothing checked out is touched). `ConflictWatch`
+  logs `conflict_warning` / `conflict_cleared` once per change. One-shot for now (M6.4b).
+
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
