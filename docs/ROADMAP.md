@@ -45,6 +45,10 @@ Legend: [x] done · [ ] open
 - [x] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved
 - [x] M2.8 Deadlines and cancel (kill the whole tree), failure output kept on the task
 - [x] M2.9 End-to-end test with `fake-agent`: submit → run → check → merge
+- [x] M2.10 Recover held/failed tasks: `task requeue <id>` (back to the queue, worktree and branch
+  discarded; a failed task is submitted again), `task accept <id>` (a held result goes on to
+  verification and merge), `task discard <id> --yes` (remove worktree and branch, keep the
+  record); the same Requeue / Accept / Discard buttons in the app
 
 ## M3 — Parallel
 - [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
@@ -53,45 +57,76 @@ Legend: [x] done · [ ] open
 - [x] M3.3 Per-account concurrency cap (default 1): `pick` also gives work to a `Busy` agent
   still under its cap. One agent = one profile = one login, so the agent's cap is the account's.
 - [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
-- [ ] M3.4b Prefer the agent with the most headroom in `pick` (uses M3.4 totals / `agy usage`)
+- [x] M3.4b Prefer the agent with the most headroom in `pick` (`AgentSlot.headroom`, permille;
+  known beats unknown; tie-break after running count)
+- [x] M3.4c Read headroom from `agy usage --json`. Other providers report unknown quota.
+  The runner reads it in the background every 10 minutes per agent (`HEADROOM_REFRESH`).
 - [x] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent (attempt is
   discarded; resuming it on the same agent after reset is M6.5 / M4.6)
 - [x] M3.6 `swarm-cli watch`: live board of all tasks and agents (`--once` for plain output)
-- [ ] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
+- [x] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
 
 ## M4 — Orchestrator
-- [ ] M4.1 Pick the orchestrator agent (setting, default a Claude). Done: first Claude becomes it,
-  `agent add --orchestrator`. Left: a command / UI to change it later
+- [x] M4.1 Pick the orchestrator agent (setting, default a Claude): first Claude becomes it,
+  `agent add --orchestrator`, `agent orchestrator <id> | --none`, and the app's agents panel
 - [x] M4.2 Cheap triage: one-word `simple | multi`; `!quick` / `!plan` overrides
 - [x] M4.3 Plan type, JSON schema (`schemars`) and validation (`swarm_core::parse_plan`)
 - [x] M4.3b Structured-output call per provider + re-ask once on invalid. Check the generated
   schema against each CLI's rules (Codex `--output-schema` strict mode wants every property
   required and `additionalProperties: false`; optional fields may need `null` unions).
-- [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
-- [ ] M4.5 Review step for planned tasks: diff vs acceptance list
-- [ ] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
+- [x] M4.4 Dependencies: shared contract subtask first, others wait for its merge (runner test
+  `a_planned_task_runs_its_subtasks_in_dependency_order_then_closes`)
+- [x] M4.5 Review step for planned tasks: diff vs acceptance list
+- [x] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
+- [x] M5.2b Login check off the engine thread (StartRunner login checks moved to the runner
+  thread in M5.4b; `CheckLogin` spawns on the engine tokio runtime and reports via
+  `LoginStatus`, with per-agent dedupe and cancel on shutdown)
+- [x] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
+- [x] M4.6b Retry a worker run that itself failed (error exit, timeout) with its output, and one
+  that changed files it does not own ("revert X"); the merge skips the checks when `main` did not
+  move since verification
+- [x] M4.6c Checks that fail only after the merge-queue rebase go back to the worker (same retry
+  budget); with no retries left the task is held, not failed
 - [x] M4.9 agy adapter runs with `--mode accept-edits` (default mode denies even reads) and the
   agy worker prompt forbids shell commands: a denied command ends the turn
-- [ ] M4.3c Read-only planning: run orchestrator questions where they cannot edit the game
-  (today `CliOrchestrator` runs in the folder it is given, with the worker permissions). Verify the
-  Codex strict schema (`$ref` with siblings) in one live run
-- [ ] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
-- [ ] M4.7 Safety net for "simple" tasks that touch too many files or locked files
+- [ ] M4.3c Read-only planning. Done: each triage/plan/review runs in a disposable detached
+  checkout of the target (edits are logged and thrown away); Claude gets `dontAsk` + Read/Glob/Grep,
+  Codex `--sandbox read-only`. Left (needs you): one live run per provider to verify those flags
+  and the Codex strict schema (`$ref` with siblings); see docs/providers.md
+- [x] M4.3d Reuse orchestrator checkouts (a small pool, reset and cleaned between questions;
+  removed when the runner stops; leftovers of a crashed Swarm process removed on next start)
+- [x] M4.2b Wire triage + plan into the task loop (submit → triage → dispatch or plan)
+- [x] M4.7 Safety net for "simple" tasks that touch too many files or locked files (files another
+  running task owns → held; more than `simple_file_limit` (20) → orchestrator review, else held)
 - [x] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
 
 ## M5 — Desktop app (egui)
 - [x] M5.1 App shell, engine runs off the UI thread (`engine::service` + channels)
-- [ ] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
+- [x] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
 - [x] M5.3 Task input + board
-- [ ] M5.4 Live output per agent
-- [ ] M5.5 Diff viewer
+- [x] M5.4 Live output per agent (run bar: start/stop the runner; output panel per agent; agent
+  events are written as they arrive)
+- [x] M5.4b Keep the runner alive while the app is open: it stops when the inbox is empty, so
+  tasks typed after that wait for the next Start
+- [x] M5.5 Diff viewer
 - [x] M5.6 Event log (every dispatch, lock, merge, retry)
 
 ## M6 — Roblox and polish
 - [x] M6.1 Roblox profile: `selene`, `stylua --check`, `rojo build`
-- [ ] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time)
-- [ ] M6.3 Optional per-task Rojo preview port
+- [x] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time): plan `resources`
+  go through the lock manager (parallel test `planned_tasks_serialize_overlapping_paths_and_shared_studio`)
+- [x] M6.3 Optional per-task Rojo preview port
+- [x] M6.3b Start/stop `rojo serve` for a task's preview port (CLI; app button left as M6.3c)
+- [x] M6.3c App button to start/stop a task's preview (engine reports whether the profile runs
+  Rojo; previews stop when the task leaves running/reviewing/held, the runner stops or the app
+  exits)
+- [x] T.1 Flaky test: `preview::tests::release_frees_port_for_reuse` probes an OS-picked port
+  that another socket can take between release and reuse (failed once in many full runs)
 - [x] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
-- [ ] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
-- [ ] M6.5 Rate-limit failover polish (reset times, backoff)
-- [ ] M6.6 Packaging and first real week of use on the game; collect pain points here
+- [x] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
+- [x] M6.5 Rate-limit failover polish: provider reset time when in the future, otherwise backoff
+  1, 2, 4 … 30 min (reset after a good run); `rate_limit_over` event when it lifts; a subtask
+  whose preferred agent is limited may go to another agent
+- [ ] M6.6 Packaging and first real week of use on the game; collect pain points here. Done:
+  `scripts/package.ps1` / `package.sh` build a release zip/tar.gz and a root README. Left: the
+  real week of use

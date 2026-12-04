@@ -49,11 +49,20 @@ Ignoring `.swarm-check.rbxl` keeps the temporary build artifact out of diffs and
 
 ## Working with Roblox Studio
 
-- **Only the main checkout runs `rojo serve`.** Keep Studio connected to `rojo serve` in your main
-  game checkout; Studio picks up each agent's work automatically as soon as Swarm merges it to
-  `main`. Agents work in isolated git worktrees and never run `rojo serve` against your main
-  Studio session.
+- **Serve the main checkout into your primary Studio session.** Keep Studio connected to
+  `rojo serve` in your main game checkout so it picks up each agent's work as soon as Swarm
+  merges it to `main`.
 - **Studio is the lockable `"studio"` resource.** `profiles/roblox.toml` declares
   `resources = ["studio"]`. Any subtask that needs to drive Roblox Studio (for example via MCP)
   lists `"studio"` in its `resources`, and Swarm's lock manager ensures at most one running subtask
   holds it at a time.
+
+## Preview a task before it merges
+
+With Rojo installed and the task's worktree still on disk, run `swarm-cli task preview t7`.
+Open a separate place in Studio and connect the Rojo plugin to the printed `localhost` port.
+Press Ctrl+C to stop the preview and remove the generated `.swarm-preview.project.json`.
+
+Swarm chooses a free port from 34873–34899. Use `--port <n>` to request a specific free port,
+`--rojo <program>` to choose a Rojo executable, or `--project <file>` to use a project other than
+`default.project.json`. Pass the project path relative to the task worktree.

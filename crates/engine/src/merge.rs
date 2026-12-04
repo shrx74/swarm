@@ -7,7 +7,8 @@
 //!
 //! Outcomes:
 //! - rebase conflict → `Held` (the person or a retry decides), worktree kept;
-//! - checks fail or are cancelled → `Failed` with the check output kept on the task, worktree kept;
+//! - previously passing checks fail after rebase → returned to the runner for retry or hold;
+//! - other check failures or cancellation → `Failed`, worktree kept;
 //! - main checkout on the wrong branch or dirty → `Held`, worktree kept;
 //! - merged → `Merged`, then the worktree and branch are removed (a failed removal is logged,
 //!   never swallowed, and does not undo the merge).
@@ -48,7 +49,7 @@ pub struct MergeResult {
     pub head: Option<String>,
 }
 
-/// Why the queue could not record what happened.
+/// Why the queue could not complete the merge.
 #[derive(Debug, thiserror::Error)]
 pub enum MergeError {
     /// The database rejected a read or write.
@@ -65,6 +66,14 @@ pub enum MergeError {
     /// The task has no recorded worktree.
     #[error("task {0} has no worktree")]
     NoWorktree(TaskId),
+    /// Checks passed at the verified commit but failed on the rebased branch.
+    #[error("{reason}")]
+    RebasedChecksFailed {
+        /// The target and failing check.
+        reason: String,
+        /// Capped check output.
+        output: String,
+    },
     /// The repository path is unusable.
     #[error(transparent)]
     Git(#[from] GitError),
@@ -108,6 +117,23 @@ impl MergeQueue {
         worktrees: &Worktrees,
         cancel: CancellationToken,
     ) -> Result<MergeResult, MergeError> {
+        self.merge_checked(store, task, profile, worktrees, None, cancel)
+            .await
+    }
+
+    /// [`merge`](Self::merge), when the checks already passed on the branch at commit
+    /// `checked_head`: if the rebase leaves the branch at exactly that commit (the target has
+    /// not moved), the checks are not run a second time. When checks fail at a new commit,
+    /// [`MergeError::RebasedChecksFailed`] leaves the rebased worktree in `Reviewing`.
+    pub async fn merge_checked(
+        &self,
+        store: &mut Store,
+        task: TaskId,
+        profile: &ProjectProfile,
+        worktrees: &Worktrees,
+        checked_head: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<MergeResult, MergeError> {
         let _turn = self.gate.lock().await;
         let record = store.task(task)?.ok_or(StoreError::TaskNotFound(task))?;
         if record.state() != &TaskState::Reviewing {
@@ -141,41 +167,64 @@ impl MergeQueue {
                 Ok(sha) => sha,
                 Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
             };
-            match rebase_onto(&wt.path, &base).await {
-                Ok(RebaseOutcome::Rebased { head }) => log(
-                    store,
-                    "rebase",
-                    &format!(
-                        "{} rebased onto {} at {}",
-                        wt.branch,
-                        short(&base),
-                        short(&head)
-                    ),
-                )?,
+            let head = match rebase_onto(&wt.path, &base).await {
+                Ok(RebaseOutcome::Rebased { head }) => {
+                    log(
+                        store,
+                        "rebase",
+                        &format!(
+                            "{} rebased onto {} at {}",
+                            wt.branch,
+                            short(&base),
+                            short(&head)
+                        ),
+                    )?;
+                    head
+                }
                 Ok(RebaseOutcome::Conflict { paths }) => {
                     let reason = conflict_reason(&self.target, &paths);
                     return finish(store, task, &agent, held(&reason));
                 }
                 Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
-            }
-
-            let report = match run_checks(profile, &wt.path, cancel.clone()).await {
-                Ok(report) => report,
-                Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
             };
-            match report.status {
-                GateStatus::Passed => log(
+
+            if checked_head.is_some_and(|checked| checked == head) {
+                log(
                     store,
                     "checks",
-                    &format!("{} check(s) passed", report.checks.len()),
-                )?,
-                GateStatus::Cancelled => {
-                    return finish(store, task, &agent, failed("cancelled during checks"));
-                }
-                GateStatus::Failed => {
-                    let (reason, output) = check_failure(&report);
-                    store.set_task_output(task, &output)?;
-                    return finish(store, task, &agent, failed(&reason));
+                    &format!(
+                        "checks already passed at {} ({} has not moved)",
+                        short(&head),
+                        self.target
+                    ),
+                )?;
+            } else {
+                let report = match run_checks(profile, &wt.path, cancel.clone()).await {
+                    Ok(report) => report,
+                    Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
+                };
+                match report.status {
+                    GateStatus::Passed => log(
+                        store,
+                        "checks",
+                        &format!("{} check(s) passed", report.checks.len()),
+                    )?,
+                    GateStatus::Cancelled => {
+                        return finish(store, task, &agent, failed("cancelled during checks"));
+                    }
+                    GateStatus::Failed => {
+                        let (reason, output) = check_failure(&report);
+                        store.set_task_output(task, &output)?;
+                        if checked_head.is_some() {
+                            let reason = format!(
+                                "checks failed after rebasing onto the latest {}: {reason}",
+                                self.target
+                            );
+                            log(store, "checks", &reason)?;
+                            return Err(MergeError::RebasedChecksFailed { reason, output });
+                        }
+                        return finish(store, task, &agent, failed(&reason));
+                    }
                 }
             }
 
@@ -270,7 +319,7 @@ fn conflict_reason(target: &str, paths: &[String]) -> String {
 }
 
 /// A one-line reason naming the failing check, and its output (capped).
-fn check_failure(report: &CheckReport) -> (String, String) {
+pub(crate) fn check_failure(report: &CheckReport) -> (String, String) {
     let Some(last) = report.checks.last() else {
         return ("checks failed".to_owned(), String::new());
     };

@@ -96,9 +96,7 @@ pub async fn check_login(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<LoginStatus, ProviderError> {
-    let spec = base_spec(provider, ctx, provider.login_check_command(), timeout)
-        .cwd(ctx.profile.dir.clone());
-    let (outcome, lines) = process::run_collect(spec, cancel).await?;
+    let (outcome, lines) = run_status_check(provider, ctx, timeout, cancel).await?;
     Ok(match outcome.end {
         EndReason::TimedOut => LoginStatus::Unknown {
             reason: "login check timed out".into(),
@@ -108,6 +106,33 @@ pub async fn check_login(
         },
         EndReason::Exited => provider.is_logged_in(&outcome, &lines),
     })
+}
+
+/// Read remaining quota in permille using the provider's login-status command.
+/// Returns `None` when the command does not complete successfully or quota is unknown.
+pub async fn check_headroom(
+    provider: &dyn Provider,
+    ctx: &AgentContext,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<Option<u16>, ProviderError> {
+    let (outcome, lines) = run_status_check(provider, ctx, timeout, cancel).await?;
+    Ok(if outcome.success() {
+        provider.headroom(&lines)
+    } else {
+        None
+    })
+}
+
+async fn run_status_check(
+    provider: &dyn Provider,
+    ctx: &AgentContext,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(ProcessOutcome, Vec<OutputLine>), ProcessError> {
+    let spec = base_spec(provider, ctx, provider.login_check_command(), timeout)
+        .cwd(ctx.profile.dir.clone());
+    process::run_collect(spec, cancel).await
 }
 
 /// A provider login running in a pseudo-terminal: show `output` in a terminal view, send the
@@ -261,7 +286,9 @@ impl Tracker {
             AgentEvent::SessionStarted { session_id } => {
                 self.session_id = Some(session_id.clone());
             }
-            AgentEvent::RateLimited { reset_at } => self.rate_limit = Some(*reset_at),
+            AgentEvent::RateLimited { reset_at } => {
+                self.rate_limit = Some(reset_at.or(self.rate_limit.flatten()));
+            }
             AgentEvent::Error { message } => self.last_error = Some(message.clone()),
             _ => {}
         }
@@ -283,7 +310,21 @@ impl Tracker {
         match process.end {
             EndReason::TimedOut => status = RunStatus::TimedOut,
             EndReason::Cancelled => status = RunStatus::Cancelled,
-            EndReason::Exited => {}
+            EndReason::Exited => {
+                if let Some(signaled_reset) = self.rate_limit {
+                    match &mut status {
+                        RunStatus::RateLimited { reset_at } => {
+                            *reset_at = reset_at.or(signaled_reset);
+                        }
+                        RunStatus::Failed { .. } => {
+                            status = RunStatus::RateLimited {
+                                reset_at: signaled_reset,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         let session_id = session_id.or_else(|| self.session_id.clone());
         let summary = RunSummary {

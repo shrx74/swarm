@@ -33,11 +33,9 @@ pub async fn commit_all(worktree: &Path, message: &str) -> Result<CommitOutcome,
     if changed_paths(worktree).await?.is_empty() {
         return Ok(CommitOutcome::Empty);
     }
-    git(
-        worktree,
-        &["add".into(), "-A".into(), "--".into(), ".".into()],
-    )
-    .await?;
+    let mut add: Vec<std::ffi::OsString> = vec!["add".into(), "-A".into()];
+    add.extend(crate::diff::pathspec_without_scratch());
+    git(worktree, &add).await?;
     // Re-check: add can no-op on ignored-only noise.
     let staged = git(
         worktree,

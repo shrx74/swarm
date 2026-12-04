@@ -81,7 +81,9 @@ impl Store {
         if let Some(reason) = to.reason() {
             clean_reason(reason)?;
         }
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = read_one(&tx, id)?.ok_or(StoreError::TaskNotFound(id))?;
         let from_name = current.state().name();
         let mut task = current.to_task();
@@ -282,5 +284,53 @@ mod tests {
         assert!(dir.join("swarm.db.bak-v1").is_file());
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// Regression: two processes moving their own tasks at once got "database is locked",
+    /// because a deferred transaction that reads and then writes cannot wait for the lock.
+    #[test]
+    fn two_connections_moving_tasks_at_once_never_fail() {
+        let path = std::env::temp_dir().join(format!("swarm concurrent {}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let setup = Store::open(&path).unwrap();
+        let ids: Vec<TaskId> = (0..40)
+            .map(|i| setup.add_task(&format!("task {i}")).unwrap().id)
+            .collect();
+        drop(setup);
+        let halves: Vec<Vec<TaskId>> = ids.chunks(20).map(<[TaskId]>::to_vec).collect();
+        let workers: Vec<_> = halves
+            .into_iter()
+            .map(|mine| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut store = Store::open(&path).unwrap();
+                    for id in mine {
+                        store.transition_task(id, TaskState::Running).unwrap();
+                        store.add_event("dispatch", Some(id), None, "go").unwrap();
+                        store.transition_task(id, TaskState::Reviewing).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(
+            store
+                .tasks()
+                .unwrap()
+                .iter()
+                .all(|t| t.state() == &TaskState::Reviewing)
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }

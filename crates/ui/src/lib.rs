@@ -7,16 +7,37 @@
 
 mod agents;
 mod board;
+mod diff;
 mod events;
 mod input;
+mod output;
+mod run_bar;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use swarm_core::TaskId;
 use swarm_engine::{AgentRow, Command, EngineHandle, EngineService, Event, EventRow, TaskRow};
 
-pub use board::{BOARD_STATES, CARD_PROMPT_CHARS, group_tasks_by_state};
+pub use agents::{
+    ADD_CAP_MAX, ADD_CAP_MIN, AgentsPanelState, ValidAddAgent, format_agent_title, format_cost_usd,
+    format_load_line, format_usage_line, login_command, validate_add_form,
+};
+pub use board::{
+    BOARD_STATES, BoardAction, CARD_PROMPT_CHARS, DISCARD_CONFIRM, PreviewButtonState,
+    PreviewPanelState, RecoverButton, RecoverPanelState, group_tasks_by_state,
+    preview_button_state, recover_buttons_for_state,
+};
+pub use diff::{
+    DiffLineKind, DiffPanelState, classify_diff_line, diff_line_color, show_diff_panel,
+};
 pub use events::{EVENT_MESSAGE_CHARS, event_kinds, filter_events, format_event_line};
+pub use output::{
+    OutputPanelState, format_output_line, output_line_color, selected_output_agent,
+    should_follow_bottom, visible_output_lines,
+};
+pub use run_bar::{RunBarState, optional_path, validate_start};
+pub use swarm_engine::ProviderFactory;
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 4;
@@ -34,7 +55,7 @@ pub enum UiError {
 
 /// Open the Swarm window. Engine work runs on a background thread; this returns when the window
 /// closes (after a bounded engine shutdown).
-pub fn run(data_dir: PathBuf) -> Result<(), UiError> {
+pub fn run(data_dir: PathBuf, providers: ProviderFactory) -> Result<(), UiError> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -48,7 +69,7 @@ pub fn run(data_dir: PathBuf) -> Result<(), UiError> {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let waker = Box::new(move || ctx.request_repaint());
-            match EngineService::start(data_dir, waker) {
+            match EngineService::start(data_dir, waker, providers) {
                 Ok(engine) => Ok(Box::new(SwarmApp::new(engine)) as Box<dyn eframe::App>),
                 Err(e) => Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
             }
@@ -76,6 +97,7 @@ struct SwarmApp {
     agents: Vec<AgentRow>,
     tasks: Vec<TaskRow>,
     events: Vec<EventRow>,
+    agent_output: BTreeMap<String, Vec<EventRow>>,
     task_input: String,
     last_error: Option<String>,
     focus_task_input: bool,
@@ -83,6 +105,12 @@ struct SwarmApp {
     event_kind_filter: Option<String>,
     event_filter_selected_task: bool,
     event_follow_top: bool,
+    agents_panel: AgentsPanelState,
+    run_bar: RunBarState,
+    output_panel: OutputPanelState,
+    diff_panel: DiffPanelState,
+    recover_panel: RecoverPanelState,
+    preview_panel: PreviewPanelState,
 }
 
 impl SwarmApp {
@@ -92,6 +120,7 @@ impl SwarmApp {
             agents: Vec::new(),
             tasks: Vec::new(),
             events: Vec::new(),
+            agent_output: BTreeMap::new(),
             task_input: String::new(),
             last_error: None,
             focus_task_input: true,
@@ -99,6 +128,12 @@ impl SwarmApp {
             event_kind_filter: None,
             event_filter_selected_task: false,
             event_follow_top: true,
+            agents_panel: AgentsPanelState::default(),
+            run_bar: RunBarState::default(),
+            output_panel: OutputPanelState::default(),
+            diff_panel: DiffPanelState::default(),
+            recover_panel: RecoverPanelState::default(),
+            preview_panel: PreviewPanelState::default(),
         }
     }
 
@@ -112,16 +147,82 @@ impl SwarmApp {
                     self.agents = snapshot.agents;
                     self.tasks = snapshot.tasks;
                     self.events = snapshot.events;
+                    self.agent_output = snapshot.agent_output;
+                    self.agents_panel.prune_login_status(&self.agents);
+                    self.output_panel.prune(&self.agents);
                     if let Some(id) = self.selected_task
                         && !self.tasks.iter().any(|t| t.id == id)
                     {
                         self.selected_task = None;
+                        self.diff_panel.clear();
+                        self.recover_panel.clear_confirm();
                     }
                 }
                 Event::TaskQueued(_) => {}
+                Event::LoginStatus { id, status } => {
+                    self.agents_panel.set_login_status(id, status);
+                }
+                Event::RunnerState { running, message } => {
+                    self.run_bar.set_runner_state(running, message);
+                }
+                Event::Diff { task, body } => {
+                    self.diff_panel.apply_event(task, body);
+                }
+                Event::TaskAction { task, message } => {
+                    self.recover_panel.apply_task_action(task, message);
+                }
+                Event::Preview {
+                    task,
+                    port,
+                    message,
+                } => {
+                    self.preview_panel.apply_preview(task, port, message);
+                }
+                Event::PreviewAvailable { rojo } => {
+                    self.preview_panel.apply_preview_available(rojo);
+                }
                 Event::Error(message) => {
                     self.last_error = Some(message);
                 }
+            }
+        }
+    }
+
+    fn request_diff(&mut self, task: TaskId) {
+        self.diff_panel.begin_load(task);
+        self.send_command(Command::LoadDiff { task: task.0 });
+    }
+
+    fn handle_board_action(&mut self, action: BoardAction) {
+        match action {
+            BoardAction::Select(None) => {
+                self.diff_panel.clear();
+                self.recover_panel.clear_confirm();
+            }
+            BoardAction::Select(Some(task)) => {
+                self.recover_panel.clear_confirm();
+                self.request_diff(task);
+            }
+            BoardAction::LoadDiff(task) => {
+                self.request_diff(task);
+            }
+            BoardAction::Requeue(task) => {
+                self.send_command(Command::RequeueTask { task });
+            }
+            BoardAction::Accept(task) => {
+                self.send_command(Command::AcceptTask { task });
+            }
+            BoardAction::Discard(task) => {
+                self.send_command(Command::DiscardTask { task });
+            }
+            BoardAction::StartPreview(task) => {
+                self.send_command(Command::StartPreview {
+                    task,
+                    rojo: String::new(),
+                });
+            }
+            BoardAction::StopPreview(task) => {
+                self.send_command(Command::StopPreview { task });
             }
         }
     }
@@ -139,6 +240,22 @@ impl SwarmApp {
         {
             self.last_error = Some(e.to_string());
         }
+    }
+
+    fn send_commands(&mut self, commands: Vec<Command>) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        for command in commands {
+            if let Err(e) = engine.send(command) {
+                self.last_error = Some(e.to_string());
+                break;
+            }
+        }
+    }
+
+    fn send_command(&mut self, command: Command) {
+        self.send_commands(vec![command]);
     }
 
     fn shutdown_engine(&mut self) {
@@ -173,7 +290,11 @@ impl eframe::App for SwarmApp {
         self.drain_events();
 
         self.show_error_banner(ui);
-        agents::show_agents(ui, &self.agents);
+        if let Some(command) = run_bar::show_run_bar(ui, &mut self.run_bar) {
+            self.send_command(command);
+        }
+        let agent_commands = agents::show_agents(ui, &self.agents, &mut self.agents_panel);
+        self.send_commands(agent_commands);
         events::show_event_log(
             ui,
             &self.events,
@@ -182,7 +303,20 @@ impl eframe::App for SwarmApp {
             self.selected_task,
             &mut self.event_follow_top,
         );
-        board::show_detail_panel(ui, &self.tasks, &self.events, self.selected_task);
+        if let Some(action) = board::show_detail_panel(
+            ui,
+            &self.tasks,
+            &self.events,
+            self.selected_task,
+            &mut self.recover_panel,
+            &self.preview_panel,
+        ) {
+            self.handle_board_action(action);
+        }
+        if let Some(command) = diff::show_diff_panel(ui, &mut self.diff_panel) {
+            self.send_command(command);
+        }
+        output::show_output_panel(ui, &self.agents, &self.agent_output, &mut self.output_panel);
 
         egui::CentralPanel::default().show(ui, |ui| {
             if input::show_task_input(ui, &mut self.task_input, &mut self.focus_task_input) {
@@ -190,7 +324,9 @@ impl eframe::App for SwarmApp {
             }
             ui.separator();
             ui.heading("Board");
-            board::show_board(ui, &self.tasks, &mut self.selected_task);
+            if let Some(action) = board::show_board(ui, &self.tasks, &mut self.selected_task) {
+                self.handle_board_action(action);
+            }
         });
     }
 }
@@ -218,6 +354,7 @@ mod tests {
             reason: None,
             agent_id: None,
             branch: None,
+            has_worktree: false,
         }
     }
 

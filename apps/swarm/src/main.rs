@@ -2,10 +2,16 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use clap::Parser;
+use swarm_core::ProviderKind;
 use swarm_platform::profiles::AppDirs;
+use swarm_providers::{
+    AntigravityProvider, ClaudeProvider, CodexProvider, CursorProvider, Provider,
+};
+use swarm_ui::ProviderFactory;
 
 #[derive(Debug, Parser)]
 #[command(name = "swarm", version, about = "Project Swarm desktop app")]
@@ -13,6 +19,23 @@ struct Args {
     /// Swarm's data folder (default: SWARM_HOME, else the per-user data folder).
     #[arg(long, value_name = "PATH")]
     data_dir: Option<PathBuf>,
+}
+
+/// Real provider adapters (same mapping as swarm-cli; this app does not depend on swarm-cli).
+fn real_provider(kind: ProviderKind, model: Option<String>) -> Box<dyn Provider> {
+    match kind {
+        ProviderKind::Claude => Box::new(ClaudeProvider {
+            model,
+            ..ClaudeProvider::default()
+        }),
+        ProviderKind::Codex => Box::new(CodexProvider { model }),
+        ProviderKind::Antigravity => Box::new(AntigravityProvider { model }),
+        ProviderKind::Cursor => Box::new(CursorProvider { model }),
+    }
+}
+
+fn real_providers() -> ProviderFactory {
+    Arc::new(real_provider)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -25,6 +48,7 @@ fn main() -> anyhow::Result<()> {
         }
         None => AppDirs::from_env()?,
     };
-    swarm_ui::run(app.root().to_path_buf()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    swarm_ui::run(app.root().to_path_buf(), real_providers())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
 }

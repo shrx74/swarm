@@ -63,6 +63,7 @@ fn request() -> RunRequest {
     RunRequest {
         prompt: "do it".into(),
         worktree: PathBuf::from(r"C:\work tree"),
+        read_only: false,
         resume: None,
         output_schema: None,
         timeout: Duration::from_secs(60),

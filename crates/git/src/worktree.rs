@@ -5,11 +5,13 @@
 //! symlink or junction is refused: deleting through one can follow it into the main repo.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use swarm_core::TaskId;
-use swarm_platform::process::ProcessError;
+use swarm_core::{TaskId, Timestamp};
+use swarm_platform::process::{ProcessError, Stream, pid_is_live};
 
 /// Where worktrees are created when the caller does not choose a folder.
 ///
@@ -36,12 +38,38 @@ pub struct Worktree {
     pub task: TaskId,
 }
 
+/// A temporary checkout of one commit, with no task branch to merge or delete.
+#[derive(Debug)]
+pub struct DetachedWorktree {
+    repo: PathBuf,
+    gitfile: Option<Vec<u8>>,
+    /// Folder containing the checkout.
+    pub path: PathBuf,
+    /// Commit last prepared for an orchestrator question.
+    pub commit: String,
+}
+
+impl DetachedWorktree {
+    /// Verify that Git will use the same administrative directory as at creation.
+    pub fn validate(&self) -> Result<(), GitError> {
+        refuse_link(&self.path)?;
+        let gitfile = self.path.join(".git");
+        if self.gitfile.as_ref() != Some(&read_gitfile(&gitfile)?) {
+            return Err(GitError::ChangedGitfile(gitfile));
+        }
+        Ok(())
+    }
+}
+
 /// Creates, locks and removes worktrees under one root.
 #[derive(Debug, Clone)]
 pub struct Worktrees {
     root: PathBuf,
     remove_attempts: u32,
     remove_wait: Duration,
+    /// Serialises changes to the repo's worktree list and config: git takes a file lock on
+    /// `.git/config` and refuses (instead of waiting) when two run at once. Clones share it.
+    gate: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Worktrees {
@@ -56,6 +84,7 @@ impl Worktrees {
             root,
             remove_attempts: 8,
             remove_wait: Duration::from_millis(100),
+            gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -81,32 +110,10 @@ impl Worktrees {
     /// Sets `core.longpaths` on the repo first. Refuses a root that is inside the repo or a
     /// repo that is inside the root, and refuses a path that already exists or is a link.
     pub async fn create(&self, repo: &Path, task: TaskId) -> Result<Worktree, GitError> {
-        let repo = absolute_dir(repo)?;
-        std::fs::create_dir_all(&self.root).map_err(|source| GitError::Io {
-            path: self.root.clone(),
-            source,
-        })?;
-        let root = dunce::canonicalize(&self.root).map_err(|source| GitError::Io {
-            path: self.root.clone(),
-            source,
-        })?;
-        if overlaps(&root, &repo) {
-            return Err(GitError::OverlapsRepo {
-                root,
-                repo: repo.clone(),
-            });
-        }
-        let path = root.join(task.to_string());
-        if path.exists() || path.symlink_metadata().is_ok() {
-            refuse_link(&path)?;
-            return Err(GitError::AlreadyExists(path));
-        }
+        let (repo, path) = self.prepare_path(repo, &task.to_string())?;
         let branch = Self::branch_name(task);
-        self.git(
-            &repo,
-            &["config".into(), "core.longpaths".into(), "true".into()],
-        )
-        .await?;
+        let _turn = self.gate.lock().await;
+        self.ensure_longpaths(&repo).await?;
         self.git(
             &repo,
             &[
@@ -128,6 +135,216 @@ impl Worktrees {
             branch,
             task,
         })
+    }
+
+    /// Create a locked, detached checkout at the current tip of the local target branch.
+    pub async fn create_detached(
+        &self,
+        repo: &Path,
+        target: &str,
+    ) -> Result<DetachedWorktree, GitError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "orch-{}-{}-{}",
+            std::process::id(),
+            Timestamp::now().0,
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let (repo, path) = self.prepare_path(repo, &name)?;
+        let _turn = self.gate.lock().await;
+        self.ensure_longpaths(&repo).await?;
+        let commit = crate::rev_parse(&repo, &format!("refs/heads/{target}")).await?;
+        self.git(
+            &repo,
+            &[
+                "-c".into(),
+                "core.longpaths=true".into(),
+                "worktree".into(),
+                "add".into(),
+                "--detach".into(),
+                "--lock".into(),
+                "--reason".into(),
+                "swarm orchestrator".into(),
+                "--".into(),
+                path.clone().into(),
+                commit.clone().into(),
+            ],
+        )
+        .await?;
+        refuse_link(&path)?;
+        let gitfile = Some(read_gitfile(&path.join(".git"))?);
+        Ok(DetachedWorktree {
+            repo,
+            path,
+            commit,
+            gitfile,
+        })
+    }
+
+    /// Move a detached checkout to the latest local target and discard any scratch files.
+    pub async fn refresh_detached(
+        &self,
+        wt: &mut DetachedWorktree,
+        target: &str,
+    ) -> Result<(), GitError> {
+        let commit = crate::rev_parse(&wt.repo, &format!("refs/heads/{target}")).await?;
+        self.reset_detached_to(wt, &commit).await?;
+        wt.commit = commit;
+        Ok(())
+    }
+
+    /// Discard tracked and untracked changes since the question began.
+    pub async fn reset_detached(&self, wt: &DetachedWorktree) -> Result<(), GitError> {
+        self.reset_detached_to(wt, &wt.commit).await
+    }
+
+    async fn reset_detached_to(&self, wt: &DetachedWorktree, commit: &str) -> Result<(), GitError> {
+        wt.validate()?;
+        // An explicit gitfile prevents discovery of an enclosing repo if it went missing.
+        let git_dir = [
+            "--git-dir".into(),
+            ".git".into(),
+            "--work-tree".into(),
+            ".".into(),
+        ];
+        self.git(
+            &wt.path,
+            &[
+                git_dir.as_slice(),
+                &[
+                    "checkout".into(),
+                    "--detach".into(),
+                    "--force".into(),
+                    commit.into(),
+                ],
+            ]
+            .concat(),
+        )
+        .await?;
+        self.git(
+            &wt.path,
+            &[git_dir.as_slice(), &["clean".into(), "-ffdx".into()]].concat(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Find registered orchestrator checkouts under this root whose owner process exited.
+    pub async fn abandoned_detached(&self, repo: &Path) -> Result<Vec<DetachedWorktree>, GitError> {
+        let root = match dunce::canonicalize(&self.root) {
+            Ok(root) => root,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(GitError::Io {
+                    path: self.root.clone(),
+                    source,
+                });
+            }
+        };
+        let repo = absolute_dir(repo)?;
+        if overlaps(&root, &repo) {
+            return Err(GitError::OverlapsRepo { root, repo });
+        }
+        let output = crate::run::run_git(
+            &repo,
+            &[
+                "worktree".into(),
+                "list".into(),
+                "--porcelain".into(),
+                "-z".into(),
+            ],
+            true,
+        )
+        .await?;
+        if !output.outcome.success() {
+            return Err(output.command_error());
+        }
+        if output.outcome.output_capped || output.lines.iter().any(|line| line.truncated) {
+            return Err(GitError::InvalidOutput("worktree list --porcelain"));
+        }
+        let mut abandoned = Vec::new();
+        let mut live = std::collections::HashMap::new();
+        let fields: Vec<_> = output
+            .lines
+            .iter()
+            .filter(|line| line.stream == Stream::Stdout)
+            .map(|line| line.text.as_str())
+            .collect();
+        for record in fields.split(|field| field.is_empty()) {
+            let Some(path) = record
+                .iter()
+                .find_map(|field| field.strip_prefix("worktree "))
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
+            if !path.parent().is_some_and(|parent| same_path(parent, &root)) {
+                continue;
+            }
+            let Some(pid) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(orchestrator_pid)
+            else {
+                continue;
+            };
+            if pid == std::process::id() {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = live.entry(pid) {
+                entry.insert(pid_is_live(pid).await);
+            }
+            if live.get(&pid) == Some(&Some(false)) {
+                let commit = record
+                    .iter()
+                    .find_map(|field| field.strip_prefix("HEAD "))
+                    .unwrap_or_default()
+                    .to_owned();
+                abandoned.push(DetachedWorktree {
+                    repo: repo.clone(),
+                    path,
+                    commit,
+                    gitfile: None,
+                });
+            }
+        }
+        Ok(abandoned)
+    }
+
+    fn prepare_path(&self, repo: &Path, name: &str) -> Result<(PathBuf, PathBuf), GitError> {
+        let repo = absolute_dir(repo)?;
+        std::fs::create_dir_all(&self.root).map_err(|source| GitError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        let root = dunce::canonicalize(&self.root).map_err(|source| GitError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        if overlaps(&root, &repo) {
+            return Err(GitError::OverlapsRepo {
+                root,
+                repo: repo.clone(),
+            });
+        }
+        let path = root.join(name);
+        if path.exists() || path.symlink_metadata().is_ok() {
+            refuse_link(&path)?;
+            return Err(GitError::AlreadyExists(path));
+        }
+        Ok((repo, path))
+    }
+
+    async fn ensure_longpaths(&self, repo: &Path) -> Result<(), GitError> {
+        // Write the setting only when it is missing: every write takes `.git/config`'s lock.
+        if !self.longpaths_enabled(repo).await.unwrap_or(false) {
+            self.git(
+                repo,
+                &["config".into(), "core.longpaths".into(), "true".into()],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Whether `core.longpaths` is on for `repo`.
@@ -189,39 +406,45 @@ impl Worktrees {
     /// Unlock if needed, then remove the worktree. Retries when the folder is still open.
     /// A symlink or junction is never removed.
     pub async fn remove(&self, wt: &Worktree) -> Result<(), GitError> {
-        refuse_link(&wt.path)?;
+        self.remove_path(&wt.repo, &wt.path).await
+    }
+
+    /// Unlock and discard a detached checkout with the same retries as a task worktree.
+    pub async fn remove_detached(&self, wt: &DetachedWorktree) -> Result<(), GitError> {
+        self.remove_path(&wt.repo, &wt.path).await
+    }
+
+    async fn remove_path(&self, repo: &Path, path: &Path) -> Result<(), GitError> {
+        refuse_link(path)?;
+        let _turn = self.gate.lock().await;
         let attempts = self.remove_attempts.max(1);
-        let mut last = self.remove_once(wt).await;
+        let mut last = self.remove_once(repo, path).await;
         for _ in 1..attempts {
             if last.is_ok() {
                 return Ok(());
             }
             tokio::time::sleep(self.remove_wait).await;
-            last = self.remove_once(wt).await;
+            last = self.remove_once(repo, path).await;
         }
         last
     }
 
-    async fn remove_once(&self, wt: &Worktree) -> Result<(), GitError> {
+    async fn remove_once(&self, repo: &Path, path: &Path) -> Result<(), GitError> {
+        refuse_link(path)?;
         let _ = self
             .git(
-                &wt.repo,
-                &[
-                    "worktree".into(),
-                    "unlock".into(),
-                    "--".into(),
-                    wt.path.clone().into(),
-                ],
+                repo,
+                &["worktree".into(), "unlock".into(), "--".into(), path.into()],
             )
             .await;
         self.git(
-            &wt.repo,
+            repo,
             &[
                 "worktree".into(),
                 "remove".into(),
                 "--force".into(),
                 "--".into(),
-                wt.path.clone().into(),
+                path.into(),
             ],
         )
         .await?;
@@ -259,6 +482,9 @@ pub enum GitError {
     /// The path is a symlink or junction. Swarm will not follow it.
     #[error("refusing to touch {0:?}: it is a symlink or junction")]
     RefusingLink(PathBuf),
+    /// A checkout's administrative pointer changed after creation.
+    #[error("orchestrator worktree Git pointer changed: {0:?}")]
+    ChangedGitfile(PathBuf),
     /// `git` exited non-zero.
     #[error("git {command} exited {code:?}\n{stderr}{stdout}")]
     Command {
@@ -321,6 +547,31 @@ fn absolute_dir(path: &Path) -> Result<PathBuf, GitError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn orchestrator_pid(name: &str) -> Option<u32> {
+    let (pid, rest) = name.strip_prefix("orch-")?.split_once('-')?;
+    let (timestamp, sequence) = rest.split_once('-')?;
+    timestamp.parse::<u64>().ok()?;
+    sequence.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
+fn read_gitfile(path: &Path) -> Result<Vec<u8>, GitError> {
+    let io_error = |source| GitError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let metadata = std::fs::symlink_metadata(path).map_err(io_error)?;
+    if is_link(&metadata) || !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err(GitError::ChangedGitfile(path.to_path_buf()));
+    }
+    // A real gitfile contains a single path. Bound the read in case the file was replaced.
+    let mut contents = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(64 * 1024).read_to_end(&mut contents))
+        .map_err(io_error)?;
+    Ok(contents)
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {

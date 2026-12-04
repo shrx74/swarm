@@ -13,13 +13,14 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent, task, watch};
+use swarm_cli::{Cli, agent, preview, recover, run as run_inbox, task, watch};
 use swarm_core::{AgentId, ProviderKind};
 use swarm_platform::process::EndReason;
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
 use swarm_providers::{LoginIsolation, LoginStatus};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
 #[command(name = "swarm-cli", version, about = "Project Swarm, headless")]
@@ -47,6 +48,28 @@ enum Command {
         /// Print one frame and exit.
         #[arg(long)]
         once: bool,
+    },
+    /// Work through the inbox with every logged-in agent: triage, plan, run in parallel, merge.
+    /// Returns when nothing is left to do. Ctrl+C stops every run.
+    Run {
+        /// Main checkout of the game repo (must be on the target branch, no tracked changes).
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Branch to merge into.
+        #[arg(long, default_value = "main")]
+        target: String,
+        /// Project profile (TOML) with the checks to run. Without it no checks run.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
+        /// Folder the worktrees live in (default: C:\swarm-wt, or /tmp/swarm-wt).
+        #[arg(long, value_name = "PATH")]
+        worktree_root: Option<PathBuf>,
+        /// Minutes one worker run may take before its process tree is killed.
+        #[arg(long, default_value_t = 30)]
+        timeout_mins: u64,
+        /// Minutes one orchestrator question (triage or plan) may take.
+        #[arg(long, default_value_t = 10)]
+        orchestrator_timeout_mins: u64,
     },
 }
 
@@ -104,6 +127,24 @@ enum TaskCommand {
         /// Task id, e.g. t7.
         #[arg(value_parser = task::parse_task_id)]
         id: swarm_core::TaskId,
+    },
+    /// Queue a held task again or resubmit a failed top-level task.
+    Requeue(recover::AttemptArgs),
+    /// Send a held result on to verification and merge.
+    Accept {
+        /// Task id, e.g. t7.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+    },
+    /// Delete the attempt's worktree and branch and leave the task failed.
+    Discard(recover::DiscardArgs),
+    /// Serve a task's worktree to the Rojo Studio plugin until Ctrl+C.
+    Preview {
+        /// Task id, e.g. t7.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+        #[command(flatten)]
+        options: preview::PreviewOptions,
     },
     /// Preview conflicts between active task branches and the target.
     Conflicts {
@@ -182,6 +223,15 @@ enum AgentCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Make an agent the orchestrator, or clear the role with --none.
+    Orchestrator {
+        /// Agent id.
+        #[arg(required_unless_present = "none", conflicts_with = "none")]
+        id: Option<AgentId>,
+        /// Clear the orchestrator (no agent has the role).
+        #[arg(long)]
+        none: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -223,6 +273,35 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
         Command::Task(command) => {
             return runtime()?.block_on(task_command(&mut cli, command, &mut out));
         }
+        Command::Run {
+            repo,
+            target,
+            profile,
+            worktree_root,
+            timeout_mins,
+            orchestrator_timeout_mins,
+        } => {
+            let repo =
+                std::path::absolute(&repo).with_context(|| format!("invalid repo {repo:?}"))?;
+            let root = match worktree_root {
+                Some(path) => std::path::absolute(&path)
+                    .with_context(|| format!("invalid worktree folder {path:?}"))?,
+                None => swarm_git::default_root(),
+            };
+            let opts = run_inbox::RunOptions {
+                repo: &repo,
+                target: &target,
+                profile: profile.as_deref(),
+                worktree_root: &root,
+                run_timeout: Duration::from_secs(timeout_mins.max(1).saturating_mul(60)),
+                orchestrator_timeout: Duration::from_secs(
+                    orchestrator_timeout_mins.max(1).saturating_mul(60),
+                ),
+            };
+            runtime()?.block_on(async {
+                run_inbox::run(&mut cli, &opts, cancel_on_ctrl_c(), &mut out).await
+            })?;
+        }
         Command::Agent(command) => match command {
             AgentCommand::Add {
                 provider,
@@ -257,6 +336,9 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::FAILURE);
                 }
                 agent::remove(&cli, &id, keep_profile, &mut out)?;
+            }
+            AgentCommand::Orchestrator { id, none: _ } => {
+                agent::set_orchestrator(&mut cli, id.as_ref(), &mut out)?;
             }
             AgentCommand::Login {
                 id,
@@ -293,6 +375,12 @@ async fn task_command(
         TaskCommand::List { json } => task::list(cli, json, out)?,
         TaskCommand::Cancel { id } => {
             task::cancel(cli, id, out)?;
+        }
+        TaskCommand::Requeue(args) => recover::requeue(cli, &args, out).await?,
+        TaskCommand::Accept { id } => recover::accept(cli, id, out)?,
+        TaskCommand::Discard(args) => recover::discard(cli, &args, out).await?,
+        TaskCommand::Preview { id, options } => {
+            preview::run(cli, id, &options, cancel_on_ctrl_c(), out).await?;
         }
         TaskCommand::Conflicts { repo, target, json } => {
             task::conflicts(cli, &repo, &target, json, out).await?;
@@ -337,6 +425,17 @@ async fn task_command(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cancel_on_ctrl_c() -> CancellationToken {
+    let cancel = CancellationToken::new();
+    let on_ctrl_c = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_ctrl_c.cancel();
+        }
+    });
+    cancel
 }
 
 fn confirm_remove(cli: &Cli, id: &AgentId) -> anyhow::Result<bool> {

@@ -8,12 +8,15 @@
 //! matched exactly, never searched for in free text.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use swarm_core::{Plan, PlanError, SessionId, Timestamp, parse_plan};
+use swarm_core::{AgentId, Plan, PlanError, SessionId, TaskId, Timestamp, parse_plan};
+use swarm_git::{DetachedWorktree, GitError, Worktrees, changed_paths, committed_changed_paths};
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{Provider, ProviderError, RunRequest, RunStatus};
+use swarm_store::{Store, StoreError};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -248,7 +251,7 @@ fn plan_from(answer: &Answer) -> Result<Plan, String> {
     })
 }
 
-fn strip_fence(text: &str) -> &str {
+pub(crate) fn strip_fence(text: &str) -> &str {
     let text = text.trim();
     let Some(body) = text.strip_prefix("```") else {
         return text;
@@ -288,29 +291,362 @@ fn clip(text: &str, max: usize) -> String {
 pub struct CliOrchestrator<'a> {
     provider: &'a dyn Provider,
     ctx: &'a AgentContext,
-    cwd: PathBuf,
-    timeout: Duration,
+    checkout: OrchestratorCheckout<'a>,
     cancel: CancellationToken,
+    had_success: std::sync::atomic::AtomicBool,
+}
+
+/// Detached checkouts shared by questions for one runner.
+pub struct OrchestratorCheckouts {
+    worktrees: Arc<Worktrees>,
+    db: PathBuf,
+    available: Mutex<Vec<PooledCheckout>>,
+}
+
+struct PooledCheckout {
+    worktree: DetachedWorktree,
+    owner: Option<(TaskId, AgentId)>,
+    reusable: bool,
+}
+
+impl PooledCheckout {
+    async fn remove(&self, worktrees: &Worktrees, store: &mut Store) -> Result<bool, StoreError> {
+        let path = self.worktree.path.display();
+        let result = worktrees.remove_detached(&self.worktree).await;
+        let (kind, message) = match &result {
+            Ok(()) => ("worktree", format!("orchestrator worktree removed: {path}")),
+            Err(err) => (
+                "error",
+                format!("orchestrator worktree not removed: {path}: {err}"),
+            ),
+        };
+        store.add_event(
+            kind,
+            self.owner.as_ref().map(|(task, _)| *task),
+            self.owner.as_ref().map(|(_, agent)| agent),
+            &message,
+        )?;
+        Ok(result.is_ok())
+    }
+}
+
+/// A question has exclusive use of its checkout until its final reset has finished.
+struct CheckoutLease<'a> {
+    pool: &'a OrchestratorCheckouts,
+    checkout: Option<PooledCheckout>,
+}
+
+impl Drop for CheckoutLease<'_> {
+    fn drop(&mut self) {
+        if let Some(checkout) = self.checkout.take() {
+            self.pool.available().push(checkout);
+        }
+    }
+}
+
+impl OrchestratorCheckouts {
+    /// Use the runner's worktree manager and event log.
+    pub fn new(worktrees: Arc<Worktrees>, db: PathBuf) -> Self {
+        Self {
+            worktrees,
+            db,
+            available: Mutex::default(),
+        }
+    }
+
+    fn available(&self) -> MutexGuard<'_, Vec<PooledCheckout>> {
+        self.available
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lease(&self, checkout: PooledCheckout) -> CheckoutLease<'_> {
+        CheckoutLease {
+            pool: self,
+            checkout: Some(checkout),
+        }
+    }
+
+    fn take_reusable(&self) -> Option<CheckoutLease<'_>> {
+        let mut available = self.available();
+        let index = available.iter().rposition(|checkout| checkout.reusable)?;
+        let mut checkout = available.swap_remove(index);
+        // A dropped question still returns the checkout for shutdown cleanup.
+        checkout.reusable = false;
+        Some(self.lease(checkout))
+    }
+
+    pub(crate) async fn recover(&self, repo: &Path, store: &mut Store) -> Result<(), StoreError> {
+        match self.worktrees.abandoned_detached(repo).await {
+            Ok(worktrees) => {
+                let mut result = Ok(());
+                for worktree in worktrees {
+                    let mut lease = self.lease(PooledCheckout {
+                        worktree,
+                        owner: None,
+                        reusable: false,
+                    });
+                    result = self.remove_lease(&mut lease, store).await.and(result);
+                }
+                result
+            }
+            Err(err) => {
+                store.add_event(
+                    "warning",
+                    None,
+                    None,
+                    &format!("could not find abandoned orchestrator worktrees: {err}"),
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn remove_lease(
+        &self,
+        lease: &mut CheckoutLease<'_>,
+        store: &mut Store,
+    ) -> Result<(), StoreError> {
+        if let Some(checkout) = &lease.checkout
+            && checkout.remove(&self.worktrees, store).await?
+        {
+            lease.checkout = None;
+        }
+        Ok(())
+    }
+
+    /// Remove all checkouts after the runner has waited for its questions to finish.
+    pub async fn cleanup(&self, store: &mut Store) -> Result<(), StoreError> {
+        let mut available = std::mem::take(&mut *self.available());
+        for checkout in &mut available {
+            checkout.reusable = false;
+        }
+        let pending = available
+            .into_iter()
+            .map(|checkout| self.lease(checkout))
+            .collect::<Vec<_>>();
+        let mut result = Ok(());
+        for mut lease in pending {
+            result = self.remove_lease(&mut lease, store).await.and(result);
+        }
+        result
+    }
+}
+
+impl Drop for OrchestratorCheckouts {
+    fn drop(&mut self) {
+        let checkouts = std::mem::take(
+            self.available
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if checkouts.is_empty() {
+            return;
+        }
+        let root = self.worktrees.root().to_path_buf();
+        let db = self.db.clone();
+        // The caller's runtime may itself be shutting down. Join a cleanup thread with its
+        // own runtime so Git can finish even when dropped from a current-thread runtime.
+        let thread = std::thread::Builder::new()
+            .name("swarm-orchestrator-cleanup".into())
+            .spawn(move || {
+                // A worker may still hold the old manager's gate while its runtime is
+                // dropping it. These removals only touch this pool's own checkouts.
+                let worktrees = Worktrees::new(root).map_err(std::io::Error::other)?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let mut store = Store::open(&db);
+                    for checkout in checkouts {
+                        match &mut store {
+                            Ok(store) => {
+                                if let Err(err) = checkout.remove(&worktrees, store).await {
+                                    eprintln!("could not log orchestrator worktree cleanup: {err}");
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("could not open orchestrator worktree event log: {err}");
+                                if let Err(err) =
+                                    worktrees.remove_detached(&checkout.worktree).await
+                                {
+                                    eprintln!(
+                                        "orchestrator worktree not removed: {}: {err}",
+                                        checkout.worktree.path.display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+                Ok::<_, std::io::Error>(())
+            });
+        match thread.map(|thread| thread.join()) {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) | Err(err) => {
+                eprintln!("could not start orchestrator worktree cleanup: {err}")
+            }
+            Ok(Err(_)) => eprintln!("orchestrator worktree cleanup thread stopped"),
+        }
+    }
+}
+
+/// Where questions run and how their worktree events are attributed.
+pub struct OrchestratorCheckout<'a> {
+    /// Shared checkout pool for this runner.
+    pub pool: &'a OrchestratorCheckouts,
+    /// The game's main checkout.
+    pub repo: &'a Path,
+    /// Local branch to snapshot for each question.
+    pub target: &'a str,
+    /// Deadline for the provider process.
+    pub timeout: Duration,
+    /// Task being triaged, planned or reviewed.
+    pub task: TaskId,
+    /// Agent answering the question.
+    pub agent: &'a AgentId,
 }
 
 impl<'a> CliOrchestrator<'a> {
-    /// Ask through `provider` in `cwd` (a folder the orchestrator may read; it is told not to
-    /// edit anything), each call limited to `timeout`.
+    /// Ask through `provider`, leasing a detached checkout for each question.
     pub fn new(
         provider: &'a dyn Provider,
         ctx: &'a AgentContext,
-        cwd: PathBuf,
-        timeout: Duration,
+        checkout: OrchestratorCheckout<'a>,
         cancel: CancellationToken,
     ) -> Self {
         Self {
             provider,
             ctx,
-            cwd,
-            timeout,
+            checkout,
             cancel,
+            had_success: std::sync::atomic::AtomicBool::new(false),
         }
     }
+
+    /// Whether the provider completed a call, even if its answer failed validation.
+    pub(crate) fn had_success(&self) -> bool {
+        self.had_success.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn log(&self, store: &Store, kind: &str, message: &str) -> Result<(), StoreError> {
+        store.add_event(
+            kind,
+            Some(self.checkout.task),
+            Some(self.checkout.agent),
+            message,
+        )?;
+        Ok(())
+    }
+
+    async fn inspect(
+        &self,
+        store: &mut Store,
+        worktree: &DetachedWorktree,
+    ) -> Result<(), StoreError> {
+        let path = worktree.path.display();
+        match checkout_changes(worktree).await {
+            Ok(paths) => {
+                for file in paths {
+                    self.log(
+                        store,
+                        "warning",
+                        &format!("orchestrator changed {file:?} in {path}"),
+                    )?;
+                }
+                Ok(())
+            }
+            Err(err) => self.log(
+                store,
+                "warning",
+                &format!("could not inspect orchestrator worktree {path}: {err}"),
+            ),
+        }
+    }
+
+    async fn discard(
+        &self,
+        store: &mut Store,
+        lease: &mut CheckoutLease<'_>,
+        err: &GitError,
+    ) -> Result<(), StoreError> {
+        let warning = if let Some(checkout) = &lease.checkout {
+            self.log(
+                store,
+                "warning",
+                &format!(
+                    "could not reset orchestrator worktree {}: {err}",
+                    checkout.worktree.path.display()
+                ),
+            )
+        } else {
+            Ok(())
+        };
+        self.checkout
+            .pool
+            .remove_lease(lease, store)
+            .await
+            .and(warning)
+    }
+
+    async fn acquire(&self, store: &mut Store) -> Result<CheckoutLease<'_>, ProviderError> {
+        let checkout = &self.checkout;
+        let pool = checkout.pool;
+        if let Some(mut lease) = pool.take_reusable()
+            && let Some(entry) = &mut lease.checkout
+        {
+            match pool
+                .worktrees
+                .refresh_detached(&mut entry.worktree, checkout.target)
+                .await
+            {
+                Ok(()) => return Ok(lease),
+                Err(err) => self
+                    .discard(store, &mut lease, &err)
+                    .await
+                    .map_err(worktree_error)?,
+            }
+        }
+        let worktree = pool
+            .worktrees
+            .create_detached(checkout.repo, checkout.target)
+            .await
+            .map_err(worktree_error)?;
+        let path = worktree.path.display();
+        let created = self.log(
+            store,
+            "worktree",
+            &format!("created orchestrator worktree {path}"),
+        );
+        let mut lease = pool.lease(PooledCheckout {
+            worktree,
+            owner: Some((checkout.task, checkout.agent.clone())),
+            reusable: false,
+        });
+        if let Some(entry) = &lease.checkout
+            && let Err(err) = pool.worktrees.reset_detached(&entry.worktree).await
+        {
+            self.discard(store, &mut lease, &err)
+                .await
+                .map_err(worktree_error)?;
+            return Err(worktree_error(err));
+        }
+        created.map_err(worktree_error)?;
+        Ok(lease)
+    }
+}
+
+async fn checkout_changes(worktree: &DetachedWorktree) -> Result<Vec<String>, GitError> {
+    worktree.validate()?;
+    let mut paths = changed_paths(&worktree.path).await?;
+    paths.extend(committed_changed_paths(&worktree.path, &worktree.commit).await?);
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn worktree_error(err: impl std::fmt::Display) -> ProviderError {
+    ProviderError::InvalidRequest(format!("orchestrator worktree: {err}"))
 }
 
 impl Orchestrator for CliOrchestrator<'_> {
@@ -320,23 +656,46 @@ impl Orchestrator for CliOrchestrator<'_> {
         schema: Option<serde_json::Value>,
         resume: Option<SessionId>,
     ) -> Result<Answer, ProviderError> {
+        let checkout = &self.checkout;
+        let mut store = Store::open(&checkout.pool.db).map_err(worktree_error)?;
+        let mut lease = self.acquire(&mut store).await?;
+        let entry = lease
+            .checkout
+            .as_mut()
+            .ok_or_else(|| worktree_error("missing checkout"))?;
         let request = RunRequest {
             prompt,
-            worktree: self.cwd.clone(),
+            worktree: entry.worktree.path.clone(),
+            read_only: true,
             resume,
             output_schema: schema,
-            timeout: self.timeout,
+            timeout: checkout.timeout,
         };
-        // Nobody watches the live events of an orchestrator question; a closed receiver is fine.
+        // Nobody watches the live events of an orchestrator question.
         let (events, _) = mpsc::channel(1);
-        let summary = driver::run(
-            self.provider,
-            self.ctx,
-            request,
-            events,
-            self.cancel.clone(),
-        )
-        .await?;
+        let cancel = self.cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let summary = driver::run(self.provider, self.ctx, request, events, cancel).await;
+        // Finish both steps even when the provider fails, times out, or is cancelled.
+        let inspection = self.inspect(&mut store, &entry.worktree).await;
+        match checkout
+            .pool
+            .worktrees
+            .reset_detached(&entry.worktree)
+            .await
+        {
+            Ok(()) => entry.reusable = true,
+            Err(err) => self
+                .discard(&mut store, &mut lease, &err)
+                .await
+                .map_err(worktree_error)?,
+        }
+        inspection.map_err(worktree_error)?;
+        let summary = summary?;
+        if summary.status == RunStatus::Success {
+            self.had_success
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(Answer {
             status: summary.status,
             session_id: summary.session_id,

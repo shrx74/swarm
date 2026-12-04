@@ -4,13 +4,27 @@
 //! [`EngineHandle::try_recv`]s events. Store failures become [`Event::Error`]; the thread stays up
 //! until [`Command::Shutdown`].
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use swarm_core::TaskId;
-use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, Store};
+use swarm_core::{AgentId, ProviderKind, TaskId, TaskState};
+use swarm_platform::profiles::AppDirs;
+use swarm_providers::driver::{self, AgentContext};
+use swarm_providers::{LoginIsolation, LoginStatus, Provider};
+use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, NewAgent, Store};
+use tokio_util::sync::CancellationToken;
+
+use crate::checks::ProjectProfile;
+use crate::preview::{
+    DEFAULT_PROJECT_FILE, PortPool, PreviewServer, previewable_state, profile_has_rojo,
+    start_managed, stop_managed,
+};
+use crate::runner::{Runner, RunnerAgent, RunnerConfig};
 
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -21,6 +35,37 @@ pub const SNAPSHOT_REFRESH: Duration = Duration::from_secs(1);
 /// How many recent events a board snapshot carries.
 pub const SNAPSHOT_EVENT_LIMIT: usize = 200;
 
+/// How many live-output lines are kept per agent in a snapshot (newest last).
+pub const AGENT_OUTPUT_LIMIT: usize = 200;
+
+/// Event kinds that count as per-agent live output.
+pub const AGENT_OUTPUT_KINDS: &[&str] = &["text", "tool", "warning", "error", "rate_limit"];
+
+/// How long a login-status check may take.
+pub const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// [`Event::LoginStatus`] value while a check is in flight (M5.2b).
+pub const LOGIN_STATUS_CHECKING: &str = "checking…";
+
+/// Idle poll interval while the runner is alive and waiting for new tasks (M5.4b).
+pub const RUNNER_IDLE_POLL: Duration = Duration::from_secs(1);
+
+/// Default deadline for one worker run started from the app.
+pub const DEFAULT_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Default deadline for one orchestrator question started from the app.
+pub const DEFAULT_ORCHESTRATOR_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Diff text larger than this is truncated on a char boundary before it reaches the UI.
+pub const DIFF_TEXT_CAP: usize = 2 * 1024 * 1024;
+
+/// Merge target used for [`Command::LoadDiff`] when no runner has been started yet.
+pub const DEFAULT_DIFF_TARGET: &str = "main";
+
+/// Builds a provider adapter for `(kind, model override)`.
+pub type ProviderFactory =
+    Arc<dyn Fn(ProviderKind, Option<String>) -> Box<dyn Provider> + Send + Sync>;
+
 /// Commands the UI (or tests) may send. All are handled off the UI thread.
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -28,8 +73,99 @@ pub enum Command {
     Refresh,
     /// Queue a task. Emits [`Event::TaskQueued`] then a snapshot on success.
     SubmitTask(String),
+    /// Add an agent and create its profile folder.
+    AddAgent {
+        /// Unique id (also the profile folder name).
+        id: String,
+        /// Which CLI.
+        provider: ProviderKind,
+        /// Name shown in the UI (blank → the id).
+        display_name: String,
+        /// Parallel runs on this login (1–16 in the store; the UI offers 1–8).
+        concurrency_cap: u8,
+        /// Model override.
+        model: Option<String>,
+        /// Make it the orchestrator (first Claude also becomes orchestrator when none is set).
+        orchestrator: bool,
+    },
+    /// Remove an agent and its profile folder.
+    RemoveAgent {
+        /// Agent id.
+        id: String,
+    },
+    /// Make `id` the orchestrator, or clear the role with `None`.
+    SetOrchestrator {
+        /// Agent id, or `None` to clear.
+        id: Option<String>,
+    },
+    /// Ask the provider CLI whether this agent's profile is logged in.
+    CheckLogin {
+        /// Agent id.
+        id: String,
+    },
+    /// Start the inbox runner on its own thread (only one at a time).
+    StartRunner {
+        /// Main checkout of the game repo.
+        repo: PathBuf,
+        /// Branch merged into.
+        target: String,
+        /// Project profile with checks; `None` merges without checks.
+        profile: Option<PathBuf>,
+        /// Folder for worktrees; `None` uses [`swarm_git::default_root`].
+        worktree_root: Option<PathBuf>,
+    },
+    /// Cancel the running inbox runner, if any.
+    StopRunner,
+    /// Load a unified diff for a task's worktree branch vs the runner's merge target.
+    LoadDiff {
+        /// Task id (`TaskId.0`).
+        task: u64,
+    },
+    /// Throw away a held attempt and queue the task again, or resubmit a failed task.
+    RequeueTask {
+        /// Task to requeue / resubmit.
+        task: TaskId,
+    },
+    /// Send a held result on to verification and merge.
+    AcceptTask {
+        /// Held task to accept.
+        task: TaskId,
+    },
+    /// Throw away the attempt and leave the task failed.
+    DiscardTask {
+        /// Held or failed task to discard.
+        task: TaskId,
+    },
+    /// Remember the repo and worktree root without starting the runner (tests / recovery).
+    SetRepo {
+        /// Main checkout of the game repo.
+        repo: PathBuf,
+        /// Folder for worktrees.
+        worktree_root: PathBuf,
+    },
+    /// Start `rojo serve` for a task worktree (running / reviewing / held).
+    StartPreview {
+        /// Task whose worktree should be served.
+        task: TaskId,
+        /// Rojo program to run. Empty string means the engine's default (`"rojo"` on `PATH`).
+        rojo: String,
+    },
+    /// Stop a task's preview server and free its port.
+    StopPreview {
+        /// Task whose preview should stop.
+        task: TaskId,
+    },
     /// Stop the background thread.
     Shutdown,
+}
+
+/// Diff payload for [`Event::Diff`]: either the text or a one-line reason it is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffBody {
+    /// Unified diff text (may be truncated at [`DIFF_TEXT_CAP`]).
+    Text(String),
+    /// One-line reason the diff could not be produced.
+    Unavailable(String),
 }
 
 /// Plain agent row for the UI. Built from [`swarm_store::BoardAgent`].
@@ -92,6 +228,8 @@ pub struct TaskRow {
     pub agent_id: Option<String>,
     /// Task branch name, if any.
     pub branch: Option<String>,
+    /// Whether the recorded worktree folder still exists on disk.
+    pub has_worktree: bool,
 }
 
 impl From<&BoardTask> for TaskRow {
@@ -103,6 +241,7 @@ impl From<&BoardTask> for TaskRow {
             reason: t.reason.clone(),
             agent_id: t.agent_id.as_ref().map(|id| id.as_str().to_owned()),
             branch: t.branch.clone(),
+            has_worktree: false,
         }
     }
 }
@@ -146,6 +285,9 @@ pub struct Snapshot {
     pub tasks: Vec<TaskRow>,
     /// Recent events, newest first (up to [`SNAPSHOT_EVENT_LIMIT`]).
     pub events: Vec<EventRow>,
+    /// Per-agent live output lines (kinds in [`AGENT_OUTPUT_KINDS`]), newest last,
+    /// at most [`AGENT_OUTPUT_LIMIT`] each.
+    pub agent_output: BTreeMap<String, Vec<EventRow>>,
 }
 
 impl From<&BoardSnapshot> for Snapshot {
@@ -154,6 +296,7 @@ impl From<&BoardSnapshot> for Snapshot {
             agents: board.agents.iter().map(AgentRow::from).collect(),
             tasks: board.tasks.iter().map(TaskRow::from).collect(),
             events: board.events.iter().map(EventRow::from).collect(),
+            agent_output: BTreeMap::new(),
         }
     }
 }
@@ -165,6 +308,50 @@ pub enum Event {
     Snapshot(Snapshot),
     /// A task was accepted into the inbox.
     TaskQueued(TaskId),
+    /// Login-status check result for one agent.
+    LoginStatus {
+        /// Agent id.
+        id: String,
+        /// Human-readable status (`logged in`, `logged out`, …).
+        status: String,
+    },
+    /// Inbox runner started, stopped, finished, or failed to start.
+    RunnerState {
+        /// Whether a runner thread is currently active.
+        running: bool,
+        /// Short status for the run bar.
+        message: String,
+    },
+    /// Diff for one task (from [`Command::LoadDiff`]).
+    Diff {
+        /// Task that was requested.
+        task: TaskId,
+        /// Diff text or a clear unavailable reason.
+        body: DiffBody,
+    },
+    /// Result of a recover action ([`Command::RequeueTask`] / Accept / Discard).
+    TaskAction {
+        /// Task the action was about.
+        task: TaskId,
+        /// Human-readable outcome (success or why it was refused).
+        message: String,
+    },
+    /// Rojo preview started, stopped, or failed for a task ([`Command::StartPreview`]).
+    Preview {
+        /// Task the preview belongs to.
+        task: TaskId,
+        /// Listening port while serving; `None` after stop or failure.
+        port: Option<u16>,
+        /// Human-readable status (`serving on port …`, `stopped`, …).
+        message: String,
+    },
+    /// Whether the loaded project profile runs Rojo (so the app may offer Preview).
+    ///
+    /// Emitted when [`Command::StartRunner`] loads a profile (including `None` → no checks).
+    PreviewAvailable {
+        /// `true` when the profile's checks include a `rojo` program.
+        rojo: bool,
+    },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -183,18 +370,19 @@ pub struct EngineService;
 impl EngineService {
     /// Spawn one background thread that owns a Tokio runtime and the store at `data_dir`.
     ///
-    /// `waker` is called after every event is queued so the UI can request a repaint. Store open
-    /// failures become [`Event::Error`]; this returns [`Err`] only if the thread itself cannot
-    /// start.
+    /// `providers` builds adapters for login checks (and later dispatch). `waker` is called after
+    /// every event is queued so the UI can request a repaint. Store open failures become
+    /// [`Event::Error`]; this returns [`Err`] only if the thread itself cannot start.
     pub fn start(
         data_dir: PathBuf,
         waker: Box<dyn Fn() + Send>,
+        providers: ProviderFactory,
     ) -> Result<EngineHandle, ServiceError> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let join = thread::Builder::new()
             .name("swarm-engine".into())
-            .spawn(move || engine_thread(data_dir, cmd_rx, event_tx, waker))
+            .spawn(move || engine_thread(data_dir, cmd_rx, event_tx, waker, providers))
             .map_err(|e| ServiceError::Spawn(e.to_string()))?;
         Ok(EngineHandle {
             cmd_tx,
@@ -262,7 +450,18 @@ fn engine_thread(
     cmd_rx: Receiver<Command>,
     event_tx: Sender<Event>,
     waker: Box<dyn Fn() + Send>,
+    providers: ProviderFactory,
 ) {
+    // Shareable waker so the runner thread can emit RunnerState without blocking the engine.
+    let waker: Arc<dyn Fn() + Send + Sync> = {
+        let inner = Mutex::new(waker);
+        Arc::new(move || {
+            if let Ok(guard) = inner.lock() {
+                (guard)();
+            }
+        })
+    };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("swarm-engine-tokio")
@@ -279,7 +478,21 @@ fn engine_thread(
             return;
         }
     };
-    let _runtime = runtime;
+
+    // `data_dir` is already the AppDirs root (chosen by the app or a test). Skip the under-temp
+    // check by passing a path that cannot contain it.
+    let app = match AppDirs::new(data_dir.clone(), Path::new("__swarm_no_temp_check__")) {
+        Ok(app) => app,
+        Err(e) => {
+            emit(
+                &event_tx,
+                &waker,
+                Event::Error(format!("could not open the data folder: {e}")),
+            );
+            drain_until_shutdown(&cmd_rx);
+            return;
+        }
+    };
 
     let mut store = match open_store(&data_dir) {
         Ok(store) => Some(store),
@@ -289,13 +502,66 @@ fn engine_thread(
         }
     };
     let mut last_snapshot: Option<Snapshot> = None;
+    let mut active_runner: Option<ActiveRunner> = None;
+    // Branch the last successfully started runner merges into; DEFAULT_DIFF_TARGET until then.
+    let mut merge_target = DEFAULT_DIFF_TARGET.to_owned();
+    // Repo + worktree root from the last successful StartRunner (or SetRepo).
+    let mut runner_paths: Option<RunnerPaths> = None;
+    // Per-task Rojo preview servers (M6.3c).
+    let mut previews = ActivePreviews::default();
+    // Login checks run on the tokio runtime so the engine thread stays free (M5.2b).
+    let login_cancel = CancellationToken::new();
+    let login_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let mut login_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
     }
 
     loop {
+        reap_runner_if_finished(&mut active_runner, &event_tx, &waker);
+        login_tasks.retain(|task| !task.is_finished());
+        if let Some(store) = store.as_mut() {
+            reap_previews(PreviewCtx {
+                store,
+                runtime: &runtime,
+                previews: &mut previews,
+                last_snapshot: &mut last_snapshot,
+                event_tx: &event_tx,
+                waker: &waker,
+            });
+        }
         match cmd_rx.recv_timeout(SNAPSHOT_REFRESH) {
-            Ok(Command::Shutdown) => break,
+            Ok(Command::Shutdown) => {
+                login_cancel.cancel();
+                for task in login_tasks.drain(..) {
+                    let _ = runtime.block_on(task);
+                }
+                if let Some(store) = store.as_mut() {
+                    stop_all_previews(PreviewCtx {
+                        store,
+                        runtime: &runtime,
+                        previews: &mut previews,
+                        last_snapshot: &mut last_snapshot,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    });
+                } else {
+                    drop_all_previews(&runtime, &mut previews);
+                }
+                if let Some(runner) = active_runner.take() {
+                    runner.cancel.cancel();
+                    let _ = runner.join.join();
+                    emit(
+                        &event_tx,
+                        &waker,
+                        Event::RunnerState {
+                            running: false,
+                            message: "runner stopped".into(),
+                        },
+                    );
+                }
+                break;
+            }
             Ok(Command::Refresh) => match store.as_ref() {
                 Some(store) => {
                     push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
@@ -308,14 +574,1147 @@ fn engine_thread(
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
+            Ok(Command::AddAgent {
+                id,
+                provider,
+                display_name,
+                concurrency_cap,
+                model,
+                orchestrator,
+            }) => match store.as_mut() {
+                Some(store) => add_agent(
+                    store,
+                    &app,
+                    &providers,
+                    AddAgentArgs {
+                        id,
+                        provider,
+                        display_name,
+                        concurrency_cap,
+                        model,
+                        orchestrator,
+                    },
+                    &mut last_snapshot,
+                    &event_tx,
+                    &waker,
+                ),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::RemoveAgent { id }) => match store.as_mut() {
+                Some(store) => {
+                    remove_agent(store, &app, &id, &mut last_snapshot, &event_tx, &waker);
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::SetOrchestrator { id }) => match store.as_mut() {
+                Some(store) => {
+                    set_orchestrator(store, id.as_deref(), &mut last_snapshot, &event_tx, &waker);
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::CheckLogin { id }) => match store.as_ref() {
+                Some(store) => {
+                    if let Some(task) = start_check_login(
+                        CheckLoginCtx {
+                            store,
+                            app: &app,
+                            providers: &providers,
+                            runtime: &runtime,
+                            login_cancel: &login_cancel,
+                            login_inflight: &login_inflight,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        &id,
+                    ) {
+                        login_tasks.push(task);
+                    }
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::StartRunner {
+                repo,
+                target,
+                profile,
+                worktree_root,
+            }) => match store.as_ref() {
+                Some(store) => {
+                    let paths = RunnerPaths {
+                        repo: repo.clone(),
+                        worktree_root: worktree_root
+                            .clone()
+                            .unwrap_or_else(swarm_git::default_root),
+                    };
+                    let started = start_runner(
+                        StartRunnerCtx {
+                            store,
+                            app: &app,
+                            providers: &providers,
+                            data_dir: &data_dir,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        StartRunnerArgs {
+                            repo,
+                            target: target.clone(),
+                            profile,
+                            worktree_root,
+                        },
+                        &mut active_runner,
+                    );
+                    if started {
+                        merge_target = if target.trim().is_empty() {
+                            DEFAULT_DIFF_TARGET.to_owned()
+                        } else {
+                            target
+                        };
+                        runner_paths = Some(paths);
+                    }
+                }
+                None => emit(
+                    &event_tx,
+                    &waker,
+                    Event::RunnerState {
+                        running: false,
+                        message: "store is not open".into(),
+                    },
+                ),
+            },
+            Ok(Command::StopRunner) => {
+                if let Some(store) = store.as_mut() {
+                    stop_all_previews(PreviewCtx {
+                        store,
+                        runtime: &runtime,
+                        previews: &mut previews,
+                        last_snapshot: &mut last_snapshot,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    });
+                } else {
+                    drop_all_previews(&runtime, &mut previews);
+                }
+                stop_runner(&mut active_runner, &event_tx, &waker);
+            }
+            Ok(Command::StartPreview { task, rojo }) => match store.as_mut() {
+                Some(store) => start_preview(
+                    PreviewCtx {
+                        store,
+                        runtime: &runtime,
+                        previews: &mut previews,
+                        last_snapshot: &mut last_snapshot,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    },
+                    task,
+                    &rojo,
+                ),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::StopPreview { task }) => match store.as_mut() {
+                Some(store) => {
+                    if !stop_preview_if_any(
+                        PreviewCtx {
+                            store,
+                            runtime: &runtime,
+                            previews: &mut previews,
+                            last_snapshot: &mut last_snapshot,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        task,
+                    ) {
+                        emit(
+                            &event_tx,
+                            &waker,
+                            Event::Error(format!("no preview running for {task}")),
+                        );
+                    }
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::LoadDiff { task }) => match store.as_ref() {
+                Some(store) => load_diff(
+                    store,
+                    &runtime,
+                    TaskId(task),
+                    &merge_target,
+                    &event_tx,
+                    &waker,
+                ),
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::SetRepo {
+                repo,
+                worktree_root,
+            }) => {
+                runner_paths = Some(RunnerPaths {
+                    repo,
+                    worktree_root,
+                });
+            }
+            Ok(Command::RequeueTask { task }) => match store.as_mut() {
+                Some(store) => {
+                    stop_preview_if_any(
+                        PreviewCtx {
+                            store,
+                            runtime: &runtime,
+                            previews: &mut previews,
+                            last_snapshot: &mut last_snapshot,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        task,
+                    );
+                    recover_requeue(
+                        store,
+                        &runtime,
+                        runner_paths.as_ref(),
+                        task,
+                        &mut last_snapshot,
+                        &event_tx,
+                        &waker,
+                    );
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::AcceptTask { task }) => match store.as_mut() {
+                Some(store) => {
+                    recover_accept(store, task, &mut last_snapshot, &event_tx, &waker);
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::DiscardTask { task }) => match store.as_mut() {
+                Some(store) => {
+                    stop_preview_if_any(
+                        PreviewCtx {
+                            store,
+                            runtime: &runtime,
+                            previews: &mut previews,
+                            last_snapshot: &mut last_snapshot,
+                            event_tx: &event_tx,
+                            waker: &waker,
+                        },
+                        task,
+                    );
+                    recover_discard(
+                        store,
+                        &runtime,
+                        runner_paths.as_ref(),
+                        task,
+                        &mut last_snapshot,
+                        &event_tx,
+                        &waker,
+                    );
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(store) = store.as_ref() {
                     push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                login_cancel.cancel();
+                for task in login_tasks.drain(..) {
+                    let _ = runtime.block_on(task);
+                }
+                if let Some(store) = store.as_mut() {
+                    stop_all_previews(PreviewCtx {
+                        store,
+                        runtime: &runtime,
+                        previews: &mut previews,
+                        last_snapshot: &mut last_snapshot,
+                        event_tx: &event_tx,
+                        waker: &waker,
+                    });
+                } else {
+                    drop_all_previews(&runtime, &mut previews);
+                }
+                if let Some(runner) = active_runner.take() {
+                    runner.cancel.cancel();
+                    let _ = runner.join.join();
+                }
+                break;
+            }
         }
     }
+}
+
+/// Background inbox runner owned by the engine thread.
+struct ActiveRunner {
+    cancel: CancellationToken,
+    join: JoinHandle<Result<(), String>>,
+}
+
+/// Running Rojo preview servers owned by the engine thread.
+#[derive(Default)]
+struct ActivePreviews {
+    pool: PortPool,
+    servers: BTreeMap<TaskId, PreviewServer>,
+}
+
+/// Repo paths remembered from [`Command::StartRunner`] / [`Command::SetRepo`] for recovery.
+#[derive(Debug, Clone)]
+struct RunnerPaths {
+    repo: PathBuf,
+    worktree_root: PathBuf,
+}
+
+struct StartRunnerArgs {
+    repo: PathBuf,
+    target: String,
+    profile: Option<PathBuf>,
+    worktree_root: Option<PathBuf>,
+}
+
+struct StartRunnerCtx<'a> {
+    store: &'a Store,
+    app: &'a AppDirs,
+    providers: &'a ProviderFactory,
+    data_dir: &'a Path,
+    event_tx: &'a Sender<Event>,
+    waker: &'a Arc<dyn Fn() + Send + Sync>,
+}
+
+fn reap_runner_if_finished(
+    active: &mut Option<ActiveRunner>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let finished = active.as_ref().is_some_and(|r| r.join.is_finished());
+    if !finished {
+        return;
+    }
+    let Some(runner) = active.take() else {
+        return;
+    };
+    let message = match runner.join.join() {
+        Ok(Ok(())) => "runner finished".into(),
+        Ok(Err(err)) => format!("runner error: {err}"),
+        Err(_) => "runner thread panicked".into(),
+    };
+    emit(
+        event_tx,
+        waker,
+        Event::RunnerState {
+            running: false,
+            message,
+        },
+    );
+}
+
+fn stop_runner(
+    active: &mut Option<ActiveRunner>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let Some(runner) = active.as_ref() else {
+        emit(
+            event_tx,
+            waker,
+            Event::RunnerState {
+                running: false,
+                message: "runner is not running".into(),
+            },
+        );
+        return;
+    };
+    if runner.cancel.is_cancelled() {
+        emit(
+            event_tx,
+            waker,
+            Event::RunnerState {
+                running: true,
+                message: "runner is stopping".into(),
+            },
+        );
+        return;
+    }
+    runner.cancel.cancel();
+    emit(
+        event_tx,
+        waker,
+        Event::RunnerState {
+            running: true,
+            message: "runner stopping".into(),
+        },
+    );
+}
+
+/// Returns whether the runner thread was actually started.
+fn start_runner(
+    ctx: StartRunnerCtx<'_>,
+    args: StartRunnerArgs,
+    active: &mut Option<ActiveRunner>,
+) -> bool {
+    reap_runner_if_finished(active, ctx.event_tx, ctx.waker);
+    if active.is_some() {
+        emit(
+            ctx.event_tx,
+            ctx.waker,
+            Event::RunnerState {
+                running: true,
+                message: "a runner is already running".into(),
+            },
+        );
+        return false;
+    }
+
+    let profile = match args.profile.as_ref() {
+        Some(path) => match ProjectProfile::load(path) {
+            Ok(profile) => profile,
+            Err(err) => {
+                emit(
+                    ctx.event_tx,
+                    ctx.waker,
+                    Event::PreviewAvailable { rojo: false },
+                );
+                emit(
+                    ctx.event_tx,
+                    ctx.waker,
+                    Event::RunnerState {
+                        running: false,
+                        message: format!("could not load profile: {err}"),
+                    },
+                );
+                return false;
+            }
+        },
+        None => ProjectProfile::without_checks("none"),
+    };
+    emit(
+        ctx.event_tx,
+        ctx.waker,
+        Event::PreviewAvailable {
+            rojo: profile_has_rojo(&profile),
+        },
+    );
+
+    // Fast path only: build agent handles without login checks (those run on the runner thread).
+    let agents =
+        match build_runner_agents(ctx.store, ctx.app, ctx.providers, ctx.event_tx, ctx.waker) {
+            Ok(agents) => agents,
+            Err(err) => {
+                emit(
+                    ctx.event_tx,
+                    ctx.waker,
+                    Event::RunnerState {
+                        running: false,
+                        message: err,
+                    },
+                );
+                return false;
+            }
+        };
+    if agents.is_empty() {
+        emit(
+            ctx.event_tx,
+            ctx.waker,
+            Event::RunnerState {
+                running: false,
+                message: "no agents configured; add one before starting".into(),
+            },
+        );
+        return false;
+    }
+
+    let orchestrator = match ctx.store.orchestrator() {
+        Ok(orch) => orch.map(|a| a.id),
+        Err(err) => {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::RunnerState {
+                    running: false,
+                    message: err.to_string(),
+                },
+            );
+            return false;
+        }
+    };
+
+    let worktree_root = args.worktree_root.unwrap_or_else(swarm_git::default_root);
+    let db = ctx.data_dir.join(DB_FILE);
+    let cfg = RunnerConfig {
+        db,
+        repo: args.repo,
+        target: args.target,
+        worktree_root,
+        profile,
+        run_timeout: DEFAULT_RUN_TIMEOUT,
+        orchestrator_timeout: DEFAULT_ORCHESTRATOR_TIMEOUT,
+        rate_limit_backoff: crate::runner::DEFAULT_RATE_LIMIT_BACKOFF,
+        max_retries: crate::runner::DEFAULT_MAX_RETRIES,
+        simple_file_limit: crate::runner::DEFAULT_SIMPLE_FILE_LIMIT,
+        conflict_scan_every: crate::runner::DEFAULT_CONFLICT_SCAN_EVERY,
+    };
+    let cancel = CancellationToken::new();
+    let child = cancel.child_token();
+    let event_tx = ctx.event_tx.clone();
+    let waker = Arc::clone(ctx.waker);
+    let join = match thread::Builder::new()
+        .name("swarm-runner".into())
+        .spawn(move || run_inbox_on_thread(cfg, agents, orchestrator, child, event_tx, waker))
+    {
+        Ok(join) => join,
+        Err(err) => {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::RunnerState {
+                    running: false,
+                    message: format!("could not start the runner thread: {err}"),
+                },
+            );
+            return false;
+        }
+    };
+
+    *active = Some(ActiveRunner { cancel, join });
+    emit(
+        ctx.event_tx,
+        ctx.waker,
+        Event::RunnerState {
+            running: true,
+            message: "starting runner…".into(),
+        },
+    );
+    true
+}
+
+struct PreviewCtx<'a> {
+    store: &'a mut Store,
+    runtime: &'a tokio::runtime::Runtime,
+    previews: &'a mut ActivePreviews,
+    last_snapshot: &'a mut Option<Snapshot>,
+    event_tx: &'a Sender<Event>,
+    waker: &'a Arc<dyn Fn() + Send + Sync>,
+}
+
+fn start_preview(ctx: PreviewCtx<'_>, task: TaskId, rojo: &str) {
+    if let Some(server) = ctx.previews.servers.get(&task) {
+        let port = server.port();
+        let message = format!("preview for {task} is already running on port {port}");
+        if let Err(err) = ctx.store.add_event("preview", Some(task), None, &message) {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("could not record preview event: {err}")),
+            );
+        }
+        emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        push_snapshot_if_changed(ctx.store, ctx.last_snapshot, ctx.event_tx, ctx.waker);
+        return;
+    }
+
+    let record = match ctx.store.task(task) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            let message = format!("no task named {task}");
+            preview_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                task,
+                None,
+                &message,
+            );
+            emit(ctx.event_tx, ctx.waker, Event::Error(message));
+            return;
+        }
+        Err(err) => {
+            emit(ctx.event_tx, ctx.waker, Event::Error(err.to_string()));
+            return;
+        }
+    };
+    if !previewable_state(record.state().name()) {
+        let message = format!(
+            "task {task} is {}; preview needs running, reviewing, or held",
+            record.state().name()
+        );
+        preview_side_effect(
+            ctx.store,
+            ctx.last_snapshot,
+            ctx.event_tx,
+            ctx.waker,
+            task,
+            None,
+            &message,
+        );
+        emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        return;
+    }
+
+    let run = match ctx.store.task_run(task) {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            let message = format!("task {task} has no worktree");
+            preview_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                task,
+                None,
+                &message,
+            );
+            emit(ctx.event_tx, ctx.waker, Event::Error(message));
+            return;
+        }
+        Err(err) => {
+            emit(ctx.event_tx, ctx.waker, Event::Error(err.to_string()));
+            return;
+        }
+    };
+    if !run.worktree.is_dir() {
+        let message = format!(
+            "task {task} worktree folder is missing or inaccessible: {}",
+            run.worktree.display()
+        );
+        preview_side_effect(
+            ctx.store,
+            ctx.last_snapshot,
+            ctx.event_tx,
+            ctx.waker,
+            task,
+            None,
+            &message,
+        );
+        emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        return;
+    }
+
+    let rojo = if rojo.trim().is_empty() {
+        "rojo"
+    } else {
+        rojo.trim()
+    };
+    // Enter the runtime so PreviewServer can spawn without blocking this thread on the child.
+    let server = {
+        let _enter = ctx.runtime.enter();
+        start_managed(
+            &mut ctx.previews.pool,
+            task,
+            &run.worktree,
+            DEFAULT_PROJECT_FILE,
+            rojo,
+        )
+    };
+    match server {
+        Ok(server) => {
+            let port = server.port();
+            let message = format!("serving on port {port}");
+            ctx.previews.servers.insert(task, server);
+            preview_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                task,
+                Some(port),
+                &message,
+            );
+        }
+        Err(err) => {
+            let message = format!("preview for {task} failed: {err}");
+            preview_side_effect(
+                ctx.store,
+                ctx.last_snapshot,
+                ctx.event_tx,
+                ctx.waker,
+                task,
+                None,
+                &message,
+            );
+            emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        }
+    }
+}
+
+/// Stop one task's preview when present. Returns whether a server was stopped.
+fn stop_preview_if_any(ctx: PreviewCtx<'_>, task: TaskId) -> bool {
+    let Some(server) = ctx.previews.servers.remove(&task) else {
+        return false;
+    };
+    if let Err(err) = ctx
+        .runtime
+        .block_on(stop_managed(&mut ctx.previews.pool, task, server))
+    {
+        let message = format!("preview for {task} stop cleanup failed: {err}");
+        preview_side_effect(
+            ctx.store,
+            ctx.last_snapshot,
+            ctx.event_tx,
+            ctx.waker,
+            task,
+            None,
+            &message,
+        );
+        emit(ctx.event_tx, ctx.waker, Event::Error(message));
+        return true;
+    }
+    preview_side_effect(
+        ctx.store,
+        ctx.last_snapshot,
+        ctx.event_tx,
+        ctx.waker,
+        task,
+        None,
+        "stopped",
+    );
+    true
+}
+
+fn stop_all_previews(ctx: PreviewCtx<'_>) {
+    let tasks: Vec<TaskId> = ctx.previews.servers.keys().copied().collect();
+    for task in tasks {
+        stop_preview_if_any(
+            PreviewCtx {
+                store: ctx.store,
+                runtime: ctx.runtime,
+                previews: ctx.previews,
+                last_snapshot: ctx.last_snapshot,
+                event_tx: ctx.event_tx,
+                waker: ctx.waker,
+            },
+            task,
+        );
+    }
+}
+
+fn drop_all_previews(runtime: &tokio::runtime::Runtime, previews: &mut ActivePreviews) {
+    let servers = std::mem::take(&mut previews.servers);
+    for (task, server) in servers {
+        let _ = runtime.block_on(stop_managed(&mut previews.pool, task, server));
+    }
+}
+
+/// Stop previews whose process died or whose task left running/reviewing/held.
+fn reap_previews(ctx: PreviewCtx<'_>) {
+    if ctx.previews.servers.is_empty() {
+        return;
+    }
+    let mut stop = Vec::new();
+    for (task, server) in &ctx.previews.servers {
+        if !server.is_running() {
+            stop.push(*task);
+            continue;
+        }
+        match ctx.store.task(*task) {
+            Ok(Some(record)) if previewable_state(record.state().name()) => {}
+            Ok(_) => stop.push(*task),
+            Err(_) => stop.push(*task),
+        }
+    }
+    for task in stop {
+        stop_preview_if_any(
+            PreviewCtx {
+                store: ctx.store,
+                runtime: ctx.runtime,
+                previews: ctx.previews,
+                last_snapshot: ctx.last_snapshot,
+                event_tx: ctx.event_tx,
+                waker: ctx.waker,
+            },
+            task,
+        );
+    }
+}
+
+fn preview_side_effect(
+    store: &mut Store,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+    task: TaskId,
+    port: Option<u16>,
+    message: &str,
+) {
+    if let Err(err) = store.add_event("preview", Some(task), None, message) {
+        emit(
+            event_tx,
+            waker,
+            Event::Error(format!("could not record preview event: {err}")),
+        );
+    }
+    emit(
+        event_tx,
+        waker,
+        Event::Preview {
+            task,
+            port,
+            message: message.to_owned(),
+        },
+    );
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn load_diff(
+    store: &Store,
+    runtime: &tokio::runtime::Runtime,
+    task: TaskId,
+    merge_target: &str,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let body = match store.task_run(task) {
+        Ok(None) => DiffBody::Unavailable("no run recorded for this task".into()),
+        Ok(Some(run)) => {
+            if !run.worktree.is_dir() {
+                DiffBody::Unavailable(format!("worktree is gone: {}", run.worktree.display()))
+            } else {
+                let target = if merge_target.trim().is_empty() {
+                    DEFAULT_DIFF_TARGET
+                } else {
+                    merge_target
+                };
+                let worktree = run.worktree.clone();
+                match runtime.block_on(swarm_git::branch_diff(&worktree, target)) {
+                    Ok(text) => DiffBody::Text(cap_diff_text(text)),
+                    Err(err) => DiffBody::Unavailable(format!("git diff failed: {err}")),
+                }
+            }
+        }
+        Err(err) => DiffBody::Unavailable(format!("could not read the task run: {err}")),
+    };
+    emit(event_tx, waker, Event::Diff { task, body });
+}
+
+const NO_REPO_MESSAGE: &str = "start the runner once so Swarm knows the repo";
+
+fn format_recovered(recovered: &crate::Recovered) -> String {
+    match recovered {
+        crate::Recovered::Requeued(id) => format!("{id} is queued again"),
+        crate::Recovered::Resubmitted { from, new } => {
+            format!("{from} submitted again as {new}")
+        }
+        crate::Recovered::Accepted(id) => {
+            format!("{id} accepted; checks still run before merge")
+        }
+        crate::Recovered::Discarded(id) => format!("{id} discarded"),
+    }
+}
+
+fn emit_task_action(
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+    task: TaskId,
+    message: String,
+) {
+    emit(event_tx, waker, Event::TaskAction { task, message });
+}
+
+fn recover_accept(
+    store: &mut Store,
+    task: TaskId,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let message = match crate::accept(store, task) {
+        Ok(recovered) => format_recovered(&recovered),
+        Err(err) => err.to_string(),
+    };
+    emit_task_action(event_tx, waker, task, message);
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn recover_requeue(
+    store: &mut Store,
+    runtime: &tokio::runtime::Runtime,
+    paths: Option<&RunnerPaths>,
+    task: TaskId,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let Some(paths) = paths else {
+        emit_task_action(event_tx, waker, task, NO_REPO_MESSAGE.into());
+        return;
+    };
+    let worktrees = match swarm_git::Worktrees::new(paths.worktree_root.clone()) {
+        Ok(trees) => trees,
+        Err(err) => {
+            emit_task_action(event_tx, waker, task, err.to_string());
+            return;
+        }
+    };
+    let message = match runtime.block_on(crate::requeue(store, &worktrees, &paths.repo, task)) {
+        Ok(recovered) => format_recovered(&recovered),
+        Err(err) => err.to_string(),
+    };
+    emit_task_action(event_tx, waker, task, message);
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn recover_discard(
+    store: &mut Store,
+    runtime: &tokio::runtime::Runtime,
+    paths: Option<&RunnerPaths>,
+    task: TaskId,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let Some(paths) = paths else {
+        emit_task_action(event_tx, waker, task, NO_REPO_MESSAGE.into());
+        return;
+    };
+    let worktrees = match swarm_git::Worktrees::new(paths.worktree_root.clone()) {
+        Ok(trees) => trees,
+        Err(err) => {
+            emit_task_action(event_tx, waker, task, err.to_string());
+            return;
+        }
+    };
+    let message = match runtime.block_on(crate::discard(store, &worktrees, &paths.repo, task)) {
+        Ok(recovered) => format_recovered(&recovered),
+        Err(err) => err.to_string(),
+    };
+    emit_task_action(event_tx, waker, task, message);
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+/// Truncate `text` to at most [`DIFF_TEXT_CAP`] bytes on a char boundary.
+fn cap_diff_text(text: String) -> String {
+    if text.len() <= DIFF_TEXT_CAP {
+        return text;
+    }
+    let mut end = DIFF_TEXT_CAP;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let Some(kept) = text.get(..end) else {
+        return text;
+    };
+    let mut out = kept.to_owned();
+    out.push_str("\n… (diff truncated at 2 MB)");
+    out
+}
+
+fn run_inbox_on_thread(
+    cfg: RunnerConfig,
+    agents: Vec<RunnerAgent>,
+    orchestrator: Option<AgentId>,
+    cancel: CancellationToken,
+    event_tx: Sender<Event>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    let mut store = Store::open(&cfg.db).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    runtime.block_on(async move {
+        let agents = filter_logged_in_agents(agents, &cancel, &event_tx, &waker).await?;
+        if agents.is_empty() {
+            return Err("no logged-in agents; log one in before starting".into());
+        }
+        let orchestrator = orchestrator.filter(|id| agents.iter().any(|a| &a.id == id));
+        let names: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+        let started_message = match &orchestrator {
+            Some(id) => format!(
+                "running with {} ({}); orchestrator {id}",
+                names.join(", "),
+                agents.len()
+            ),
+            None => format!(
+                "running with {} ({}); no orchestrator",
+                names.join(", "),
+                agents.len()
+            ),
+        };
+        emit(
+            &event_tx,
+            &waker,
+            Event::RunnerState {
+                running: true,
+                message: started_message,
+            },
+        );
+
+        let mut runner =
+            Runner::new(cfg, agents, orchestrator, cancel.clone()).map_err(|e| e.to_string())?;
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut last_status: Option<String> = None;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            // Prefer Runner::in_flight; fall back to store pending so the bar shows work
+            // about to start (run_until_idle holds the runner mutably, so we cannot poll mid-run).
+            let count = runner.in_flight().max(pending_work_count(&store));
+            publish_runner_status(count, &in_flight, &mut last_status, &event_tx, &waker);
+
+            runner
+                .run_until_idle(&mut store)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+
+            publish_runner_status(0, &in_flight, &mut last_status, &event_tx, &waker);
+
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                () = tokio::time::sleep(RUNNER_IDLE_POLL) => {}
+            }
+        }
+    })
+}
+
+/// Status text for the run bar while the runner thread is alive.
+fn runner_status_message(in_flight: usize) -> String {
+    if in_flight == 0 {
+        "running — idle, waiting for tasks".into()
+    } else {
+        format!("running — {in_flight} in flight")
+    }
+}
+
+/// Queued / running / reviewing tasks still waiting on the runner.
+fn pending_work_count(store: &Store) -> usize {
+    match store.tasks() {
+        Ok(tasks) => tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.state(),
+                    TaskState::Queued | TaskState::Running | TaskState::Reviewing
+                )
+            })
+            .count(),
+        Err(_) => 0,
+    }
+}
+
+/// Emit [`Event::RunnerState`] only when the status text changes.
+fn publish_runner_status(
+    count: usize,
+    in_flight: &AtomicUsize,
+    last_status: &mut Option<String>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    in_flight.store(count, Ordering::Relaxed);
+    let message = runner_status_message(count);
+    if last_status.as_ref() == Some(&message) {
+        return;
+    }
+    *last_status = Some(message.clone());
+    emit(
+        event_tx,
+        waker,
+        Event::RunnerState {
+            running: true,
+            message,
+        },
+    );
+}
+
+/// Drop agents that are not logged in. Reports each skip through [`Event::Error`].
+async fn filter_logged_in_agents(
+    agents: Vec<RunnerAgent>,
+    cancel: &CancellationToken,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<Vec<RunnerAgent>, String> {
+    let mut kept = Vec::new();
+    for agent in agents {
+        if cancel.is_cancelled() {
+            return Err("runner stopped while checking logins".into());
+        }
+        let status = driver::check_login(
+            agent.provider.as_ref(),
+            &agent.context,
+            LOGIN_CHECK_TIMEOUT,
+            cancel.child_token(),
+        )
+        .await;
+        match status {
+            Ok(LoginStatus::LoggedIn) => kept.push(agent),
+            Ok(LoginStatus::LoggedOut) => emit(
+                event_tx,
+                waker,
+                Event::Error(format!(
+                    "Skipping {}: logged out (check login from the agents panel)",
+                    agent.id
+                )),
+            ),
+            Ok(LoginStatus::Unknown { reason }) => emit(
+                event_tx,
+                waker,
+                Event::Error(format!("Skipping {}: login unknown ({reason})", agent.id)),
+            ),
+            Err(err) => emit(
+                event_tx,
+                waker,
+                Event::Error(format!("Skipping {}: {err}", agent.id)),
+            ),
+        }
+    }
+    Ok(kept)
+}
+
+/// Build runner agents from the store without blocking on login checks (M5.2b).
+fn build_runner_agents(
+    store: &Store,
+    app: &AppDirs,
+    providers: &ProviderFactory,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<Vec<RunnerAgent>, String> {
+    let records = store.agents().map_err(|e| e.to_string())?;
+    let mut agents = Vec::new();
+    for record in records {
+        let provider: Arc<dyn Provider> = Arc::from((providers)(record.provider, record.model));
+        let profile = match app.ensure_profile(&record.id, record.provider) {
+            Ok(profile) => profile,
+            Err(err) => {
+                emit(
+                    event_tx,
+                    waker,
+                    Event::Error(format!(
+                        "Skipping {}: could not open the profile folder: {err}",
+                        record.id
+                    )),
+                );
+                continue;
+            }
+        };
+        let context = match AgentContext::resolve(provider.as_ref(), profile) {
+            Ok(context) => context,
+            Err(err) => {
+                emit(
+                    event_tx,
+                    waker,
+                    Event::Error(format!("Skipping {}: {err}", record.id)),
+                );
+                continue;
+            }
+        };
+        agents.push(RunnerAgent {
+            id: record.id.clone(),
+            provider,
+            context,
+            concurrency_cap: record.concurrency_cap,
+        });
+    }
+    Ok(agents)
+}
+
+struct AddAgentArgs {
+    id: String,
+    provider: ProviderKind,
+    display_name: String,
+    concurrency_cap: u8,
+    model: Option<String>,
+    orchestrator: bool,
 }
 
 fn open_store(data_dir: &Path) -> Result<Store, String> {
@@ -334,7 +1733,7 @@ fn submit_task(
     prompt: &str,
     last_snapshot: &mut Option<Snapshot>,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
     match store.add_task(prompt) {
         Ok(record) => {
@@ -345,20 +1744,340 @@ fn submit_task(
     }
 }
 
-fn push_snapshot_if_changed(
-    store: &Store,
+fn add_agent(
+    store: &mut Store,
+    app: &AppDirs,
+    providers: &ProviderFactory,
+    args: AddAgentArgs,
     last_snapshot: &mut Option<Snapshot>,
     event_tx: &Sender<Event>,
-    waker: &dyn Fn(),
+    waker: &Arc<dyn Fn() + Send + Sync>,
 ) {
-    let board = match store.board_snapshot(SNAPSHOT_EVENT_LIMIT) {
-        Ok(board) => board,
+    let id = match AgentId::new(args.id.clone()) {
+        Ok(id) => id,
         Err(e) => {
             emit(event_tx, waker, Event::Error(e.to_string()));
             return;
         }
     };
-    let snapshot = Snapshot::from(&board);
+    let provider = (providers)(args.provider, args.model.clone());
+    match store.agent(&id) {
+        Ok(Some(_)) => {
+            emit(
+                event_tx,
+                waker,
+                Event::Error(format!("an agent named {:?} already exists", id.as_str())),
+            );
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    }
+    if provider.login_isolation() == LoginIsolation::MachineWide {
+        match store.agents() {
+            Ok(agents) => {
+                let existing: Vec<String> = agents
+                    .into_iter()
+                    .filter(|a| a.provider == args.provider)
+                    .map(|a| a.id.as_str().to_owned())
+                    .collect();
+                if !existing.is_empty() {
+                    emit(
+                        event_tx,
+                        waker,
+                        Event::Error(format!(
+                            "{} keeps one login per OS user (outside any profile folder), so a \
+                             second agent would share the account of {}; add one agent per \
+                             provider like this",
+                            args.provider.display_name(),
+                            existing.join(", ")
+                        )),
+                    );
+                    return;
+                }
+            }
+            Err(e) => {
+                emit(event_tx, waker, Event::Error(e.to_string()));
+                return;
+            }
+        }
+    }
+
+    let reused = app.profile_dir(&id).exists();
+    if let Err(e) = app.ensure_profile(&id, args.provider) {
+        emit(
+            event_tx,
+            waker,
+            Event::Error(format!("could not set up the profile folder: {e}")),
+        );
+        return;
+    }
+
+    let mut new = NewAgent::new(id.clone(), args.provider);
+    if !args.display_name.trim().is_empty() {
+        new.display_name = args.display_name;
+    }
+    new.concurrency_cap = args.concurrency_cap;
+    new.model = args.model;
+    let mut record = match store.add_agent(new) {
+        Ok(record) => record,
+        Err(e) => {
+            if !reused {
+                let _ = app.remove_profile(&id);
+            }
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    };
+
+    let make_orchestrator = args.orchestrator
+        || (args.provider == ProviderKind::Claude && store.orchestrator().ok().flatten().is_none());
+    if make_orchestrator {
+        if let Err(e) = store.set_orchestrator(Some(&record.id)) {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+        record.is_orchestrator = true;
+    }
+
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn remove_agent(
+    store: &Store,
+    app: &AppDirs,
+    id_raw: &str,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let id = match AgentId::new(id_raw.to_owned()) {
+        Ok(id) => id,
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    };
+    match store.agent(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            emit(
+                event_tx,
+                waker,
+                Event::Error(format!("no agent named {:?}", id.as_str())),
+            );
+            return;
+        }
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e.to_string()));
+            return;
+        }
+    }
+    if let Err(e) = store.remove_agent(&id) {
+        emit(event_tx, waker, Event::Error(e.to_string()));
+        return;
+    }
+    if let Err(e) = app.remove_profile(&id) {
+        emit(
+            event_tx,
+            waker,
+            Event::Error(format!(
+                "the agent is removed, but its profile folder was not deleted: {e}"
+            )),
+        );
+    }
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+fn set_orchestrator(
+    store: &mut Store,
+    id_raw: Option<&str>,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let id = match id_raw {
+        None => None,
+        Some(raw) => match AgentId::new(raw.to_owned()) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                emit(event_tx, waker, Event::Error(e.to_string()));
+                return;
+            }
+        },
+    };
+    // Same store transaction the CLI uses (`Store::set_orchestrator`).
+    if let Err(e) = store.set_orchestrator(id.as_ref()) {
+        emit(event_tx, waker, Event::Error(e.to_string()));
+        return;
+    }
+    let message = match &id {
+        Some(id) => format!("set to {}", id.as_str()),
+        None => "cleared".to_owned(),
+    };
+    if let Err(e) = store.add_event("orchestrator", None, id.as_ref(), &message) {
+        emit(event_tx, waker, Event::Error(e.to_string()));
+        return;
+    }
+    push_snapshot_if_changed(store, last_snapshot, event_tx, waker);
+}
+
+struct CheckLoginCtx<'a> {
+    store: &'a Store,
+    app: &'a AppDirs,
+    providers: &'a ProviderFactory,
+    runtime: &'a tokio::runtime::Runtime,
+    login_cancel: &'a CancellationToken,
+    login_inflight: &'a Arc<Mutex<HashSet<String>>>,
+    event_tx: &'a Sender<Event>,
+    waker: &'a Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Start a login check on the engine tokio runtime. Returns a join handle when a new check
+/// was spawned; `None` when the request was rejected (bad id, already running, …).
+fn start_check_login(ctx: CheckLoginCtx<'_>, id_raw: &str) -> Option<tokio::task::JoinHandle<()>> {
+    let id = match AgentId::new(id_raw.to_owned()) {
+        Ok(id) => id,
+        Err(e) => {
+            emit(ctx.event_tx, ctx.waker, Event::Error(e.to_string()));
+            return None;
+        }
+    };
+    let id_str = id.as_str().to_owned();
+    let record = match ctx.store.agent(&id) {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("no agent named {:?}", id.as_str())),
+            );
+            return None;
+        }
+        Err(e) => {
+            emit(ctx.event_tx, ctx.waker, Event::Error(e.to_string()));
+            return None;
+        }
+    };
+
+    {
+        let mut set = match ctx.login_inflight.lock() {
+            Ok(set) => set,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !set.insert(id_str.clone()) {
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!(
+                    "login check for {id_str} is already running; ignoring duplicate"
+                )),
+            );
+            return None;
+        }
+    }
+
+    let provider = (ctx.providers)(record.provider, record.model.clone());
+    let profile = match ctx.app.ensure_profile(&id, record.provider) {
+        Ok(profile) => profile,
+        Err(e) => {
+            clear_login_inflight(ctx.login_inflight, &id_str);
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("could not open the profile folder: {e}")),
+            );
+            return None;
+        }
+    };
+    let agent_ctx = match AgentContext::resolve(provider.as_ref(), profile) {
+        Ok(agent_ctx) => agent_ctx,
+        Err(e) => {
+            clear_login_inflight(ctx.login_inflight, &id_str);
+            emit(
+                ctx.event_tx,
+                ctx.waker,
+                Event::Error(format!("login check for {id_str}: {e}")),
+            );
+            return None;
+        }
+    };
+
+    emit(
+        ctx.event_tx,
+        ctx.waker,
+        Event::LoginStatus {
+            id: id_str.clone(),
+            status: LOGIN_STATUS_CHECKING.into(),
+        },
+    );
+
+    let cancel = ctx.login_cancel.child_token();
+    let event_tx = ctx.event_tx.clone();
+    let waker = Arc::clone(ctx.waker);
+    let inflight = Arc::clone(ctx.login_inflight);
+    Some(ctx.runtime.spawn(async move {
+        let status =
+            driver::check_login(provider.as_ref(), &agent_ctx, LOGIN_CHECK_TIMEOUT, cancel).await;
+        match status {
+            Ok(status) => emit(
+                &event_tx,
+                &waker,
+                Event::LoginStatus {
+                    id: id_str.clone(),
+                    status: format_login_status(&status),
+                },
+            ),
+            Err(e) => emit(
+                &event_tx,
+                &waker,
+                Event::Error(format!("login check for {id_str}: {e}")),
+            ),
+        }
+        clear_login_inflight(&inflight, &id_str);
+    }))
+}
+
+fn clear_login_inflight(inflight: &Arc<Mutex<HashSet<String>>>, id: &str) {
+    let mut set = match inflight.lock() {
+        Ok(set) => set,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    set.remove(id);
+}
+
+fn format_login_status(status: &LoginStatus) -> String {
+    match status {
+        LoginStatus::LoggedIn => "logged in".into(),
+        LoginStatus::LoggedOut => "logged out".into(),
+        LoginStatus::Unknown { reason } => {
+            if reason.contains("timed out") {
+                "unknown (timed out)".into()
+            } else if reason.is_empty() {
+                "unknown".into()
+            } else {
+                format!("unknown: {reason}")
+            }
+        }
+    }
+}
+
+fn push_snapshot_if_changed(
+    store: &Store,
+    last_snapshot: &mut Option<Snapshot>,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let snapshot = match build_snapshot(store) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            emit(event_tx, waker, Event::Error(e));
+            return;
+        }
+    };
     if last_snapshot.as_ref() == Some(&snapshot) {
         return;
     }
@@ -366,9 +2085,66 @@ fn push_snapshot_if_changed(
     emit(event_tx, waker, Event::Snapshot(snapshot));
 }
 
-fn emit(event_tx: &Sender<Event>, waker: &dyn Fn(), event: Event) {
+fn build_snapshot(store: &Store) -> Result<Snapshot, String> {
+    let board = store
+        .board_snapshot(SNAPSHOT_EVENT_LIMIT)
+        .map_err(|e| e.to_string())?;
+    let mut snapshot = Snapshot::from(&board);
+    for task in &mut snapshot.tasks {
+        task.has_worktree = match store.task_run(task.id) {
+            Ok(Some(run)) => run.worktree.is_dir(),
+            Ok(None) => false,
+            Err(err) => return Err(err.to_string()),
+        };
+    }
+    snapshot.agent_output = agent_output_from_store(store)?;
+    Ok(snapshot)
+}
+
+/// Last [`AGENT_OUTPUT_LIMIT`] output events per agent, newest last, via existing store reads.
+fn agent_output_from_store(store: &Store) -> Result<BTreeMap<String, Vec<EventRow>>, String> {
+    let agents = store.agents().map_err(|e| e.to_string())?;
+    let tasks = store.tasks().map_err(|e| e.to_string())?;
+    let mut by_agent: BTreeMap<String, Vec<EventRow>> = BTreeMap::new();
+    for agent in &agents {
+        by_agent.insert(agent.id.as_str().to_owned(), Vec::new());
+    }
+
+    let mut collected: Vec<EventRecord> = Vec::new();
+    for task in &tasks {
+        let events = store.events_for_task(task.id).map_err(|e| e.to_string())?;
+        for event in events {
+            if event.agent_id.is_none() {
+                continue;
+            }
+            if !AGENT_OUTPUT_KINDS.iter().any(|k| *k == event.kind) {
+                continue;
+            }
+            collected.push(event);
+        }
+    }
+    collected.sort_by_key(|event| event.id);
+
+    for event in collected {
+        let Some(agent_id) = event.agent_id.as_ref() else {
+            continue;
+        };
+        let lines = by_agent.entry(agent_id.as_str().to_owned()).or_default();
+        lines.push(EventRow::from(&event));
+    }
+
+    for lines in by_agent.values_mut() {
+        if lines.len() > AGENT_OUTPUT_LIMIT {
+            let skip = lines.len() - AGENT_OUTPUT_LIMIT;
+            lines.drain(..skip);
+        }
+    }
+    Ok(by_agent)
+}
+
+fn emit(event_tx: &Sender<Event>, waker: &Arc<dyn Fn() + Send + Sync>, event: Event) {
     if event_tx.send(event).is_ok() {
-        waker();
+        (waker.as_ref())();
     }
 }
 
@@ -389,12 +2165,13 @@ mod tests {
         clippy::indexing_slicing
     )]
 
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use swarm_core::{AgentId, ProviderKind};
-    use swarm_store::{DB_FILE, NewAgent, Store};
+    use swarm_core::TaskState;
+    use swarm_providers::{AntigravityProvider, ClaudeProvider, CodexProvider, CursorProvider};
+    use swarm_store::{DB_FILE, NewAgent, Store, TaskRun};
+    use swarm_testkit::FakeProvider;
 
     use super::*;
 
@@ -408,8 +2185,37 @@ mod tests {
         dir
     }
 
+    /// Providers that must not be invoked (existing smoke tests).
+    fn unused_providers() -> ProviderFactory {
+        Arc::new(|kind, model| match kind {
+            ProviderKind::Claude => Box::new(ClaudeProvider {
+                model,
+                ..ClaudeProvider::default()
+            }),
+            ProviderKind::Codex => Box::new(CodexProvider { model }),
+            ProviderKind::Antigravity => Box::new(AntigravityProvider { model }),
+            ProviderKind::Cursor => Box::new(CursorProvider { model }),
+        })
+    }
+
+    fn fake_providers() -> ProviderFactory {
+        let exe = swarm_testkit::fake_agent_exe()
+            .expect("build fake-agent first (cargo build -p swarm-testkit --bins)")
+            .to_string_lossy()
+            .into_owned();
+        Arc::new(move |kind, _model| {
+            let mut fake = FakeProvider::new(exe.clone());
+            fake.kind = kind;
+            Box::new(fake)
+        })
+    }
+
+    fn start(dir: PathBuf, providers: ProviderFactory) -> EngineHandle {
+        EngineService::start(dir, Box::new(|| {}), providers).unwrap()
+    }
+
     fn wait_for(handle: &EngineHandle, pred: impl Fn(&Event) -> bool) -> Event {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             while let Some(event) = handle.try_recv() {
                 if pred(&event) {
@@ -442,7 +2248,7 @@ mod tests {
                 wakes.fetch_add(1, Ordering::SeqCst);
             })
         };
-        let handle = EngineService::start(dir.clone(), waker).unwrap();
+        let handle = EngineService::start(dir.clone(), waker, unused_providers()).unwrap();
 
         // Initial open snapshot.
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
@@ -479,7 +2285,7 @@ mod tests {
     fn refresh_includes_agents_added_through_the_store() {
         let dir = temp_data_dir("refresh");
         std::fs::create_dir_all(&dir).unwrap();
-        let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
+        let handle = start(dir.clone(), unused_providers());
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
 
         // Second connection: WAL allows a writer while the engine holds its connection.
@@ -513,7 +2319,7 @@ mod tests {
     fn periodic_refresh_sees_task_from_second_store() {
         let dir = temp_data_dir("periodic");
         std::fs::create_dir_all(&dir).unwrap();
-        let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
+        let handle = start(dir.clone(), unused_providers());
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
         let _ = drain(&handle);
 
@@ -543,7 +2349,7 @@ mod tests {
     #[test]
     fn no_snapshot_when_nothing_changed() {
         let dir = temp_data_dir("unchanged");
-        let handle = EngineService::start(dir.clone(), Box::new(|| {})).unwrap();
+        let handle = start(dir.clone(), unused_providers());
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
         let _ = drain(&handle);
 
@@ -580,7 +2386,7 @@ mod tests {
         // A file where a directory is required → create_dir_all / open fails.
         std::fs::write(&path, b"not a directory").unwrap();
 
-        let handle = EngineService::start(path.clone(), Box::new(|| {})).unwrap();
+        let handle = start(path.clone(), unused_providers());
         let event = wait_for(&handle, |e| matches!(e, Event::Error(_)));
         assert!(matches!(event, Event::Error(msg) if !msg.is_empty()));
 
@@ -598,7 +2404,7 @@ mod tests {
                 wakes.fetch_add(1, Ordering::SeqCst);
             })
         };
-        let handle = EngineService::start(dir.clone(), waker).unwrap();
+        let handle = EngineService::start(dir.clone(), waker, unused_providers()).unwrap();
         let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
         assert!(wakes.load(Ordering::SeqCst) >= 1);
 
@@ -609,6 +2415,1700 @@ mod tests {
             "shutdown exceeded 5s"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_agent_creates_profile_and_first_claude_is_orchestrator() {
+        let dir = temp_data_dir("add");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "claude-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: "Main Claude".into(),
+                concurrency_cap: 2,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        ) else {
+            panic!("expected Snapshot with agent");
+        };
+        assert_eq!(snapshot.agents.len(), 1);
+        assert_eq!(snapshot.agents[0].id, "claude-1");
+        assert_eq!(snapshot.agents[0].display_name, "Main Claude");
+        assert_eq!(snapshot.agents[0].concurrency_cap, 2);
+        assert!(snapshot.agents[0].is_orchestrator);
+
+        let profile = dir.join("profiles").join("claude-1");
+        assert!(
+            profile.join(".swarm-profile.json").is_file(),
+            "profile marker missing at {profile:?}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_rejects_second_machine_wide_provider() {
+        // AntigravityProvider reports MachineWide; add only reads login_isolation().
+        let providers: ProviderFactory = Arc::new(|kind, model| match kind {
+            ProviderKind::Antigravity => Box::new(AntigravityProvider { model }),
+            _ => Box::new(ClaudeProvider {
+                model,
+                ..ClaudeProvider::default()
+            }),
+        });
+        let dir = temp_data_dir("agy-once");
+        let handle = start(dir.clone(), providers);
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "agy-1".into(),
+                provider: ProviderKind::Antigravity,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.len() == 1),
+        );
+
+        handle
+            .send(Command::AddAgent {
+                id: "agy-2".into(),
+                provider: ProviderKind::Antigravity,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let Event::Error(msg) = wait_for(&handle, |e| matches!(e, Event::Error(_))) else {
+            panic!("expected Error for second agy");
+        };
+        assert!(
+            msg.contains("agy-1") || msg.contains("one login"),
+            "unexpected error: {msg}"
+        );
+        assert!(!dir.join("profiles").join("agy-2").exists());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_agent_deletes_row_and_profile() {
+        let dir = temp_data_dir("remove");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "codex-1".into(),
+                provider: ProviderKind::Codex,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        assert!(dir.join("profiles").join("codex-1").is_dir());
+
+        handle
+            .send(Command::RemoveAgent {
+                id: "codex-1".into(),
+            })
+            .unwrap();
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.is_empty()),
+        ) else {
+            panic!("expected empty Snapshot");
+        };
+        assert!(snapshot.agents.is_empty());
+        assert!(!dir.join("profiles").join("codex-1").exists());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_orchestrator_switches_the_star() {
+        let dir = temp_data_dir("orch");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        for (id, provider, orch) in [
+            ("claude-1", ProviderKind::Claude, false),
+            ("codex-1", ProviderKind::Codex, false),
+        ] {
+            handle
+                .send(Command::AddAgent {
+                    id: id.into(),
+                    provider,
+                    display_name: String::new(),
+                    concurrency_cap: 1,
+                    model: None,
+                    orchestrator: orch,
+                })
+                .unwrap();
+        }
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.len() == 2),
+        ) else {
+            panic!("expected two agents");
+        };
+        assert!(
+            snapshot
+                .agents
+                .iter()
+                .any(|a| a.id == "claude-1" && a.is_orchestrator)
+        );
+
+        handle
+            .send(Command::SetOrchestrator {
+                id: Some("codex-1".into()),
+            })
+            .unwrap();
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.iter().any(|a| a.id == "codex-1" && a.is_orchestrator)),
+        ) else {
+            panic!("expected codex orchestrator");
+        };
+        assert!(
+            snapshot
+                .agents
+                .iter()
+                .any(|a| a.id == "codex-1" && a.is_orchestrator)
+        );
+        assert!(
+            snapshot
+                .agents
+                .iter()
+                .any(|a| a.id == "claude-1" && !a.is_orchestrator)
+        );
+
+        handle.send(Command::SetOrchestrator { id: None }).unwrap();
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.agents.iter().all(|a| !a.is_orchestrator)),
+        ) else {
+            panic!("expected no orchestrator");
+        };
+        assert!(snapshot.agents.iter().all(|a| !a.is_orchestrator));
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_login_emits_status_from_fake_agent() {
+        let dir = temp_data_dir("login");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "fake-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        handle
+            .send(Command::CheckLogin {
+                id: "fake-1".into(),
+            })
+            .unwrap();
+        let Event::LoginStatus { id, status } = wait_for(&handle, |e| {
+            matches!(
+                e,
+                Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+            )
+        }) else {
+            panic!("expected LoginStatus while logged out");
+        };
+        assert_eq!(id, "fake-1");
+        assert_eq!(status, "logged out");
+
+        let profile = dir.join("profiles").join("fake-1");
+        std::fs::write(profile.join("logged-in"), "yes").unwrap();
+
+        handle
+            .send(Command::CheckLogin {
+                id: "fake-1".into(),
+            })
+            .unwrap();
+        let Event::LoginStatus { id, status } = wait_for(&handle, |e| {
+            matches!(
+                e,
+                Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+            )
+        }) else {
+            panic!("expected LoginStatus while logged in");
+        };
+        assert_eq!(id, "fake-1");
+        assert_eq!(status, "logged in");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_login_does_not_block_submit() {
+        let dir = temp_data_dir("login-noblock");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--sleep-ms", "2500"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "slow-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        let started = Instant::now();
+        handle
+            .send(Command::CheckLogin {
+                id: "slow-1".into(),
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::LoginStatus { status, .. } if status == LOGIN_STATUS_CHECKING),
+        );
+
+        handle
+            .send(Command::SubmitTask("while login checks".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued while login check runs");
+        };
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task_id)),
+        ) else {
+            panic!("expected Snapshot with new task while login check runs");
+        };
+        assert!(
+            snapshot.tasks.iter().any(|t| t.id == task_id),
+            "snapshot missing queued task: {:?}",
+            snapshot.tasks
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "Submit/Refresh path waited on the slow login check: {:?}",
+            started.elapsed()
+        );
+
+        let Event::LoginStatus { id, status } =
+            wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+                matches!(
+                    e,
+                    Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+                )
+            })
+        else {
+            panic!("expected final LoginStatus after slow check");
+        };
+        assert_eq!(id, "slow-1");
+        assert_eq!(status, "logged out");
+        assert!(
+            started.elapsed() >= Duration::from_millis(2000),
+            "login check finished too fast; sleep may not have applied: {:?}",
+            started.elapsed()
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_login_ignores_duplicate_while_running() {
+        let dir = temp_data_dir("login-dedupe");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--sleep-ms", "1500"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "dup-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        handle
+            .send(Command::CheckLogin { id: "dup-1".into() })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::LoginStatus { status, .. } if status == LOGIN_STATUS_CHECKING),
+        );
+
+        handle
+            .send(Command::CheckLogin { id: "dup-1".into() })
+            .unwrap();
+        let Event::Error(msg) = wait_for(&handle, |e| matches!(e, Event::Error(_))) else {
+            panic!("expected Error for duplicate CheckLogin");
+        };
+        assert!(
+            msg.contains("already running") && msg.contains("dup-1"),
+            "{msg}"
+        );
+
+        let Event::LoginStatus { id, status } =
+            wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+                matches!(
+                    e,
+                    Event::LoginStatus { status, .. } if status != LOGIN_STATUS_CHECKING
+                )
+            })
+        else {
+            panic!("expected final LoginStatus");
+        };
+        assert_eq!(id, "dup-1");
+        assert_eq!(status, "logged out");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_during_check_login_returns_quickly() {
+        let dir = temp_data_dir("login-shutdown");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--sleep-ms", "60000"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "hang-1".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+
+        handle
+            .send(Command::CheckLogin {
+                id: "hang-1".into(),
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::LoginStatus { status, .. } if status == LOGIN_STATUS_CHECKING),
+        );
+
+        let started = Instant::now();
+        handle.shutdown();
+        assert!(
+            started.elapsed() <= SHUTDOWN_TIMEOUT + Duration::from_secs(1),
+            "shutdown during login check took {:?}, limit {:?}",
+            started.elapsed(),
+            SHUTDOWN_TIMEOUT
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_rejects_invalid_agent_id() {
+        let dir = temp_data_dir("bad-id");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "Bad Id!".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: false,
+            })
+            .unwrap();
+        let Event::Error(msg) = wait_for(&handle, |e| matches!(e, Event::Error(_))) else {
+            panic!("expected Error");
+        };
+        assert!(msg.contains("agent") || msg.contains("Invalid"), "{msg}");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_providers_with_args(args: &'static [&'static str]) -> ProviderFactory {
+        let exe = swarm_testkit::fake_agent_exe()
+            .expect("build fake-agent first (cargo build -p swarm-testkit --bins)")
+            .to_string_lossy()
+            .into_owned();
+        let extra: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        Arc::new(move |kind, _model| {
+            let mut fake = FakeProvider::new(exe.clone()).with_args(extra.clone());
+            fake.kind = kind;
+            Box::new(fake)
+        })
+    }
+
+    fn init_git_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("game");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README"), "game\n").unwrap();
+        run_git(&repo, &["add", "README"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        dunce::canonicalize(&repo).unwrap()
+    }
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn mark_logged_in(data_dir: &Path, id: &str) {
+        let profile = data_dir.join("profiles").join(id);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("logged-in"), "yes").unwrap();
+    }
+
+    fn wait_for_timeout(
+        handle: &EngineHandle,
+        timeout: Duration,
+        pred: impl Fn(&Event) -> bool,
+    ) -> Event {
+        let deadline = Instant::now() + timeout;
+        let mut seen = Vec::new();
+        loop {
+            while let Some(event) = handle.try_recv() {
+                if pred(&event) {
+                    return event;
+                }
+                // Keep a short trail for the timeout panic; Snapshots are huge so summarize.
+                match &event {
+                    Event::Snapshot(s) => seen.push(format!(
+                        "Snapshot(agents={}, tasks={:?})",
+                        s.agents.len(),
+                        s.tasks
+                            .iter()
+                            .map(|t| format!("{}:{}", t.id, t.state))
+                            .collect::<Vec<_>>()
+                    )),
+                    other => seen.push(format!("{other:?}")),
+                }
+                if seen.len() > 40 {
+                    seen.remove(0);
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out after {timeout:?} waiting for engine event; seen: {seen:?}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn start_runner_merges_quick_task_and_emits_runner_state() {
+        let dir = temp_data_dir("start-run");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--say", "hello-from-agent", "--write", "out.txt=ok"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "worker".into(),
+                provider: ProviderKind::Claude,
+                display_name: "Worker".into(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "worker");
+
+        handle
+            .send(Command::SubmitTask("!quick write out.txt".into()))
+            .unwrap();
+        let _ = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)));
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo: repo.clone(),
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+
+        let mut saw_running = false;
+        let mut saw_idle = false;
+        let mut merged: Option<Snapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline && !(saw_running && merged.is_some() && saw_idle) {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::RunnerState {
+                        running: true,
+                        message,
+                    } => {
+                        assert!(
+                            message.contains("worker")
+                                || message.contains("running")
+                                || message.contains("starting"),
+                            "{message}"
+                        );
+                        saw_running = true;
+                        if message.contains("idle, waiting for tasks") {
+                            saw_idle = true;
+                        }
+                    }
+                    Event::RunnerState {
+                        running: false,
+                        message,
+                    } => panic!("runner stopped early: {message}"),
+                    Event::Snapshot(snapshot) => {
+                        if snapshot.tasks.iter().any(|t| t.state == "merged") {
+                            merged = Some(snapshot);
+                        }
+                    }
+                    Event::Error(msg) => panic!("unexpected error during run: {msg}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_running, "expected RunnerState running=true");
+        assert!(saw_idle, "expected idle keepalive status after merge");
+        while let Some(event) = handle.try_recv() {
+            if let Event::Snapshot(snapshot) = event
+                && snapshot.tasks.iter().any(|t| t.state == "merged")
+            {
+                merged = Some(snapshot);
+            }
+        }
+
+        let snapshot = if let Some(snapshot) = merged {
+            snapshot
+        } else {
+            handle.send(Command::Refresh).unwrap();
+            let Event::Snapshot(snapshot) =
+                wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+                    matches!(
+                        e,
+                        Event::Snapshot(s) if s.tasks.iter().any(|t| t.state == "merged")
+                    )
+                })
+            else {
+                panic!("expected Snapshot with merged task");
+            };
+            snapshot
+        };
+        assert!(
+            snapshot.tasks.iter().any(|t| t.state == "merged"),
+            "{:?}",
+            snapshot.tasks
+        );
+        let lines = snapshot
+            .agent_output
+            .get("worker")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            lines
+                .iter()
+                .any(|e| e.kind == "text" && e.message.contains("hello-from-agent"))
+                || lines.iter().any(|e| e.kind == "tool"),
+            "expected agent output in snapshot, got {lines:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("out.txt"))
+                .unwrap()
+                .trim(),
+            "ok"
+        );
+
+        handle.send(Command::StopRunner).unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+            matches!(e, Event::RunnerState { running: false, .. })
+        });
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_runner_cancels_a_long_run() {
+        let dir = temp_data_dir("stop-run");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--sleep-ms", "30000"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "sleeper".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "sleeper");
+
+        handle
+            .send(Command::SubmitTask("!quick sleep a while".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+
+        let mut saw_running_state = false;
+        let mut task_left_queued = false;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline && !(saw_running_state && task_left_queued) {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::RunnerState { running: true, .. } => saw_running_state = true,
+                    Event::Snapshot(snapshot) => {
+                        if snapshot.tasks.iter().any(|t| {
+                            t.id == task_id
+                                && matches!(
+                                    t.state.as_str(),
+                                    "running" | "failed" | "merged" | "reviewing" | "held"
+                                )
+                        }) {
+                            task_left_queued = true;
+                        }
+                    }
+                    Event::Error(msg) => panic!("unexpected error during run: {msg}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_running_state, "expected RunnerState running=true");
+        assert!(task_left_queued, "expected task to leave queued");
+
+        handle.send(Command::StopRunner).unwrap();
+
+        let mut saw_stopped = false;
+        let mut final_snapshot: Option<Snapshot> = None;
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < deadline && !saw_stopped {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::RunnerState { running: false, .. } => saw_stopped = true,
+                    Event::Snapshot(snapshot)
+                        if snapshot
+                            .tasks
+                            .iter()
+                            .any(|t| t.id == task_id && t.state != "running") =>
+                    {
+                        final_snapshot = Some(snapshot);
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_stopped, "expected RunnerState running=false after Stop");
+        while let Some(event) = handle.try_recv() {
+            if let Event::Snapshot(snapshot) = event
+                && snapshot
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == task_id && t.state != "running")
+            {
+                final_snapshot = Some(snapshot);
+            }
+        }
+
+        let snapshot = if let Some(snapshot) = final_snapshot {
+            snapshot
+        } else {
+            handle.send(Command::Refresh).unwrap();
+            let Event::Snapshot(snapshot) =
+                wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+                    matches!(
+                        e,
+                        Event::Snapshot(s)
+                            if s.tasks.iter().any(|t| t.id == task_id && t.state != "running")
+                    )
+                })
+            else {
+                panic!("expected task to leave running");
+            };
+            snapshot
+        };
+        let task = snapshot
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .expect("task present");
+        assert_ne!(
+            task.state, "running",
+            "task left running after StopRunner: {task:?}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keepalive_picks_up_task_submitted_after_idle() {
+        let dir = temp_data_dir("keepalive");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(
+            dir.clone(),
+            fake_providers_with_args(&["--say", "keepalive-ok", "--write", "kept.txt=yes"]),
+        );
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "keeper".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "keeper");
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo: repo.clone(),
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+
+        let _ = wait_for_timeout(&handle, Duration::from_secs(30), |e| {
+            matches!(
+                e,
+                Event::RunnerState {
+                    running: true,
+                    message,
+                } if message.contains("idle, waiting for tasks")
+            )
+        });
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::SubmitTask("!quick write kept.txt".into()))
+            .unwrap();
+        let _ = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)));
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut merged = false;
+        while Instant::now() < deadline && !merged {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::Snapshot(snapshot)
+                        if snapshot.tasks.iter().any(|t| t.state == "merged") =>
+                    {
+                        merged = true;
+                    }
+                    Event::RunnerState {
+                        running: false,
+                        message,
+                    } => panic!("runner stopped before merge: {message}"),
+                    Event::Error(msg) => panic!("unexpected error: {msg}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(merged, "expected late task to merge without a second Start");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("kept.txt"))
+                .unwrap()
+                .trim(),
+            "yes"
+        );
+
+        handle.send(Command::StopRunner).unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+            matches!(e, Event::RunnerState { running: false, .. })
+        });
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_runner_while_idle_ends_within_three_seconds() {
+        let dir = temp_data_dir("stop-idle");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "idle-agent".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "idle-agent");
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(30), |e| {
+            matches!(
+                e,
+                Event::RunnerState {
+                    running: true,
+                    message,
+                } if message.contains("idle, waiting for tasks")
+            )
+        });
+        let _ = drain(&handle);
+
+        let stop_started = Instant::now();
+        handle.send(Command::StopRunner).unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(3), |e| {
+            matches!(e, Event::RunnerState { running: false, .. })
+        });
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(3),
+            "StopRunner while idle took {:?}",
+            stop_started.elapsed()
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runner_state_idle_message_is_not_repeated() {
+        let dir = temp_data_dir("no-spam");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktrees = dir.join("wt");
+        let handle = start(dir.clone(), fake_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::AddAgent {
+                id: "quiet".into(),
+                provider: ProviderKind::Claude,
+                display_name: String::new(),
+                concurrency_cap: 1,
+                model: None,
+                orchestrator: true,
+            })
+            .unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if !s.agents.is_empty()),
+        );
+        mark_logged_in(&dir, "quiet");
+        let _ = drain(&handle);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: None,
+                worktree_root: Some(worktrees),
+            })
+            .unwrap();
+
+        let idle_msg = "running — idle, waiting for tasks";
+        let _ = wait_for_timeout(&handle, Duration::from_secs(30), |e| {
+            matches!(
+                e,
+                Event::RunnerState {
+                    running: true,
+                    message,
+                } if message == idle_msg
+            )
+        });
+
+        // Watch several idle poll intervals: the same idle text must not be re-emitted.
+        let mut idle_events = 0usize;
+        let deadline = Instant::now() + RUNNER_IDLE_POLL * 3 + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            while let Some(event) = handle.try_recv() {
+                match event {
+                    Event::RunnerState {
+                        running: true,
+                        message,
+                    } if message == idle_msg => {
+                        idle_events += 1;
+                    }
+                    Event::RunnerState {
+                        running: false,
+                        message,
+                    } => panic!("runner stopped: {message}"),
+                    Event::Error(msg) => panic!("unexpected error: {msg}"),
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            idle_events, 0,
+            "idle RunnerState must not repeat when nothing changes"
+        );
+
+        handle.send(Command::StopRunner).unwrap();
+        let _ = wait_for_timeout(&handle, Duration::from_secs(10), |e| {
+            matches!(e, Event::RunnerState { running: false, .. })
+        });
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn add_branch_worktree(repo: &Path, worktree: &Path, branch: &str, file: &str, contents: &str) {
+        run_git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                worktree.to_str().expect("utf-8 worktree path"),
+                "main",
+            ],
+        );
+        std::fs::write(worktree.join(file), contents).unwrap();
+        run_git(worktree, &["add", file]);
+        run_git(worktree, &["commit", "-m", "task change"]);
+    }
+
+    #[test]
+    fn load_diff_returns_text_for_task_with_worktree() {
+        let dir = temp_data_dir("load-diff-ok");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktree = dir.join("wt-task");
+        add_branch_worktree(
+            &repo,
+            &worktree,
+            "swarm/t1",
+            "changed.txt",
+            "hello from task\n",
+        );
+        let worktree = dunce::canonicalize(&worktree).unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::SubmitTask("show me the diff".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        let mut store = Store::open(&dir.join(DB_FILE)).unwrap();
+        store.transition_task(task_id, TaskState::Running).unwrap();
+        store
+            .set_task_run(&TaskRun {
+                task: task_id,
+                agent: AgentId::new("worker").unwrap(),
+                worktree: worktree.clone(),
+                branch: "swarm/t1".into(),
+                session_id: None,
+            })
+            .unwrap();
+        drop(store);
+
+        handle.send(Command::LoadDiff { task: task_id.0 }).unwrap();
+        let Event::Diff { task, body } = wait_for(&handle, |e| matches!(e, Event::Diff { .. }))
+        else {
+            panic!("expected Diff");
+        };
+        assert_eq!(task, task_id);
+        let DiffBody::Text(text) = body else {
+            panic!("expected DiffBody::Text, got {body:?}");
+        };
+        assert!(
+            text.contains("changed.txt") && text.contains("hello from task"),
+            "diff missing expected content: {text}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_diff_unavailable_when_task_has_no_run() {
+        let dir = temp_data_dir("load-diff-none");
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::SubmitTask("queued only".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+
+        handle.send(Command::LoadDiff { task: task_id.0 }).unwrap();
+        let Event::Diff { task, body } = wait_for(&handle, |e| matches!(e, Event::Diff { .. }))
+        else {
+            panic!("expected Diff");
+        };
+        assert_eq!(task, task_id);
+        let DiffBody::Unavailable(msg) = body else {
+            panic!("expected DiffBody::Unavailable, got {body:?}");
+        };
+        assert!(
+            msg.to_lowercase().contains("no run"),
+            "unexpected unavailable message: {msg}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Held task with a real worktree, after SetRepo (cheap StartRunner stand-in).
+    fn setup_held_task(tag: &str) -> (PathBuf, EngineHandle, TaskId, PathBuf) {
+        let dir = temp_data_dir(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+        let worktree_root = dir.join("wt-root");
+        std::fs::create_dir_all(&worktree_root).unwrap();
+        let worktree_root = dunce::canonicalize(&worktree_root).unwrap();
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::SetRepo {
+                repo: repo.clone(),
+                worktree_root: worktree_root.clone(),
+            })
+            .unwrap();
+
+        handle
+            .send(Command::SubmitTask("held for recovery".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let trees = swarm_git::Worktrees::new(worktree_root.clone()).unwrap();
+        let wt = runtime.block_on(trees.create(&repo, task_id)).unwrap();
+        std::fs::write(wt.path.join("held.txt"), "held\n").unwrap();
+        run_git(&wt.path, &["add", "held.txt"]);
+        run_git(&wt.path, &["commit", "-m", "held change"]);
+
+        let mut store = Store::open(&dir.join(DB_FILE)).unwrap();
+        store.transition_task(task_id, TaskState::Running).unwrap();
+        store
+            .set_task_run(&TaskRun {
+                task: task_id,
+                agent: AgentId::new("worker").unwrap(),
+                worktree: wt.path.clone(),
+                branch: wt.branch.clone(),
+                session_id: None,
+            })
+            .unwrap();
+        store
+            .transition_task(
+                task_id,
+                TaskState::Held {
+                    reason: "too many files".into(),
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        (dir, handle, task_id, wt.path)
+    }
+
+    #[test]
+    fn accept_task_moves_held_to_reviewing_and_emits_task_action() {
+        let (dir, handle, task_id, _wt) = setup_held_task("accept-cmd");
+
+        handle.send(Command::AcceptTask { task: task_id }).unwrap();
+        let Event::TaskAction { task, message } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert_eq!(task, task_id);
+        assert!(
+            message.contains("accepted") || message.contains(&task_id.to_string()),
+            "{message}"
+        );
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task_id && t.state == "reviewing")),
+        ) else {
+            panic!("expected reviewing snapshot");
+        };
+        let row = snapshot.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(row.state, "reviewing");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requeue_task_queues_again_and_removes_worktree() {
+        let (dir, handle, task_id, wt_path) = setup_held_task("requeue-cmd");
+        assert!(wt_path.is_dir());
+
+        handle.send(Command::RequeueTask { task: task_id }).unwrap();
+        let Event::TaskAction { task, message } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert_eq!(task, task_id);
+        assert!(
+            message.contains("queued again"),
+            "unexpected message: {message}"
+        );
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task_id && t.state == "queued")),
+        ) else {
+            panic!("expected queued snapshot");
+        };
+        assert!(
+            snapshot
+                .tasks
+                .iter()
+                .any(|t| t.id == task_id && t.state == "queued")
+        );
+        assert!(!wt_path.exists(), "worktree should be gone");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_task_fails_the_held_task() {
+        let (dir, handle, task_id, wt_path) = setup_held_task("discard-cmd");
+
+        handle.send(Command::DiscardTask { task: task_id }).unwrap();
+        let Event::TaskAction { task, message } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert_eq!(task, task_id);
+        assert!(message.contains("discarded"), "{message}");
+
+        let Event::Snapshot(snapshot) = wait_for(
+            &handle,
+            |e| matches!(e, Event::Snapshot(s) if s.tasks.iter().any(|t| t.id == task_id && t.state == "failed")),
+        ) else {
+            panic!("expected failed snapshot");
+        };
+        let row = snapshot.tasks.iter().find(|t| t.id == task_id).unwrap();
+        assert_eq!(row.state, "failed");
+        assert!(!wt_path.exists());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requeue_before_repo_known_emits_error_task_action() {
+        let dir = temp_data_dir("requeue-no-repo");
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::SubmitTask("no repo yet".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        // Put it in held without a worktree so the only failure is the missing repo.
+        let mut store = Store::open(&dir.join(DB_FILE)).unwrap();
+        store.transition_task(task_id, TaskState::Running).unwrap();
+        store
+            .transition_task(
+                task_id,
+                TaskState::Held {
+                    reason: "stray files".into(),
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        handle.send(Command::RequeueTask { task: task_id }).unwrap();
+        let Event::TaskAction { task, message } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert_eq!(task, task_id);
+        assert!(
+            message.contains("start the runner once so Swarm knows the repo"),
+            "{message}"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_rojo() -> String {
+        swarm_testkit::fake_agent_exe()
+            .expect("build swarm-testkit's fake-agent")
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    }
+
+    /// Running task with a Rojo project that fake-agent will serve on `servePort`.
+    /// Preview tests share the default port range; each engine has its own pool, so two tests
+    /// probing at once could both pick the same free port. They take turns.
+    static PREVIEW_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn preview_turn() -> std::sync::MutexGuard<'static, ()> {
+        PREVIEW_PORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn setup_preview_task(tag: &str) -> (PathBuf, EngineHandle, TaskId, PathBuf) {
+        let dir = temp_data_dir(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let worktree = dir.join("wt-preview");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(crate::preview::DEFAULT_PROJECT_FILE),
+            r#"{"name":"demo","tree":{"$className":"DataModel"},"fakeAgentSleepMs":60000}"#,
+        )
+        .unwrap();
+        let worktree = dunce::canonicalize(&worktree).unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+        handle
+            .send(Command::SubmitTask("preview this".into()))
+            .unwrap();
+        let Event::TaskQueued(task_id) = wait_for(&handle, |e| matches!(e, Event::TaskQueued(_)))
+        else {
+            panic!("expected TaskQueued");
+        };
+        let _ = drain(&handle);
+
+        let mut store = Store::open(&dir.join(DB_FILE)).unwrap();
+        store
+            .add_agent(NewAgent::new(
+                AgentId::new("worker").unwrap(),
+                ProviderKind::Codex,
+            ))
+            .unwrap();
+        store.transition_task(task_id, TaskState::Running).unwrap();
+        store
+            .set_task_run(&TaskRun {
+                task: task_id,
+                agent: AgentId::new("worker").unwrap(),
+                worktree: worktree.clone(),
+                branch: "swarm/preview".into(),
+                session_id: None,
+            })
+            .unwrap();
+        drop(store);
+
+        (dir, handle, task_id, worktree)
+    }
+
+    fn wait_until_port_accepts(port: u16) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for preview port {port}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn start_preview_emits_port_and_accepts_connections() {
+        let _turn = preview_turn();
+        let (dir, handle, task_id, _wt) = setup_preview_task("preview-start");
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview {
+            task,
+            port,
+            message,
+        } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        })
+        else {
+            panic!("expected Preview with port");
+        };
+        assert_eq!(task, task_id);
+        let port = port.expect("port");
+        assert!(
+            message.contains(&format!("serving on port {port}")),
+            "{message}"
+        );
+        wait_until_port_accepts(port);
+
+        let store = Store::open(&dir.join(DB_FILE)).unwrap();
+        let events = store.events_for_task(task_id).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "preview" && e.message.contains("serving on port")),
+            "{events:?}"
+        );
+
+        handle.send(Command::StopPreview { task: task_id }).unwrap();
+        let Event::Preview { task, port, .. } = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        ) else {
+            panic!("expected stopped Preview");
+        };
+        assert_eq!(task, task_id);
+        assert!(port.is_none());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_start_preview_is_refused() {
+        let _turn = preview_turn();
+        let (dir, handle, task_id, _wt) = setup_preview_task("preview-dup");
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview { port, .. } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        }) else {
+            panic!("expected Preview with port");
+        };
+        let port = port.expect("port");
+        wait_until_port_accepts(port);
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Error(message) = wait_for(&handle, |e| matches!(e, Event::Error(_))) else {
+            panic!("expected Error refusing second start");
+        };
+        assert!(
+            message.contains("already running") && message.contains(&port.to_string()),
+            "{message}"
+        );
+
+        handle.send(Command::StopPreview { task: task_id }).unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_preview_frees_the_port() {
+        let _turn = preview_turn();
+        let (dir, handle, task_id, _wt) = setup_preview_task("preview-free");
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview { port, .. } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        }) else {
+            panic!("expected Preview with port");
+        };
+        let port = port.expect("port");
+        wait_until_port_accepts(port);
+
+        handle.send(Command::StopPreview { task: task_id }).unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "port {port} was not freed after stop"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_runner_emits_preview_available_for_rojo_and_non_rojo_profiles() {
+        let dir = temp_data_dir("preview-avail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = init_git_repo(&dir);
+
+        let with_rojo = dir.join("with-rojo.toml");
+        std::fs::write(
+            &with_rojo,
+            r#"version = 1
+name = "roblox"
+[[checks]]
+program = "rojo"
+args = ["build", "default.project.json"]
+"#,
+        )
+        .unwrap();
+        let without_rojo = dir.join("without-rojo.toml");
+        std::fs::write(
+            &without_rojo,
+            r#"version = 1
+name = "plain"
+[[checks]]
+program = "selene"
+args = ["src"]
+"#,
+        )
+        .unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        // No agents → StartRunner fails after the profile load, but PreviewAvailable still fires.
+        handle
+            .send(Command::StartRunner {
+                repo: repo.clone(),
+                target: "main".into(),
+                profile: Some(with_rojo),
+                worktree_root: None,
+            })
+            .unwrap();
+        let Event::PreviewAvailable { rojo } =
+            wait_for(&handle, |e| matches!(e, Event::PreviewAvailable { .. }))
+        else {
+            panic!("expected PreviewAvailable for rojo profile");
+        };
+        assert!(rojo);
+
+        handle
+            .send(Command::StartRunner {
+                repo,
+                target: "main".into(),
+                profile: Some(without_rojo),
+                worktree_root: None,
+            })
+            .unwrap();
+        let Event::PreviewAvailable { rojo } =
+            wait_for(&handle, |e| matches!(e, Event::PreviewAvailable { .. }))
+        else {
+            panic!("expected PreviewAvailable for non-rojo profile");
+        };
+        assert!(!rojo);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_stops_preview_and_frees_port() {
+        let _turn = preview_turn();
+        let (dir, handle, task_id, wt_path) = setup_held_task("preview-discard");
+        std::fs::write(
+            wt_path.join(crate::preview::DEFAULT_PROJECT_FILE),
+            r#"{"name":"demo","tree":{"$className":"DataModel"},"fakeAgentSleepMs":60000}"#,
+        )
+        .unwrap();
+
+        handle
+            .send(Command::StartPreview {
+                task: task_id,
+                rojo: fake_rojo(),
+            })
+            .unwrap();
+        let Event::Preview { port, .. } = wait_for(&handle, |e| {
+            matches!(e, Event::Preview { port: Some(_), .. })
+        }) else {
+            panic!("expected Preview with port");
+        };
+        let port = port.expect("port");
+        wait_until_port_accepts(port);
+
+        handle.send(Command::DiscardTask { task: task_id }).unwrap();
+        let _ = wait_for(
+            &handle,
+            |e| matches!(e, Event::Preview { port: None, message, .. } if message == "stopped"),
+        );
+        let Event::TaskAction { message, .. } =
+            wait_for(&handle, |e| matches!(e, Event::TaskAction { .. }))
+        else {
+            panic!("expected TaskAction");
+        };
+        assert!(message.contains("discarded"), "{message}");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "port {port} was not freed after discard"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

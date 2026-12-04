@@ -21,6 +21,8 @@ pub struct RunRequest {
     pub prompt: String,
     /// The worktree the agent works in.
     pub worktree: PathBuf,
+    /// Use read-only permissions where the provider supports them. Workers use `false`.
+    pub read_only: bool,
     /// Continue this conversation instead of starting a new one (retries with feedback).
     pub resume: Option<SessionId>,
     /// Ask for a final answer matching this JSON schema (orchestrator plans and verdicts).
@@ -125,6 +127,12 @@ pub trait Provider: Send + Sync {
 
     /// Interpret the login check's result.
     fn is_logged_in(&self, outcome: &ProcessOutcome, lines: &[OutputLine]) -> LoginStatus;
+
+    /// Remaining quota from login-check output in permille (0 = used up, 1000 = untouched),
+    /// or `None` when the provider does not report usable quota.
+    fn headroom(&self, _status_output: &[OutputLine]) -> Option<u16> {
+        None
+    }
 
     /// How to invoke the CLI for `request` (new run or resume).
     fn run(&self, request: &RunRequest) -> Invocation;

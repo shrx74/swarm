@@ -86,17 +86,13 @@ impl Provider for AntigravityProvider {
     }
 
     fn is_logged_in(&self, _outcome: &ProcessOutcome, lines: &[OutputLine]) -> LoginStatus {
-        let found = lines
-            .iter()
-            .filter(|l| l.stream == Stream::Stdout)
-            .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l.text).ok())
-            .find_map(|v| {
-                let status = str_at(&v, "status")?.to_owned();
-                Some((status, str_at(&v, "error").unwrap_or_default().to_owned()))
-            });
+        let response = usage_response(lines);
+        let found = response
+            .as_ref()
+            .and_then(|v| Some((str_at(v, "status")?, str_at(v, "error").unwrap_or_default())));
         match found {
-            Some((status, _)) if status == "SUCCESS" => LoginStatus::LoggedIn,
-            Some((_, error)) if looks_logged_out(&error) => LoginStatus::LoggedOut,
+            Some(("SUCCESS", _)) => LoginStatus::LoggedIn,
+            Some((_, error)) if looks_logged_out(error) => LoginStatus::LoggedOut,
             Some((status, error)) => LoginStatus::Unknown {
                 reason: truncate(&format!("`agy usage` said {status}: {error}"), MAX_SUMMARY),
             },
@@ -114,6 +110,33 @@ impl Provider for AntigravityProvider {
                 }
             }
         }
+    }
+
+    fn headroom(&self, status_output: &[OutputLine]) -> Option<u16> {
+        let response = usage_response(status_output)?;
+        if str_at(&response, "status")? != "SUCCESS" {
+            return None;
+        }
+
+        let groups = response
+            .get("command")?
+            .get("data")?
+            .get("groups")?
+            .as_array()?;
+        let mut minimum = f64::INFINITY;
+        for group in groups {
+            let buckets = group.get("buckets")?.as_array()?;
+            if buckets.is_empty() {
+                return None;
+            }
+            for bucket in buckets {
+                let fraction = bucket.get("remaining_fraction")?.as_f64()?;
+                minimum = minimum.min(fraction);
+            }
+        }
+        minimum
+            .is_finite()
+            .then(|| (minimum.clamp(0.0, 1.0) * 1000.0).floor() as u16)
     }
 
     fn run(&self, request: &RunRequest) -> Invocation {
@@ -369,6 +392,14 @@ fn parameters_summary(p: &serde_json::Value) -> String {
     .find_map(|k| str_at(p, k))
     .unwrap_or_default()
     .to_owned()
+}
+
+fn usage_response(lines: &[OutputLine]) -> Option<serde_json::Value> {
+    lines
+        .iter()
+        .filter(|l| l.stream == Stream::Stdout)
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l.text).ok())
+        .find(|v| str_at(v, "status").is_some())
 }
 
 fn looks_logged_out(text: &str) -> bool {
