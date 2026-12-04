@@ -262,9 +262,9 @@ async fn login_check_follows_the_profile() {
     };
     assert_eq!(check().await.unwrap(), LoginStatus::LoggedOut);
 
-    // Run the login command the way the UI will (through the process runner, profile env set).
-    let mut spec = ProcessSpec::from_launch(s.ctx.launch.clone(), Duration::from_secs(30))
-        .args(s.provider.login_command());
+    // Log in non-interactively (the interactive path is covered in `login.rs`).
+    let mut spec =
+        ProcessSpec::from_launch(s.ctx.launch.clone(), Duration::from_secs(30)).arg("--login");
     spec.env_set.extend(s.provider.profile_env(&s.ctx.profile));
     let (outcome, _) = swarm_platform::process::run_collect(spec, CancellationToken::new())
         .await

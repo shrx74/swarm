@@ -15,6 +15,7 @@ use swarm_platform::process::{
 use swarm_platform::profiles::Profile;
 use swarm_platform::program::{self, Launch, ResolveError};
 use swarm_platform::prompt_file::PromptFile;
+use swarm_platform::pty::{self, PtyError, PtyInput, PtySession, PtySpec};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +34,9 @@ pub enum ProviderError {
     /// The request itself is unusable (e.g. the worktree does not exist).
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The interactive login terminal could not be started.
+    #[error(transparent)]
+    Pty(#[from] PtyError),
     /// A file the run needs (e.g. a JSON schema) could not be written.
     #[error("could not write a run file: {0}")]
     RunFile(#[source] std::io::Error),
@@ -103,6 +107,42 @@ pub async fn check_login(
             reason: "login check cancelled".into(),
         },
         EndReason::Exited => provider.is_logged_in(&outcome, &lines),
+    })
+}
+
+/// A provider login running in a pseudo-terminal: show `output` in a terminal view, send the
+/// person's keystrokes through `input`, then `session.wait(..)` and confirm with
+/// [`check_login`].
+#[derive(Debug)]
+pub struct LoginSession {
+    /// The running login (wait for it; dropping it kills the CLI).
+    pub session: PtySession,
+    /// Keystrokes and resizes.
+    pub input: PtyInput,
+    /// Raw terminal output (escape sequences included).
+    pub output: mpsc::Receiver<Vec<u8>>,
+}
+
+/// Start the provider's interactive login for this agent's profile in a pseudo-terminal of
+/// `rows` × `cols`. The profile environment is set and the profile folder is the working
+/// directory, so the login lands in this profile only (unless the provider is
+/// [`LoginIsolation::MachineWide`](crate::LoginIsolation::MachineWide)).
+pub fn start_login(
+    provider: &dyn Provider,
+    ctx: &AgentContext,
+    rows: u16,
+    cols: u16,
+) -> Result<LoginSession, ProviderError> {
+    let mut spec = PtySpec::from_launch(ctx.launch.clone())
+        .args(provider.login_command())
+        .cwd(ctx.profile.dir.clone())
+        .size(rows, cols);
+    spec.env_set.extend(provider.profile_env(&ctx.profile));
+    let (session, input, output) = pty::spawn(spec)?;
+    Ok(LoginSession {
+        session,
+        input,
+        output,
     })
 }
 

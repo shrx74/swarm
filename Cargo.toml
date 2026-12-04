@@ -43,6 +43,7 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "io-util", "time", "sync"] }
 tokio-util = "0.7"
+portable-pty = "0.9"
 process-wrap = { version = "11", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
 dunce = "1"
 dirs = "6"

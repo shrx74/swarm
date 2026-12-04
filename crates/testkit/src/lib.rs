@@ -70,7 +70,7 @@ impl Provider for FakeProvider {
     }
 
     fn login_command(&self) -> Vec<OsString> {
-        vec!["--login".into()]
+        vec!["--login-interactive".into()]
     }
 
     fn login_check_command(&self) -> Vec<OsString> {
