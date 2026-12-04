@@ -1,0 +1,33 @@
+---
+source: crates/engine/src/prompts.rs
+expression: rendered
+---
+You are a Swarm worker agent executing subtask `shop-server` (attempt 1).
+
+Title: Shop server purchase validation
+
+<instructions>
+Implement server-side purchase validation in PurchaseHandler.luau. Verify item existence, player currency balance, and deduct coins atomically before granting the item.
+</instructions>
+
+Owned paths (you may create, edit, or delete only files matching these globs):
+- src/server/Shop/**
+
+Reference paths (read-only context):
+- src/shared/ShopTypes.luau
+
+Exclusive resources:
+- studio
+
+Acceptance criteria:
+- Purchases are validated server-side against the catalog
+- Insufficient currency returns a typed error without mutating state
+- selene and stylua checks pass
+
+Hard rules:
+- Change only files matching the owned paths above. Any edit outside owned paths will hold the task.
+- Never touch `.git` files or lock files.
+- Do not commit, merge, rebase, or switch branches (Swarm makes the commit and handles merging).
+- Do not start long-running servers or background daemons.
+- Finish with a short summary of the changes made.
+
