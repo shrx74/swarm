@@ -61,6 +61,7 @@ fn status(events: &[AgentEvent]) -> &RunStatus {
 
 fn request() -> RunRequest {
     RunRequest {
+        tier: swarm_core::EffortTier::Standard,
         prompt: "do it".into(),
         worktree: PathBuf::from(r"C:\work tree"),
         read_only: false,

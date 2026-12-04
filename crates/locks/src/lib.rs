@@ -6,6 +6,7 @@
 mod glob_overlap;
 mod manager;
 
+pub use glob_overlap::CompiledGlob;
 pub use manager::{Conflict, LockError, LockGuard, LockManager};
 
 /// Architectural layer of this crate (used by layering tests).

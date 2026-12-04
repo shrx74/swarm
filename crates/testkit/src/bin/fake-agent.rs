@@ -33,6 +33,7 @@
 //!                          like `--exit-code` when the prompt contains NEEDLE (first wins)
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
 //!   --usage-json <JSON>    print JSON and exit when followed by `usage --json` (agy status)
+//!   --record-argv <FILE>  append the received argv as one JSON line
 //!   --echo-prompt          use the prompt as the result text
 //!   --result-from-file <PATH> use the file's initial contents as the result text
 //!   --crash                exit with code 3 right after the session/text events, no result
@@ -41,6 +42,14 @@
 //!                          logs in (exit 0), anything else exits 1 (needs a terminal to matter)
 //!   serve <PROJECT>       accept Rojo arguments. A JSON project with `fakeAgentSleepMs`
 //!                         binds `servePort` on localhost and stays up for that many ms.
+//!   run <FILE>            accept Lune arguments (`lune run <file>`). Emits `run <file>` and
+//!                         exits 1 (with stderr) if the file contains `FAIL`.
+//!   jest [FLAGS]          fake Jest runner: `--stdout <LINE>`, `--stderr <LINE>`,
+//!                         `--exit-code <N>`, `--write <PATH>=<TEXT>` (prints raw lines, no JSON).
+//!   mcp [FLAGS]           run a fake Roblox Studio MCP server over stdio (JSON-RPC 2.0).
+//!                         Flags (or `FAKE_MCP_MODE`): `--exit-immediately` (`exit`),
+//!                         `--exit-after-init` (`exit-after-init`), `--junk-first` (`junk`),
+//!                         `--never-answer` (`hang`), `--empty-studios`.
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -71,7 +80,8 @@ fn emit(line: &str) {
 }
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let argv: Vec<_> = std::env::args().skip(1).collect();
+    let mut args = argv.iter().cloned();
     let mut prompt = String::new();
     let mut writes: Vec<(String, String)> = Vec::new();
     let mut sleep_ms: u64 = 0;
@@ -183,6 +193,18 @@ fn main() -> ExitCode {
                     sleep_ms = ms;
                 }
             }
+            "run" => {
+                if let Some(path) = args.next() {
+                    let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                    say.push(format!("run {path}"));
+                    if contents.contains("FAIL") {
+                        stderr_lines.push(format!("failed {path}"));
+                        exit_code = 1;
+                    }
+                }
+            }
+            "jest" => return run_jest(&mut args),
+            "mcp" => return mcp_server(args),
             "usage" => {
                 if let Some(json) = &usage_json
                     && args.next().as_deref() == Some("--json")
@@ -194,6 +216,25 @@ fn main() -> ExitCode {
             "--structured" => structured = args.next(),
             "--crash" => crash = true,
             "--echo-prompt" => echo_prompt = true,
+            "--record-argv" => {
+                let result = args
+                    .next()
+                    .ok_or_else(|| std::io::Error::other("missing argv file"))
+                    .and_then(|path| {
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                    })
+                    .and_then(|mut file| {
+                        let line = format!("{}\n", serde_json::json!(argv));
+                        file.write_all(line.as_bytes())
+                    });
+                if let Err(err) = result {
+                    let _ = writeln!(std::io::stderr().lock(), "could not record argv: {err}");
+                    return ExitCode::from(1);
+                }
+            }
             "--result-from-file" => {
                 result_from_file = args
                     .next()
@@ -381,6 +422,40 @@ fn main() -> ExitCode {
     ExitCode::from(exit_code)
 }
 
+fn run_jest(args: &mut impl Iterator<Item = String>) -> ExitCode {
+    let mut stdout_lines: Vec<String> = Vec::new();
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut writes: Vec<(String, String)> = Vec::new();
+    let mut exit_code: u8 = 0;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--stdout" => stdout_lines.push(args.next().unwrap_or_default()),
+            "--stderr" => stderr_lines.push(args.next().unwrap_or_default()),
+            "--exit-code" => {
+                exit_code = args.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            }
+            "--write" => {
+                if let Some((path, text)) = args.next().as_deref().and_then(|s| s.split_once('=')) {
+                    writes.push((path.to_owned(), text.to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (path, text) in &writes {
+        let _ = std::fs::write(path, text);
+    }
+    for line in &stdout_lines {
+        emit(line);
+    }
+    for line in &stderr_lines {
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
+    ExitCode::from(exit_code)
+}
+
 fn interactive_login() -> ExitCode {
     use std::io::IsTerminal;
     let Some(home) = std::env::var_os("FAKE_AGENT_HOME") else {
@@ -407,5 +482,209 @@ fn interactive_login() -> ExitCode {
         let _ = writeln!(out, "Wrong code.");
         let _ = out.flush();
         ExitCode::from(1)
+    }
+}
+
+fn mcp_server(mut args: impl Iterator<Item = String>) -> ExitCode {
+    use std::io::BufRead as _;
+
+    let env_mode = std::env::var("FAKE_MCP_MODE").unwrap_or_default();
+    let mut exit_immediately = env_mode == "exit";
+    let mut exit_after_init = env_mode == "exit-after-init";
+    let mut junk_first = env_mode == "junk";
+    let mut never_answer = env_mode == "hang";
+    let mut empty_studios = false;
+
+    for arg in &mut args {
+        match arg.as_str() {
+            "--exit-immediately" => exit_immediately = true,
+            "--exit-after-init" => exit_after_init = true,
+            "--junk-first" => junk_first = true,
+            "--never-answer" => never_answer = true,
+            "--empty-studios" => empty_studios = true,
+            _ => {}
+        }
+    }
+
+    if exit_immediately {
+        let _ = writeln!(std::io::stderr().lock(), "fake mcp server exiting early");
+        return ExitCode::from(1);
+    }
+
+    if junk_first {
+        emit("Studio MCP Proxy starting (not json)");
+    }
+
+    let stdin = std::io::stdin();
+    let mut initialized = false;
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if never_answer {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = msg.get("id").cloned() else {
+            // Notification: no response.
+            continue;
+        };
+        if id.is_null() {
+            continue;
+        }
+
+        let method = msg
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+
+        if exit_after_init && initialized {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "fake mcp server exited after init"
+            );
+            return ExitCode::from(1);
+        }
+
+        if junk_first {
+            emit("debug: handling request (not json)");
+            emit(r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"text":"hi"}}"#);
+        }
+
+        let response = match method {
+            "initialize" => {
+                initialized = true;
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "fake-studio-mcp",
+                            "version": "0.1.0"
+                        }
+                    }
+                })
+            }
+            "tools/list" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        { "name": "list_roblox_studios", "description": "List connected Studio instances" },
+                        { "name": "execute_luau", "description": "Execute Luau in a Studio instance" },
+                        { "name": "start_stop_play", "description": "Start or stop playtest" },
+                        { "name": "get_console_output", "description": "Read Studio console output" },
+                        { "name": "screen_capture", "description": "Capture Studio viewport screenshot" },
+                        { "name": "get_studio_state", "description": "Get Studio mode and state" }
+                    ]
+                }
+            }),
+            "tools/call" => mcp_handle_tool_call(&id, msg.get("params"), empty_studios),
+            other => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("method not found: {other}")
+                }
+            }),
+        };
+
+        if let Ok(encoded) = serde_json::to_string(&response) {
+            emit(&encoded);
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn mcp_handle_tool_call(
+    id: &serde_json::Value,
+    params: Option<&serde_json::Value>,
+    empty_studios: bool,
+) -> serde_json::Value {
+    let name = params
+        .and_then(|p| p.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let arguments = params
+        .and_then(|p| p.get("arguments"))
+        .and_then(serde_json::Value::as_object);
+
+    match name {
+        "list_roblox_studios" => {
+            let studios = if empty_studios {
+                serde_json::json!([])
+            } else {
+                serde_json::json!([
+                    {
+                        "id": "studio-1",
+                        "name": "MyGame.rbxl",
+                        "mode": "Edit",
+                        "state": "Ready"
+                    },
+                    {
+                        "id": "studio-2",
+                        "name": "TestPlace.rbxl",
+                        "mode": "Play",
+                        "state": "Running"
+                    }
+                ])
+            };
+            let text = serde_json::to_string(&studios).unwrap_or_else(|_| "[]".into());
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false
+                }
+            })
+        }
+        "execute_luau" => {
+            let studio_id = arguments
+                .and_then(|a| a.get("studio_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if studio_id.is_none() {
+                return serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32602,
+                        "message": "missing required argument: studio_id"
+                    }
+                });
+            }
+            let code = arguments
+                .and_then(|a| a.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": code }],
+                    "isError": false
+                }
+            })
+        }
+        other => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("unknown tool: {other}")
+            }
+        }),
     }
 }

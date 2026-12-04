@@ -15,6 +15,7 @@ mod limits;
 pub mod migrate;
 pub mod output;
 pub mod plans;
+pub mod rates;
 pub mod runs;
 pub mod tasks;
 mod usage;
@@ -24,15 +25,19 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use swarm_core::{TaskId, Timestamp};
 
-pub use agents::{AgentRecord, NewAgent};
+pub use agents::{AgentBudget, AgentRecord, NewAgent};
 pub use board::{BoardAgent, BoardSnapshot, BoardTask};
 pub use events::{EventRecord, MAX_EVENT_MESSAGE_CHARS};
 pub use limits::{Backoff, RateLimit};
 pub use output::MAX_TASK_OUTPUT_CHARS;
 pub use plans::{SUBTASK_SPEC_VERSION, SubtaskSpec, TriageKind};
+pub use rates::{PassRate, task_type_of};
 pub use runs::TaskRun;
 pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};
-pub use usage::{AgentUsageTotals, UsageRecord};
+pub use usage::{
+    AgentUsageTotals, BUCKET_1H_MS, QuotaBucket, QuotaSnapshot, RunRecord, TaskUsageSummary,
+    UsageBucket, UsageRecord, WINDOW_5H_MS, WINDOW_7D_MS, WINDOW_24H_MS, WindowUsage,
+};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 2;
@@ -193,9 +198,16 @@ mod tests {
 
         let old = Store::open_with(&path, previous).unwrap();
         assert_eq!(old.schema_version().unwrap(), previous_version);
+        // Write the old rows with plain SQL: the current API may read columns that only the
+        // latest migration adds.
         let id = AgentId::new("worker").unwrap();
-        let agent = old
-            .add_agent(NewAgent::new(id.clone(), ProviderKind::Codex))
+        old.conn
+            .execute(
+                "INSERT INTO agents (id, display_name, provider, is_orchestrator, concurrency_cap,
+                                     model, created_at_ms, updated_at_ms)
+                 VALUES ('worker', 'worker', 'codex', 0, 1, NULL, 1, 1)",
+                [],
+            )
             .unwrap();
         let task = old.add_task("Existing task").unwrap();
         let event = old
@@ -209,6 +221,14 @@ mod tests {
             upgraded.schema_version().unwrap(),
             migrate::latest_version()
         );
+        let agent = upgraded.agent(&id).unwrap().unwrap();
+        assert_eq!(agent.provider, ProviderKind::Codex);
+        assert_eq!(upgraded.task(task.id).unwrap().as_ref(), Some(&task));
+        assert_eq!(
+            upgraded.events_for_task(task.id).unwrap().as_slice(),
+            std::slice::from_ref(&event)
+        );
+
         let backup = Store {
             conn: Connection::open_with_flags(
                 &backup_path,
@@ -217,14 +237,12 @@ mod tests {
             .unwrap(),
         };
         assert_eq!(backup.schema_version().unwrap(), previous_version);
-
-        for store in [&upgraded, &backup] {
-            assert_eq!(store.agent(&id).unwrap().as_ref(), Some(&agent));
-            assert_eq!(store.task(task.id).unwrap().as_ref(), Some(&task));
-            assert_eq!(
-                store.events_for_task(task.id).unwrap().as_slice(),
-                std::slice::from_ref(&event)
-            );
+        for table in ["agents", "tasks", "events"] {
+            let rows: i64 = backup
+                .conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 1, "{table} in the backup");
         }
         drop((upgraded, backup, old));
         std::fs::remove_dir_all(dir).unwrap();

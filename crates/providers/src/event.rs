@@ -24,6 +24,30 @@ impl Usage {
     }
 }
 
+/// One quota window from a provider's status command (today: Antigravity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaBucket {
+    /// Provider bucket id when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Window label (`weekly`, `5h`, ...).
+    pub window: String,
+    /// Remaining quota as a whole percent (0–100).
+    pub remaining_percent: u8,
+    /// When this bucket resets, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<Timestamp>,
+}
+
+/// Parsed remaining-quota snapshot from a provider status check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaSnapshot {
+    /// Tightest remaining fraction across buckets, in permille (0–1000).
+    pub headroom_permille: u16,
+    /// Per-window buckets.
+    pub buckets: Vec<QuotaBucket>,
+}
+
 /// How a run ended, from the provider's point of view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]

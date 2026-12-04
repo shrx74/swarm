@@ -6,7 +6,7 @@
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use swarm_core::{Plan, TaskId, Timestamp};
+use swarm_core::{EffortTier, Plan, Subtask, TaskId, Timestamp};
 
 use crate::migrate::ms_to_sql;
 use crate::{Store, StoreError};
@@ -69,14 +69,55 @@ pub struct SubtaskSpec {
 
 impl Store {
     /// Record how `id` will be handled.
-    pub fn set_task_triage(&self, id: TaskId, triage: TriageKind) -> Result<(), StoreError> {
+    pub fn set_task_triage(
+        &self,
+        id: TaskId,
+        triage: TriageKind,
+        tier: EffortTier,
+    ) -> Result<(), StoreError> {
         let n = self.conn.execute(
-            "UPDATE tasks SET triage = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            "UPDATE tasks SET triage = ?1, effort_tier = ?2, updated_at_ms = ?3 WHERE id = ?4",
             params![
                 triage.as_str(),
+                tier.as_str(),
                 ms_to_sql(Timestamp::now().0),
                 id_to_sql(id)?
             ],
+        )?;
+        if n == 0 {
+            return Err(StoreError::TaskNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// The effort selected for a task. Untriaged and legacy tasks default to Standard.
+    pub fn task_tier(&self, id: TaskId) -> Result<EffortTier, StoreError> {
+        Ok(self.selected_task_tier(id)?.unwrap_or_default())
+    }
+
+    /// The tier explicitly selected for this task, if there is one.
+    pub fn selected_task_tier(&self, id: TaskId) -> Result<Option<EffortTier>, StoreError> {
+        let tier: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT effort_tier FROM tasks WHERE id = ?1",
+                [id_to_sql(id)?],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::TaskNotFound(id))?;
+        tier.map(|tier| {
+            tier.parse()
+                .map_err(|err| StoreError::Corrupt(format!("task {id}: {err}")))
+        })
+        .transpose()
+    }
+
+    /// Store the effort for a previously triaged task or planned subtask from an older database.
+    pub fn set_task_tier(&self, id: TaskId, tier: EffortTier) -> Result<(), StoreError> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET effort_tier = ?1 WHERE id = ?2",
+            params![tier.as_str(), id_to_sql(id)?],
         )?;
         if n == 0 {
             return Err(StoreError::TaskNotFound(id));
@@ -158,6 +199,17 @@ impl Store {
     /// Store a validated plan for `parent` as queued child tasks, in one transaction, and
     /// return their ids in plan order. Plan subtask ids in `depends_on` become task ids.
     pub fn add_subtasks(&mut self, parent: TaskId, plan: &Plan) -> Result<Vec<TaskId>, StoreError> {
+        let tier = self.task_tier(parent)?;
+        self.add_subtasks_with_tiers(parent, plan, |_| tier)
+    }
+
+    /// Store a plan and each child's effort selection together.
+    pub fn add_subtasks_with_tiers(
+        &mut self,
+        parent: TaskId,
+        plan: &Plan,
+        mut tier_for: impl FnMut(&Subtask) -> EffortTier,
+    ) -> Result<Vec<TaskId>, StoreError> {
         let parent_sql = id_to_sql(parent)?;
         let tx = self
             .conn
@@ -221,9 +273,9 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO tasks (prompt, state, reason, created_at_ms, updated_at_ms,
-                                    parent_id, spec_json)
-                 VALUES (?1, 'queued', NULL, ?2, ?2, ?3, ?4)",
-                params![prompt, now, parent_sql, json],
+                                    parent_id, spec_json, effort_tier)
+                 VALUES (?1, 'queued', NULL, ?2, ?2, ?3, ?4, ?5)",
+                params![prompt, now, parent_sql, json, tier_for(sub).as_str()],
             )?;
             ids.push((sub.id.clone(), task_id_of(tx.last_insert_rowid())?));
         }
@@ -265,10 +317,13 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let t = store.add_task("shop").unwrap().id;
         assert_eq!(store.task_triage(t).unwrap(), None);
-        store.set_task_triage(t, TriageKind::Multi).unwrap();
+        store
+            .set_task_triage(t, TriageKind::Multi, EffortTier::Light)
+            .unwrap();
         assert_eq!(store.task_triage(t).unwrap(), Some(TriageKind::Multi));
+        assert_eq!(store.task_tier(t).unwrap(), EffortTier::Light);
         assert!(matches!(
-            store.set_task_triage(TaskId(99), TriageKind::Simple),
+            store.set_task_triage(TaskId(99), TriageKind::Simple, EffortTier::Standard),
             Err(StoreError::TaskNotFound(_))
         ));
     }

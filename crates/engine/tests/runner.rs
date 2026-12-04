@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use swarm_core::{AgentId, TaskId, TaskState};
+use swarm_core::{AgentId, EffortTier, TaskId, TaskState};
 use swarm_engine::orchestrator::{OrchestratorCheckout, OrchestratorCheckouts, plan};
 use swarm_engine::{
     CliOrchestrator, MergeQueue, PlanInput, ProjectProfile, Runner, RunnerAgent, RunnerConfig,
@@ -143,6 +143,233 @@ fn kinds(store: &Store, task: swarm_core::TaskId) -> Vec<(String, String)> {
         .into_iter()
         .map(|e| (e.kind, e.message))
         .collect()
+}
+
+fn run_tiers(store: &Store, task: TaskId) -> Vec<(String, EffortTier)> {
+    store
+        .runs_for_task(task)
+        .unwrap()
+        .into_iter()
+        .map(|run| (run.agent.to_string(), run.tier.unwrap()))
+        .collect()
+}
+
+fn recorded_run_argv(path: &str) -> Vec<Vec<String>> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+        .filter(|argv| argv.iter().any(|arg| arg == "--prompt-stdin"))
+        .collect()
+}
+
+fn efforts_in_argv(path: &str) -> Vec<String> {
+    recorded_run_argv(path)
+        .iter()
+        .map(|argv| argv.windows(2).find(|pair| pair[0] == "--effort").unwrap()[1].clone())
+        .collect()
+}
+
+fn profile_with_effort(s: &Setup) -> ProjectProfile {
+    let path = s._tmp.0.join("effort.toml");
+    std::fs::write(
+        &path,
+        r#"
+version = 1
+name = "test"
+checks = []
+
+[effort]
+heavy_keywords = ["DataStore"]
+heavy_paths = ["src/server/Data/**"]
+"#,
+    )
+    .unwrap();
+    ProjectProfile::load(path).unwrap()
+}
+
+#[tokio::test]
+async fn triage_and_overrides_choose_and_record_worker_effort() {
+    let s = setup("effort-simple").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let mut cfg = config(&s);
+    cfg.profile = profile_with_effort(&s);
+    let orch_argv = s._tmp.0.join("orch argv.jsonl");
+    let worker_argv = s._tmp.0.join("worker argv.jsonl");
+    let orch_argv = orch_argv.to_str().unwrap();
+    let worker_argv = worker_argv.to_str().unwrap();
+    let mut runner = Runner::new(
+        cfg,
+        vec![
+            agent(
+                &s.app,
+                "zorch",
+                &["--result-from-file", "README", "--record-argv", orch_argv],
+            ),
+            agent(
+                &s.app,
+                "w1",
+                &["--record-argv", worker_argv, "--usage", "unreported"],
+            ),
+        ],
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    for (prompt, reply, expected, triaged) in [
+        (
+            "fix a DataStoreWrapper",
+            "simple light",
+            EffortTier::Light,
+            true,
+        ),
+        ("fix another label", "simple", EffortTier::Standard, true),
+        (
+            "!heavy fix this label",
+            "simple light",
+            EffortTier::Heavy,
+            true,
+        ),
+        (
+            "!quick !light fix `datastore` timing",
+            "unused",
+            EffortTier::Heavy,
+            false,
+        ),
+        ("!quick fix test", "unused", EffortTier::Standard, false),
+    ] {
+        std::fs::write(s.repo.join("README"), reply).unwrap();
+        // No additional commit when successive override fixtures share the same reply.
+        if !git(&s.repo, &["status", "--porcelain"]).await.is_empty() {
+            git(&s.repo, &["commit", "-am", "set triage answer"]).await;
+        }
+        let task = store.add_task(prompt).unwrap().id;
+        runner.run_until_idle(&mut store).await.unwrap();
+        let log = kinds(&store, task);
+        assert_eq!(
+            store.task(task).unwrap().unwrap().state(),
+            &TaskState::Merged,
+            "{log:?}"
+        );
+        assert_eq!(store.task_tier(task).unwrap(), expected);
+        let mut runs = Vec::new();
+        if triaged {
+            runs.push(("zorch".into(), EffortTier::Light));
+        }
+        runs.push(("w1".into(), expected));
+        assert_eq!(run_tiers(&store, task), runs);
+        assert_eq!(
+            store
+                .runs_for_task(task)
+                .unwrap()
+                .last()
+                .unwrap()
+                .usage
+                .input_tokens,
+            None
+        );
+        assert!(log.iter().any(|(kind, message)| {
+            kind == "triage" && message.starts_with(&format!("simple, {expected}"))
+        }));
+        if prompt.contains("datastore") {
+            assert!(log.iter().any(|(kind, message)| {
+                kind == "triage"
+                    && message.contains("profile keyword \"DataStore\"; overrides !light")
+            }));
+        }
+    }
+    assert_eq!(efforts_in_argv(orch_argv), ["low", "low", "low"]);
+    assert_eq!(
+        efforts_in_argv(worker_argv),
+        ["low", "medium", "high", "high", "medium"]
+    );
+    assert!(
+        recorded_run_argv(worker_argv)[0]
+            .windows(2)
+            .any(|pair| pair == ["--model", "sonnet"])
+    );
+}
+
+#[tokio::test]
+async fn planned_path_overlap_raises_only_the_affected_subtask() {
+    let s = setup("effort-plan").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!light add two modules").unwrap().id;
+    std::fs::write(s.repo.join("README"), "multi standard").unwrap();
+    git(&s.repo, &["commit", "-am", "set triage answer"]).await;
+    let mut cfg = config(&s);
+    cfg.profile = profile_with_effort(&s);
+    let orch_argv = s._tmp.0.join("orch argv.jsonl");
+    let orch_argv = orch_argv.to_str().unwrap();
+    let plan = serde_json::json!({
+        "kind": "multi",
+        "subtasks": [
+            {"id": "data", "title": "Data", "prompt": "Add data module",
+             "owns": ["src/server/*/storage.luau"], "preferred_agent": "w1", "acceptance": ["works"]},
+            {"id": "view", "title": "View", "prompt": "Add a view",
+             "owns": ["src/client/**"], "preferred_agent": "w1", "acceptance": ["works"]}
+        ]
+    });
+    let answer = format!("Produce a JSON plan={plan}");
+    let mut runner = Runner::new(
+        cfg,
+        vec![
+            agent(
+                &s.app,
+                "orch",
+                &[
+                    "--result-from-file",
+                    "README",
+                    "--structured-if",
+                    &answer,
+                    "--structured-if",
+                    PASS,
+                    "--record-argv",
+                    orch_argv,
+                ],
+            ),
+            agent(&s.app, "w1", &["--say", "ok"]),
+        ],
+        Some(AgentId::new("orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let [data, view]: [TaskId; 2] = store.children(parent).unwrap().try_into().unwrap();
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+    assert_eq!(store.task_tier(parent).unwrap(), EffortTier::Light);
+    assert_eq!(store.task_tier(data).unwrap(), EffortTier::Heavy);
+    assert_eq!(store.task_tier(view).unwrap(), EffortTier::Light);
+    assert_eq!(efforts_in_argv(orch_argv), ["low", "high", "high", "high"]);
+    assert_eq!(
+        run_tiers(&store, parent),
+        [
+            ("orch".into(), EffortTier::Light),
+            ("orch".into(), EffortTier::Heavy)
+        ]
+    );
+    assert_eq!(
+        run_tiers(&store, data),
+        [
+            ("w1".into(), EffortTier::Heavy),
+            ("orch".into(), EffortTier::Heavy)
+        ]
+    );
+    assert_eq!(
+        run_tiers(&store, view),
+        [
+            ("w1".into(), EffortTier::Light),
+            ("orch".into(), EffortTier::Heavy)
+        ]
+    );
+    assert!(kinds(&store, data).iter().any(|(kind, message)| {
+        kind == "effort"
+            && message.contains("src/server/Data/**")
+            && message.contains("overrides !light")
+    }));
 }
 
 #[tokio::test]
@@ -379,11 +606,9 @@ async fn orchestrator_worktree_reuses_a_clean_checkout_for_two_triage_questions(
         "SIMPLE"
     );
     assert_eq!(store.task_triage(second).unwrap(), Some(TriageKind::Simple));
-    assert!(
-        kinds(&store, second)
-            .iter()
-            .any(|(kind, message)| { kind == "triage" && message == "simple (orchestrator)" })
-    );
+    assert!(kinds(&store, second).iter().any(|(kind, message)| {
+        kind == "triage" && message == "simple, standard (orchestrator)"
+    }));
     assert!(orchestrator_creations(&store, second).is_empty());
 
     runner.run_until_idle(&mut store).await.unwrap();
@@ -512,11 +737,9 @@ async fn orchestrator_worktree_replaces_a_broken_checkout_and_cleans_up_on_drop(
     assert!(kinds(&store, second).iter().any(|(kind, message)| {
         kind == "warning" && message.starts_with("could not reset orchestrator worktree ")
     }));
-    assert!(
-        kinds(&store, second)
-            .iter()
-            .any(|(kind, message)| { kind == "triage" && message == "simple (orchestrator)" })
-    );
+    assert!(kinds(&store, second).iter().any(|(kind, message)| {
+        kind == "triage" && message == "simple, standard (orchestrator)"
+    }));
 
     drop(runner);
     assert!(!new.exists());
@@ -813,8 +1036,10 @@ async fn a_failed_subtask_holds_the_planned_task() {
 async fn a_rejected_review_goes_back_to_the_same_session_and_the_fix_merges() {
     let s = setup("retry").await;
     let mut store = Store::open(&s.db).unwrap();
-    let parent = store.add_task("!plan one file").unwrap().id;
+    let parent = store.add_task("!plan !light one file").unwrap().id;
     let plan = one_subtask_plan();
+    let argv = s._tmp.0.join("retry argv.jsonl");
+    let argv = argv.to_str().unwrap();
     let agents = vec![
         agent(
             &s.app,
@@ -835,6 +1060,8 @@ async fn a_rejected_review_goes_back_to_the_same_session_and_the_fix_merges() {
             &[
                 "--write",
                 "a.txt=wrong",
+                "--record-argv",
+                argv,
                 "--write-if",
                 "did not pass::a.txt=right",
             ],
@@ -875,6 +1102,20 @@ async fn a_rejected_review_goes_back_to_the_same_session_and_the_fix_merges() {
         "{log:?}"
     );
     assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+    assert_eq!(efforts_in_argv(argv), ["low", "high"]);
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "retry" && m.contains("retrying at heavy (was light)"))
+    );
+    assert_eq!(
+        run_tiers(&store, child),
+        [
+            ("w1".into(), EffortTier::Light),
+            ("orch".into(), EffortTier::Heavy),
+            ("w1".into(), EffortTier::Heavy),
+            ("orch".into(), EffortTier::Heavy)
+        ]
+    );
     assert!(
         log.iter()
             .any(|(k, m)| k == "review" && m.contains("review passed")),
@@ -941,7 +1182,7 @@ async fn a_simple_task_that_fails_its_checks_is_retried_with_the_check_output() 
     )
     .unwrap();
     let mut store = Store::open(&s.db).unwrap();
-    let t = store.add_task("!quick add a").unwrap().id;
+    let t = store.add_task("!quick !light add a").unwrap().id;
     let agents = vec![agent(
         &s.app,
         "w1",
@@ -965,6 +1206,17 @@ async fn a_simple_task_that_fails_its_checks_is_retried_with_the_check_output() 
         "{log:?}"
     );
     assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+    assert_eq!(
+        run_tiers(&store, t),
+        [
+            ("w1".into(), EffortTier::Light),
+            ("w1".into(), EffortTier::Heavy)
+        ]
+    );
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "retry" && m.contains("retrying at heavy (was light)"))
+    );
     // Verification already ran the checks at this commit and main did not move.
     assert!(
         log.iter()

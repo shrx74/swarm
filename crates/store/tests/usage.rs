@@ -1,9 +1,12 @@
 //! Per-run persistence and aggregation.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use swarm_core::{AgentId, ProviderKind};
-use swarm_store::{AgentUsageTotals, NewAgent, Store, StoreError, UsageRecord};
+use swarm_core::{AgentId, ProviderKind, Timestamp};
+use swarm_store::{
+    AgentBudget, AgentUsageTotals, BUCKET_1H_MS, NewAgent, QuotaBucket, QuotaSnapshot, Store,
+    StoreError, UsageRecord, WINDOW_5H_MS, WINDOW_24H_MS,
+};
 
 #[test]
 fn records_partial_runs_and_totals_them_per_agent() {
@@ -105,4 +108,107 @@ fn empty_usage_is_skipped_and_out_of_range_usage_is_rejected() {
         store.agent_usage_totals(&agent),
         Err(StoreError::InvalidValue(_))
     ));
+}
+
+#[test]
+fn window_sums_and_hourly_buckets() {
+    let store = Store::open_in_memory().unwrap();
+    let agent = AgentId::new("worker").unwrap();
+    store
+        .add_agent(NewAgent::new(agent.clone(), ProviderKind::Codex))
+        .unwrap();
+    let task = store.add_task("windows").unwrap();
+    let now = Timestamp(WINDOW_24H_MS);
+    store
+        .record_usage_at(
+            task.id,
+            &agent,
+            &UsageRecord {
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                cost_usd_micros: Some(100),
+                ..UsageRecord::default()
+            },
+            Timestamp(now.0 - 1_000),
+        )
+        .unwrap();
+    store
+        .record_usage_at(
+            task.id,
+            &agent,
+            &UsageRecord {
+                input_tokens: Some(99),
+                ..UsageRecord::default()
+            },
+            Timestamp(now.0 - WINDOW_5H_MS - 1),
+        )
+        .unwrap();
+    store
+        .record_usage_at(
+            task.id,
+            &agent,
+            &UsageRecord {
+                input_tokens: Some(3),
+                output_tokens: Some(1),
+                ..UsageRecord::default()
+            },
+            Timestamp(3_600_000 + 5),
+        )
+        .unwrap();
+
+    let five = store
+        .agent_usage_window(&agent, Timestamp(now.0 - WINDOW_5H_MS), now)
+        .unwrap();
+    assert_eq!(five.input_tokens, 10);
+    assert_eq!(five.output_tokens, 5);
+    assert_eq!(five.total_tokens, 15);
+    assert_eq!(five.cost_usd_micros, 100);
+
+    let day = store
+        .agent_usage_window(&agent, Timestamp(now.0 - WINDOW_24H_MS), now)
+        .unwrap();
+    assert_eq!(day.input_tokens, 112);
+    assert_eq!(day.total_tokens, 118);
+
+    let buckets = store
+        .agent_usage_buckets(&agent, Timestamp(now.0 - WINDOW_24H_MS), now, BUCKET_1H_MS)
+        .unwrap();
+    assert_eq!(buckets.len(), 24);
+    assert_eq!(buckets[1].total_tokens, 4);
+    assert_eq!(buckets[23].total_tokens, 15);
+}
+
+#[test]
+fn budget_and_quota_snapshot_round_trip() {
+    let store = Store::open_in_memory().unwrap();
+    let agent = AgentId::new("agy-1").unwrap();
+    store
+        .add_agent(NewAgent::new(agent.clone(), ProviderKind::Antigravity))
+        .unwrap();
+    assert_eq!(store.agent_budget(&agent).unwrap(), AgentBudget::default());
+    store
+        .set_agent_budget(&agent, Some(Some(1_000)), Some(Some(5_000)))
+        .unwrap();
+    assert_eq!(
+        store.agent_budget(&agent).unwrap(),
+        AgentBudget {
+            tokens_5h: Some(1_000),
+            tokens_7d: Some(5_000),
+        }
+    );
+    store.clear_agent_budget(&agent).unwrap();
+    assert_eq!(store.agent_budget(&agent).unwrap(), AgentBudget::default());
+
+    let snapshot = QuotaSnapshot {
+        fetched_at: Timestamp(42),
+        headroom_permille: Some(416),
+        buckets: vec![QuotaBucket {
+            id: Some("flash-5h".into()),
+            window: "5h".into(),
+            remaining_percent: 41,
+            reset_at: Some(Timestamp(99)),
+        }],
+    };
+    store.set_quota_snapshot(&agent, &snapshot).unwrap();
+    assert_eq!(store.quota_snapshot(&agent).unwrap(), Some(snapshot));
 }

@@ -48,6 +48,7 @@ impl Orchestrator for Scripted {
         prompt: String,
         schema: Option<serde_json::Value>,
         resume: Option<SessionId>,
+        _tier: swarm_core::EffortTier,
     ) -> Result<Answer, ProviderError> {
         self.asked
             .lock()

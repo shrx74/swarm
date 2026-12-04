@@ -11,7 +11,9 @@ pub mod login;
 pub mod preview;
 pub mod recover;
 pub mod run;
+pub mod studio;
 pub mod task;
+pub mod usage;
 pub mod watch;
 
 use std::sync::Arc;

@@ -49,6 +49,7 @@ fn finished(events: &[AgentEvent]) -> &AgentEvent {
 
 fn request() -> RunRequest {
     RunRequest {
+        tier: swarm_core::EffortTier::Standard,
         prompt: "do it".into(),
         worktree: PathBuf::from("."),
         read_only: false,
@@ -330,6 +331,8 @@ fn run_arguments_follow_the_guide() {
             "none",
             "--allowedTools",
             "Read Edit Write Glob Grep",
+            "--effort",
+            "medium",
         ]
     );
     assert!(!args.iter().any(|a| a == "--bare"));
@@ -344,6 +347,7 @@ fn read_only_questions_use_a_fixed_read_tool_allowlist() {
     };
     let mut req = request();
     req.read_only = true;
+    req.tier = swarm_core::EffortTier::Light;
     req.resume = Some(session(7));
     assert_eq!(
         provider.run(&req).args,
@@ -358,6 +362,10 @@ fn read_only_questions_use_a_fixed_read_tool_allowlist() {
             "none",
             "--allowedTools",
             "Read Glob Grep",
+            "--model",
+            "sonnet",
+            "--effort",
+            "low",
             "--resume",
             session(7).as_str(),
         ]
@@ -372,6 +380,7 @@ fn resume_and_schema_and_model_arguments() {
     };
     let mut req = request();
     req.resume = Some(session(7));
+    req.tier = swarm_core::EffortTier::Heavy;
     req.output_schema = Some(serde_json::json!({"type": "object"}));
     let args: Vec<String> = provider
         .run(&req)
@@ -379,12 +388,14 @@ fn resume_and_schema_and_model_arguments() {
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let tail = &args[args.len() - 6..];
+    let tail = &args[args.len() - 8..];
     assert_eq!(
         tail,
         [
             "--model",
             "haiku",
+            "--effort",
+            "high",
             "--resume",
             "00000000-0000-4000-8000-000000000007",
             "--json-schema",

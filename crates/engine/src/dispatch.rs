@@ -15,12 +15,12 @@
 
 use std::time::Duration;
 
-use swarm_core::{AgentId, TaskId, TaskState, Timestamp};
+use swarm_core::{AgentId, EffortTier, TaskId, TaskState, Timestamp};
 use swarm_git::{
     CommitOutcome, Worktree, Worktrees, changed_paths, commit_all, discard_task_branch,
 };
 use swarm_providers::driver::{self, AgentContext};
-use swarm_providers::{AgentEvent, Provider, RunRequest, RunStatus};
+use swarm_providers::{AgentEvent, Provider, RunRequest, RunStatus, Usage};
 use swarm_store::{Backoff, Store, StoreError, TaskRun, UsageRecord};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -144,6 +144,7 @@ pub(crate) async fn dispatch_with_settings(
     let id = job.task;
     let prompt = job.prompt.clone();
     let owns = job.owns.as_slice();
+    let tier = store.task_tier(id)?;
     store.transition_task(id, TaskState::Running)?;
     store.add_event(
         "dispatch",
@@ -180,6 +181,7 @@ pub(crate) async fn dispatch_with_settings(
             resume: None,
             owns,
             settings,
+            tier,
             is_retry: false,
             hold_failed_run: job.hold_failed_run,
         },
@@ -258,15 +260,23 @@ pub(crate) async fn retry_with_settings(
         Some(session) => format!("resuming session {session}"),
         None => "no session to resume; starting fresh in the same worktree".to_owned(),
     };
+    let previous = if job.attempt <= 1 {
+        store.task_tier(id)?
+    } else {
+        EffortTier::Heavy
+    };
+    let effort = if previous == EffortTier::Heavy {
+        "retrying at heavy".to_owned()
+    } else {
+        format!("retrying at heavy (was {previous})")
+    };
     store.add_event(
         "retry",
         Some(id),
         Some(agent.id),
         &format!(
-            "attempt {} on {}: {how}. Reason: {}",
-            job.attempt + 1,
-            agent.id,
-            job.reason
+            "attempt {} on {}: {how}. {effort}. Reason: {}",
+            job.attempt, agent.id, job.reason
         ),
     )?;
     run_in_worktree(
@@ -279,6 +289,7 @@ pub(crate) async fn retry_with_settings(
             resume: run.session_id.clone(),
             owns: &job.owns,
             settings,
+            tier: EffortTier::Heavy,
             is_retry: true,
             hold_failed_run: true,
         },
@@ -306,6 +317,7 @@ struct RunPlan<'a> {
     resume: Option<swarm_core::SessionId>,
     owns: &'a [String],
     settings: RunSettings,
+    tier: EffortTier,
     is_retry: bool,
     hold_failed_run: bool,
 }
@@ -332,6 +344,7 @@ async fn run_in_worktree(
         agent.provider,
         agent.context,
         RunRequest {
+            tier: plan.tier,
             prompt: plan.prompt,
             worktree: worktree.path.clone(),
             read_only: false,
@@ -360,6 +373,11 @@ async fn run_in_worktree(
         (all, first_error)
     };
     let (run, (events, record_error)) = tokio::join!(run, record);
+    let usage = events
+        .last()
+        .filter(|event| event.is_finished())
+        .and_then(|event| agent.provider.usage(event));
+    record_run(store, id, agent.id, plan.tier, usage);
     if let Some(err) = record_error {
         return Err(err.into());
     }
@@ -393,26 +411,6 @@ async fn run_in_worktree(
         Some(agent.id),
         &finish_message(&summary.status, summary.final_text.as_deref()),
     )?;
-    if let Some(usage) = events
-        .last()
-        .filter(|event| event.is_finished())
-        .and_then(|event| agent.provider.usage(event))
-        .filter(|usage| !usage.is_empty())
-    {
-        let usage = UsageRecord {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cache_read_tokens: usage.cache_read_tokens,
-            cost_usd_micros: usage.cost_usd_micros,
-        };
-        let (kind, message) = match store.record_usage(id, agent.id, &usage) {
-            Ok(()) => ("usage", "usage was recorded".to_owned()),
-            Err(err) => ("warning", format!("could not record usage: {err}")),
-        };
-        // Usage and its log entry must never block the task's state transition.
-        let _ = store.add_event(kind, Some(id), Some(agent.id), &message);
-    }
-
     if let RunStatus::RateLimited { reset_at } = summary.status {
         log_rate_limit(
             store,
@@ -463,6 +461,38 @@ async fn run_in_worktree(
     }
 
     finish_success(store, agent.id, worktree, plan.owns).await
+}
+
+/// Keep a run in history even if the provider reported no token counts or cost.
+pub(crate) fn record_run(
+    store: &Store,
+    task: TaskId,
+    agent: &AgentId,
+    tier: EffortTier,
+    usage: Option<Usage>,
+) {
+    let usage = usage.map_or_else(UsageRecord::default, |usage| UsageRecord {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cost_usd_micros: usage.cost_usd_micros,
+    });
+    let (kind, message) = match store.record_run(task, agent, tier, &usage) {
+        Ok(()) if usage == UsageRecord::default() => return,
+        Ok(()) => ("usage", "usage was recorded".to_owned()),
+        Err(err @ StoreError::InvalidValue(_)) => {
+            let warning = match store.record_run(task, agent, tier, &UsageRecord::default()) {
+                Ok(()) => format!("could not record usage: {err}"),
+                Err(record_err) => {
+                    format!("could not record usage: {err}. Could not record tier: {record_err}")
+                }
+            };
+            ("warning", warning)
+        }
+        Err(err) => ("warning", format!("could not record run: {err}")),
+    };
+    // Recording usage and logging it must never block a task's state transition.
+    let _ = store.add_event(kind, Some(task), Some(agent), &message);
 }
 
 async fn finish_success(

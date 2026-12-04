@@ -18,10 +18,14 @@ pub mod review;
 pub mod runner;
 pub mod schedule;
 pub mod service;
+pub mod timeline;
+pub mod usage;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
-    CheckCommand, CheckError, CheckReport, CheckResult, GateStatus, ProjectProfile, run_checks,
+    CheckCommand, CheckError, CheckReport, CheckResult, FailedPrepare, GateStatus, JestCounts,
+    JestSummary, JestTestSuite, LuneTestSuite, PrepareStep, ProjectProfile, parse_jest_summary,
+    run_checks,
 };
 pub use conflicts::{ConflictScanError, ConflictWarning, ConflictWatch, scan};
 pub use dispatch::{
@@ -45,7 +49,10 @@ pub use runner::{
     DEFAULT_CONFLICT_SCAN_EVERY, DEFAULT_MAX_RETRIES, DEFAULT_RATE_LIMIT_BACKOFF,
     DEFAULT_SIMPLE_FILE_LIMIT, Runner, RunnerAgent, RunnerConfig, RunnerError, StepReport,
 };
-pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
+pub use schedule::{
+    AgentSlot, Assignment, MIN_SAMPLES, PassRate, Pick, ReadyTask, SkipReason, Skipped, pick,
+    task_type_of,
+};
 pub use service::{
     AGENT_OUTPUT_KINDS, AGENT_OUTPUT_LIMIT, AgentRow, Command, DEFAULT_DIFF_TARGET,
     DEFAULT_ORCHESTRATOR_TIMEOUT, DEFAULT_RUN_TIMEOUT, DIFF_TEXT_CAP, DiffBody, EngineHandle,
@@ -53,6 +60,18 @@ pub use service::{
     ProviderFactory, RUNNER_IDLE_POLL, SHUTDOWN_TIMEOUT, SNAPSHOT_EVENT_LIMIT, SNAPSHOT_REFRESH,
     ServiceError, Snapshot, TaskRow, login_cli_missing_message, resolve_login_cli,
 };
+pub use timeline::{
+    DEFAULT_TIMELINE_HOURS, HOUR_MS, TimelineBar, TimelineBarKind, TimelineLane, TimelineView,
+    timeline_view, timeline_view_hours,
+};
+pub use usage::{
+    AGY_NEAR_LIMIT_REMAINING_PERCENT, AgentUsageEntry, AgentUsageView,
+    BUDGET_NEAR_LIMIT_USED_PERCENT, BudgetRemaining, ClaudeRemaining, RemainingStatus, TaskCostRow,
+    USAGE_RECENT_TASKS, UsageDashboard, agent_usage_view, near_limit_warning,
+    persist_provider_quota, usage_dashboard, usage_views,
+};
+// Re-export store usage shapes the dashboard views carry so UI/tests need not depend on store.
+pub use swarm_store::{UsageBucket, WindowUsage};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;

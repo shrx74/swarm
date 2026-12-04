@@ -57,6 +57,7 @@ fn status(events: &[AgentEvent]) -> &RunStatus {
 
 fn request() -> RunRequest {
     RunRequest {
+        tier: swarm_core::EffortTier::Standard,
         prompt: "do it".into(),
         worktree: PathBuf::from(r"C:\work tree"),
         read_only: false,
@@ -310,6 +311,8 @@ fn run_arguments_follow_the_guide() {
             "workspace-write",
             "-c",
             "approval_policy=never",
+            "-c",
+            "model_reasoning_effort=medium",
             "-C",
             r"C:\work tree",
             "-",
@@ -335,6 +338,8 @@ fn read_only_questions_keep_the_sandbox_on_resume() {
             "read-only",
             "-c",
             "approval_policy=never",
+            "-c",
+            "model_reasoning_effort=medium",
             "-C",
             r"C:\work tree",
             "-",
@@ -352,6 +357,8 @@ fn read_only_questions_keep_the_sandbox_on_resume() {
             "sandbox_mode=read-only",
             "-c",
             "approval_policy=never",
+            "-c",
+            "model_reasoning_effort=medium",
             session(7).as_str(),
             "-",
         ]
@@ -365,6 +372,7 @@ fn resume_schema_and_model_arguments() {
     };
     let mut req = request();
     req.resume = Some(session(7));
+    req.tier = swarm_core::EffortTier::Heavy;
     req.output_schema = Some(serde_json::json!({"type": "object"}));
     let inv = provider.run(&req);
     assert_eq!(
@@ -380,6 +388,8 @@ fn resume_schema_and_model_arguments() {
             "approval_policy=never",
             "-m",
             "gpt-5.5",
+            "-c",
+            "model_reasoning_effort=high",
             "--output-schema",
             SCHEMA_PLACEHOLDER,
             "00000000-0000-4000-8000-000000000007",

@@ -558,6 +558,9 @@ async fn a_successful_run_with_invalid_usage_keeps_its_state_and_no_failure_outp
     assert_eq!(done.state, TaskState::Reviewing);
     assert_eq!(store.task_output(task.id).unwrap(), None);
     assert!(store.usage_for_task(task.id).unwrap().is_empty());
+    let runs = store.runs_for_task(task.id).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].tier, Some(swarm_core::EffortTier::Standard));
     assert!(
         store
             .events_for_task(task.id)

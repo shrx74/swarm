@@ -11,6 +11,15 @@ pub const MAX_CONCURRENCY: u8 = 16;
 /// Longest display name.
 pub const MAX_DISPLAY_NAME: usize = 64;
 
+/// Optional per-agent token budgets for Codex / Cursor "used vs budget" estimates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentBudget {
+    /// Token ceiling for a rolling 5-hour window (`None` = not set).
+    pub tokens_5h: Option<u64>,
+    /// Token ceiling for a rolling 7-day window (`None` = not set).
+    pub tokens_7d: Option<u64>,
+}
+
 /// An agent as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRecord {
@@ -26,6 +35,8 @@ pub struct AgentRecord {
     pub concurrency_cap: u8,
     /// Model override; `None` uses the account default.
     pub model: Option<String>,
+    /// Optional token budgets (Codex / Cursor estimates).
+    pub budget: AgentBudget,
     /// When it was added.
     pub created_at: Timestamp,
     /// Last change.
@@ -70,7 +81,7 @@ impl NewAgent {
 }
 
 const COLUMNS: &str = "id, display_name, provider, is_orchestrator, concurrency_cap, model, \
-                       created_at_ms, updated_at_ms";
+                       budget_5h_tokens, budget_7d_tokens, created_at_ms, updated_at_ms";
 
 impl Store {
     /// Add an agent. Fails if the id is taken.
@@ -204,6 +215,57 @@ impl Store {
         self.update(id, "display_name = ?1", rusqlite::types::Value::Text(name))
     }
 
+    /// The agent's optional token budgets.
+    pub fn agent_budget(&self, id: &AgentId) -> Result<AgentBudget, StoreError> {
+        Ok(self
+            .agent(id)?
+            .ok_or_else(|| StoreError::AgentNotFound(id.as_str().to_owned()))?
+            .budget)
+    }
+
+    /// Set or clear the agent's optional token budgets. Pass `None` fields to leave them
+    /// unchanged; use [`Self::clear_agent_budget`] to clear both.
+    pub fn set_agent_budget(
+        &self,
+        id: &AgentId,
+        tokens_5h: Option<Option<u64>>,
+        tokens_7d: Option<Option<u64>>,
+    ) -> Result<AgentBudget, StoreError> {
+        let mut budget = self.agent_budget(id)?;
+        if let Some(v) = tokens_5h {
+            budget.tokens_5h = check_budget(v, "5h")?;
+        }
+        if let Some(v) = tokens_7d {
+            budget.tokens_7d = check_budget(v, "7d")?;
+        }
+        let n = self.conn.execute(
+            "UPDATE agents SET budget_5h_tokens = ?1, budget_7d_tokens = ?2, updated_at_ms = ?3
+             WHERE id = ?4",
+            params![
+                budget
+                    .tokens_5h
+                    .map(|v| to_sql_u64("5h budget", v))
+                    .transpose()?,
+                budget
+                    .tokens_7d
+                    .map(|v| to_sql_u64("7d budget", v))
+                    .transpose()?,
+                ms_to_sql(Timestamp::now().0),
+                id.as_str(),
+            ],
+        )?;
+        if n == 0 {
+            return Err(StoreError::AgentNotFound(id.as_str().to_owned()));
+        }
+        Ok(budget)
+    }
+
+    /// Clear both token budgets on the agent.
+    pub fn clear_agent_budget(&self, id: &AgentId) -> Result<(), StoreError> {
+        self.set_agent_budget(id, Some(None), Some(None))?;
+        Ok(())
+    }
+
     fn update(
         &self,
         id: &AgentId,
@@ -229,6 +291,8 @@ struct RawAgent {
     is_orchestrator: i64,
     concurrency_cap: i64,
     model: Option<String>,
+    budget_5h_tokens: Option<i64>,
+    budget_7d_tokens: Option<i64>,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -241,8 +305,10 @@ fn read_raw(r: &Row<'_>) -> rusqlite::Result<RawAgent> {
         is_orchestrator: r.get(3)?,
         concurrency_cap: r.get(4)?,
         model: r.get(5)?,
-        created_at_ms: r.get(6)?,
-        updated_at_ms: r.get(7)?,
+        budget_5h_tokens: r.get(6)?,
+        budget_7d_tokens: r.get(7)?,
+        created_at_ms: r.get(8)?,
+        updated_at_ms: r.get(9)?,
     })
 }
 
@@ -259,6 +325,15 @@ impl RawAgent {
             .filter(|c| (1..=MAX_CONCURRENCY).contains(c))
             .ok_or_else(|| corrupt("concurrency cap out of range"))?;
         let ms = |v: i64| Timestamp(u64::try_from(v).unwrap_or(0));
+        let budget_tokens = |v: Option<i64>, label: &str| -> Result<Option<u64>, StoreError> {
+            v.map(|n| {
+                u64::try_from(n)
+                    .ok()
+                    .filter(|t| *t > 0)
+                    .ok_or_else(|| corrupt(&format!("{label} budget out of range")))
+            })
+            .transpose()
+        };
         Ok(AgentRecord {
             id,
             display_name: self.display_name,
@@ -266,10 +341,31 @@ impl RawAgent {
             is_orchestrator: self.is_orchestrator == 1,
             concurrency_cap,
             model: self.model,
+            budget: AgentBudget {
+                tokens_5h: budget_tokens(self.budget_5h_tokens, "5h")?,
+                tokens_7d: budget_tokens(self.budget_7d_tokens, "7d")?,
+            },
             created_at: ms(self.created_at_ms),
             updated_at: ms(self.updated_at_ms),
         })
     }
+}
+
+fn check_budget(value: Option<u64>, label: &str) -> Result<Option<u64>, StoreError> {
+    match value {
+        None => Ok(None),
+        Some(0) => Err(StoreError::InvalidValue(format!(
+            "{label} budget must be greater than zero"
+        ))),
+        Some(v) => {
+            to_sql_u64(&format!("{label} budget"), v)?;
+            Ok(Some(v))
+        }
+    }
+}
+
+fn to_sql_u64(field: &str, value: u64) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::InvalidValue(format!("{field} exceeds i64::MAX")))
 }
 
 fn check_cap(cap: u8) -> Result<(), StoreError> {

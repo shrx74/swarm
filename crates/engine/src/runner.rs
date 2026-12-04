@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use swarm_core::{AgentId, AgentState, Subtask, TaskId, TaskState, Timestamp};
+use swarm_core::{AgentId, AgentState, EffortTier, Subtask, TaskId, TaskState, Timestamp};
 use swarm_git::{GitError, Worktrees, branch_changed_paths, branch_diff, rev_parse};
 use swarm_locks::{LockGuard, LockManager};
 use swarm_providers::Provider;
@@ -42,14 +42,14 @@ use crate::dispatch::{
 };
 use crate::merge::{MergeError, MergeQueue, check_failure};
 use crate::orchestrator::{
-    self, CliOrchestrator, OrchestratorCheckout, OrchestratorCheckouts, OrchestratorError, Triage,
-    override_of,
+    self, CliOrchestrator, OrchestratorCheckout, OrchestratorCheckouts, OrchestratorError,
+    Overrides, Triage, overrides_of,
 };
 use crate::prompts::{
     PlanInput, PromptError, RetryInput, ReviewInput, WorkerInput, render_retry, render_worker,
 };
 use crate::review::{self, ReviewError, Verdict};
-use crate::schedule::{AgentSlot, ReadyTask, pick};
+use crate::schedule::{AgentSlot, PassRate, ReadyTask, pick, task_type_of};
 
 /// One logged-in agent the runner may use.
 #[derive(Clone)]
@@ -167,6 +167,8 @@ enum Done {
     Headroom {
         agent: AgentId,
         headroom: Option<u16>,
+        /// Full Antigravity quota snapshot when the provider reported one.
+        quota: Option<swarm_providers::QuotaSnapshot>,
     },
     ConflictScan(Result<Vec<ConflictWarning>, ConflictScanError>),
 }
@@ -181,6 +183,9 @@ struct RetryFeedback {
 pub const HEADROOM_REFRESH: Duration = Duration::from_secs(10 * 60);
 
 /// Deadline for one headroom read.
+/// How far back routing by results looks (M12.3): 30 days, in milliseconds.
+const PASS_RATE_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
 const HEADROOM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What verifying one finished run found.
@@ -414,9 +419,28 @@ impl Runner {
                 }
                 report.finished.push(task);
             }
-            Done::Headroom { agent, headroom } => {
+            Done::Headroom {
+                agent,
+                headroom,
+                quota,
+            } => {
                 if let Some(entry) = self.headroom.get_mut(&agent) {
                     entry.0 = headroom;
+                }
+                if let Some(snapshot) = quota.as_ref()
+                    && let Err(err) = crate::usage::persist_provider_quota(
+                        store,
+                        &agent,
+                        Timestamp::now(),
+                        snapshot,
+                    )
+                {
+                    store.add_event(
+                        "warning",
+                        None,
+                        Some(&agent),
+                        &format!("could not store quota snapshot: {err}"),
+                    )?;
                 }
             }
             Done::ConflictScan(result) => {
@@ -525,7 +549,7 @@ impl Runner {
             let agent = agent.clone();
             let cancel = self.cancel.clone();
             self.work.spawn(async move {
-                let headroom = swarm_providers::driver::check_headroom(
+                let quota = swarm_providers::driver::check_quota(
                     agent.provider.as_ref(),
                     &agent.context,
                     HEADROOM_TIMEOUT,
@@ -534,9 +558,11 @@ impl Runner {
                 .await
                 .ok()
                 .flatten();
+                let headroom = quota.as_ref().map(|q| q.headroom_permille);
                 Done::Headroom {
                     agent: agent.id,
                     headroom,
+                    quota,
                 }
             });
         }
@@ -703,9 +729,14 @@ impl Runner {
             {
                 continue;
             }
-            let (kind, how) = match (override_of(&task.prompt), self.orchestrator_agent()) {
-                (Some((triage, _)), _) => (triage, "user override"),
-                (None, None) => (Triage::Simple, "no orchestrator, so simple"),
+            let overrides = overrides_of(&task.prompt);
+            let (kind, tier, how) = match (overrides.triage, self.orchestrator_agent()) {
+                (Some(triage), _) => (triage, overrides.tier.unwrap_or_default(), "user override"),
+                (None, None) => (
+                    Triage::Simple,
+                    overrides.tier.unwrap_or_default(),
+                    "no orchestrator, so simple",
+                ),
                 (None, Some(agent)) => {
                     if store.rate_limit(&agent.id, Timestamp::now())?.is_some() {
                         tracing_skip(store, task.id, "triage waits for the orchestrator")?;
@@ -723,7 +754,7 @@ impl Runner {
                         store.reset_rate_limit_streak(&agent.id)?;
                     }
                     match outcome {
-                        Ok(decision) => (decision.triage, "orchestrator"),
+                        Ok(decision) => (decision.triage, decision.tier, "orchestrator"),
                         Err(OrchestratorError::RateLimited { reset_at }) => {
                             log_rate_limit(
                                 store,
@@ -742,7 +773,11 @@ impl Runner {
                                 Some(&agent.id),
                                 &format!("triage failed ({err}); treated as simple"),
                             )?;
-                            (Triage::Simple, "fallback")
+                            (
+                                Triage::Simple,
+                                overrides.tier.unwrap_or_default(),
+                                "fallback",
+                            )
                         }
                     }
                 }
@@ -751,15 +786,49 @@ impl Runner {
                 Triage::Simple => TriageKind::Simple,
                 Triage::Multi => TriageKind::Multi,
             };
-            store.set_task_triage(task.id, stored)?;
+            let reason = heavy_rule(&self.cfg.profile, overrides, &[]);
+            let tier = if reason.is_some() {
+                EffortTier::Heavy
+            } else {
+                tier
+            };
+            let reason = reason.map_or_else(String::new, |rule| format!("; {rule}"));
+            store.set_task_triage(task.id, stored, tier)?;
             store.add_event(
                 "triage",
                 Some(task.id),
                 self.orchestrator.as_ref(),
-                &format!("{} ({how})", stored.as_str()),
+                &format!("{}, {tier} ({how}{reason})", stored.as_str()),
             )?;
             report.triaged.push(task.id);
         }
+        Ok(())
+    }
+
+    fn select_legacy_tier(
+        &self,
+        store: &Store,
+        task: TaskId,
+        overrides: Overrides<'_>,
+        owns: &[String],
+    ) -> Result<(), StoreError> {
+        if store.selected_task_tier(task)?.is_some() {
+            return Ok(());
+        }
+        let reason = heavy_rule(&self.cfg.profile, overrides, owns);
+        let tier = if reason.is_some() {
+            EffortTier::Heavy
+        } else {
+            overrides.tier.unwrap_or_default()
+        };
+        store.set_task_tier(task, tier)?;
+        let reason = reason.map_or_else(String::new, |rule| format!("; {rule}"));
+        store.add_event(
+            "effort",
+            Some(task),
+            None,
+            &format!("{tier} (existing task{reason})"),
+        )?;
         Ok(())
     }
 
@@ -786,9 +855,8 @@ impl Runner {
                 tracing_skip(store, task.id, "planning waits for the orchestrator")?;
                 continue;
             }
-            let text = override_of(&task.prompt)
-                .map(|(_, rest)| rest.to_owned())
-                .unwrap_or_else(|| task.prompt.clone());
+            let overrides = overrides_of(&task.prompt);
+            self.select_legacy_tier(store, task.id, overrides, &[])?;
             let checks = self
                 .cfg
                 .profile
@@ -802,7 +870,7 @@ impl Runner {
                 })
                 .collect();
             let input = PlanInput {
-                task: &text,
+                task: overrides.rest,
                 profile_name: self.cfg.profile.name(),
                 checks,
             };
@@ -819,8 +887,25 @@ impl Runner {
             }
             match outcome {
                 Ok(outcome) => {
-                    let ids = store.add_subtasks(task.id, &outcome.plan)?;
+                    let parent_tier = store.task_tier(task.id)?;
+                    let mut heavy_paths = Vec::with_capacity(outcome.plan.subtasks.len());
+                    let ids = store.add_subtasks_with_tiers(task.id, &outcome.plan, |subtask| {
+                        let path = self.cfg.profile.heavy_path(&subtask.owns);
+                        heavy_paths.push(path);
+                        path.map_or(parent_tier, |_| EffortTier::Heavy)
+                    })?;
                     store.transition_task(task.id, TaskState::Running)?;
+                    for (id, path) in ids.iter().zip(heavy_paths) {
+                        if let Some(path) = path {
+                            let override_note = light_override_note(overrides);
+                            store.add_event(
+                                "effort",
+                                Some(*id),
+                                Some(&agent.id),
+                                &format!("heavy (profile path {path:?}{override_note})"),
+                            )?;
+                        }
+                    }
                     let list = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
                     store.add_event(
                         "plan",
@@ -881,6 +966,7 @@ impl Runner {
                         .and_then(|name| AgentId::new(name).ok());
                     ready.push(ReadyTask {
                         task: task.id,
+                        task_type: task_type_of(&spec.owns),
                         owns: spec.owns.clone(),
                         resources: spec.resources.clone(),
                         preferred_agent: preferred,
@@ -893,6 +979,7 @@ impl Runner {
                     }
                     ready.push(ReadyTask {
                         task: task.id,
+                        task_type: task_type_of(&[]),
                         owns: Vec::new(),
                         resources: self.cfg.profile.resources().to_vec(),
                         preferred_agent: None,
@@ -905,6 +992,15 @@ impl Runner {
         }
 
         let now = Timestamp::now();
+        // Routing by results (M12.3): pass rates over the last 30 days, per agent and task type.
+        let since = Timestamp(now.0.saturating_sub(PASS_RATE_WINDOW_MS));
+        let mut rates: HashMap<AgentId, HashMap<String, PassRate>> = HashMap::new();
+        for rate in store.pass_rates(since)? {
+            rates
+                .entry(rate.agent.clone())
+                .or_default()
+                .insert(rate.task_type.clone(), rate);
+        }
         let mut slots = Vec::with_capacity(self.agents.len());
         for agent in &self.agents {
             let state = match store.rate_limit(&agent.id, now)? {
@@ -917,6 +1013,7 @@ impl Runner {
                 running_count: self.running.get(&agent.id).copied().unwrap_or(0),
                 concurrency_cap: agent.concurrency_cap.max(1),
                 headroom: self.headroom.get(&agent.id).and_then(|(h, _)| *h),
+                pass_rates: rates.remove(&agent.id).unwrap_or_default(),
             });
         }
         let picked = pick(&ready, &slots, &mut self.locks, now);
@@ -930,7 +1027,23 @@ impl Runner {
             let Some(task) = tasks.iter().find(|t| t.id == assignment.task) else {
                 continue;
             };
-            let job = match job_for(task, specs.get(&task.id), agent.provider.as_ref()) {
+            let spec = specs.get(&task.id);
+            if store.selected_task_tier(task.id)?.is_none() {
+                if let Some(spec) = spec {
+                    let parent = store
+                        .task(spec.parent)?
+                        .ok_or(StoreError::TaskNotFound(spec.parent))?;
+                    self.select_legacy_tier(
+                        store,
+                        task.id,
+                        overrides_of(&parent.prompt),
+                        &spec.owns,
+                    )?;
+                } else {
+                    self.select_legacy_tier(store, task.id, overrides_of(&task.prompt), &[])?;
+                }
+            }
+            let job = match job_for(task, spec, agent.provider.as_ref()) {
                 Ok(job) => job,
                 Err(err) => {
                     store.transition_task(task.id, failed(&format!("prompt: {err}")))?;
@@ -1132,9 +1245,7 @@ impl Runner {
                         locks: self.locks.clone(),
                         owner: task.id.to_string(),
                         reviewer: orchestrator,
-                        task: override_of(&task.prompt)
-                            .map(|(_, rest)| rest.to_owned())
-                            .unwrap_or_else(|| task.prompt.clone()),
+                        task: overrides_of(&task.prompt).rest.to_owned(),
                     }),
                 ),
             };
@@ -1288,6 +1399,30 @@ fn cli<'a>(
     )
 }
 
+fn heavy_rule(
+    profile: &ProjectProfile,
+    overrides: Overrides<'_>,
+    owns: &[String],
+) -> Option<String> {
+    let reason = profile
+        .heavy_keyword(overrides.rest)
+        .map(|keyword| format!("profile keyword {keyword:?}"))
+        .or_else(|| {
+            profile
+                .heavy_path(owns)
+                .map(|path| format!("profile path {path:?}"))
+        })?;
+    Some(format!("{reason}{}", light_override_note(overrides)))
+}
+
+fn light_override_note(overrides: Overrides<'_>) -> &'static str {
+    if overrides.tier == Some(EffortTier::Light) {
+        "; overrides !light"
+    } else {
+        ""
+    }
+}
+
 /// The prompt and owned paths for one run.
 fn job_for(
     task: &TaskRecord,
@@ -1295,13 +1430,11 @@ fn job_for(
     provider: &dyn Provider,
 ) -> Result<Job, PromptError> {
     let Some(spec) = spec else {
-        let prompt = override_of(&task.prompt)
-            .map(|(_, rest)| rest.to_owned())
-            .filter(|rest| !rest.is_empty())
-            .unwrap_or_else(|| task.prompt.clone());
+        let text = overrides_of(&task.prompt).rest;
+        let prompt = if text.is_empty() { &task.prompt } else { text };
         return Ok(Job {
             task: task.id,
-            prompt,
+            prompt: prompt.to_owned(),
             owns: Vec::new(),
             hold_failed_run: true,
         });
