@@ -112,7 +112,11 @@ Legend: [x] done · [ ] open
 - [ ] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time)
 - [x] M6.3 Optional per-task Rojo preview port
 - [x] M6.3b Start/stop `rojo serve` for a task's preview port (CLI; app button left as M6.3c)
-- [ ] M6.3c App button to start/stop a task's preview
+- [x] M6.3c App button to start/stop a task's preview (engine reports whether the profile runs
+  Rojo; previews stop when the task leaves running/reviewing/held, the runner stops or the app
+  exits)
+- [ ] T.1 Flaky test: `preview::tests::release_frees_port_for_reuse` probes an OS-picked port
+  that another socket can take between release and reuse (failed once in many full runs)
 - [x] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
 - [x] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
 - [ ] M6.5 Rate-limit failover polish (reset times, backoff)

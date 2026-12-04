@@ -5,13 +5,13 @@ _Last updated: 2026-12-04_
 ## Overnight report (2026-12-04)
 
 Merge in this order, retargeting each to `main` after the one below it merges:
-#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8–10).
+#7 (round 5) → #8 (round 6) → #9 (round 7) → #10 (rounds 8–11).
 All four passed `cargo fmt`, `cargo clippy -D warnings` (Windows and Linux target) and
 `cargo test --workspace` (last: 55 suites, 478 passed, 0 failed). Fake agents only: no live
 provider, Rojo or Studio run.
 
 - Nothing needed your decision. No agent ran out of usage.
-- Still open: M6.3c (Preview button in the app), M4.3c (read-only planning).
+- Still open: M4.3c (read-only planning; needs a live CLI check).
 - `swarm-cli task preview` refuses to start while an old `.swarm-preview.project.json` is in
   the worktree (e.g. after a crash); delete it by hand.
 
@@ -140,6 +140,8 @@ provider, Rojo or Studio run.
   (resumed session, rebased worktree, capped check output); with no retries left it is held.
 - **M5.2b** The app's login Check runs off the engine thread, so other commands keep working
   while a CLI answers slowly.
+- **M6.3c** Preview button in the app: starts/stops `rojo serve` for the selected task on its
+  own port; disabled unless the engine says the profile runs Rojo and the task has a worktree.
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
   Swarm's scratch files (`SWARM_SCRATCH_FILES`) are never listed as changes nor committed.
 - **Docs** `docs/user-guide.md`: how to use Swarm today.

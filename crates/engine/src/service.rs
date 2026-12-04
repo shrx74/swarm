@@ -3778,6 +3778,16 @@ mod tests {
     }
 
     /// Running task with a Rojo project that fake-agent will serve on `servePort`.
+    /// Preview tests share the default port range; each engine has its own pool, so two tests
+    /// probing at once could both pick the same free port. They take turns.
+    static PREVIEW_PORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn preview_turn() -> std::sync::MutexGuard<'static, ()> {
+        PREVIEW_PORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn setup_preview_task(tag: &str) -> (PathBuf, EngineHandle, TaskId, PathBuf) {
         let dir = temp_data_dir(tag);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3839,6 +3849,7 @@ mod tests {
 
     #[test]
     fn start_preview_emits_port_and_accepts_connections() {
+        let _turn = preview_turn();
         let (dir, handle, task_id, _wt) = setup_preview_task("preview-start");
 
         handle
@@ -3890,6 +3901,7 @@ mod tests {
 
     #[test]
     fn second_start_preview_is_refused() {
+        let _turn = preview_turn();
         let (dir, handle, task_id, _wt) = setup_preview_task("preview-dup");
 
         handle
@@ -3932,6 +3944,7 @@ mod tests {
 
     #[test]
     fn stop_preview_frees_the_port() {
+        let _turn = preview_turn();
         let (dir, handle, task_id, _wt) = setup_preview_task("preview-free");
 
         handle
@@ -4039,6 +4052,7 @@ args = ["src"]
 
     #[test]
     fn discard_stops_preview_and_frees_port() {
+        let _turn = preview_turn();
         let (dir, handle, task_id, wt_path) = setup_held_task("preview-discard");
         std::fs::write(
             wt_path.join(crate::preview::DEFAULT_PROJECT_FILE),
