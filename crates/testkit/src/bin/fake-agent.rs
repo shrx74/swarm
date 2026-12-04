@@ -42,6 +42,10 @@
 //!                          logs in (exit 0), anything else exits 1 (needs a terminal to matter)
 //!   serve <PROJECT>       accept Rojo arguments. A JSON project with `fakeAgentSleepMs`
 //!                         binds `servePort` on localhost and stays up for that many ms.
+//!   run <FILE>            accept Lune arguments (`lune run <file>`). Emits `run <file>` and
+//!                         exits 1 (with stderr) if the file contains `FAIL`.
+//!   jest [FLAGS]          fake Jest runner: `--stdout <LINE>`, `--stderr <LINE>`,
+//!                         `--exit-code <N>`, `--write <PATH>=<TEXT>` (prints raw lines, no JSON).
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -185,6 +189,17 @@ fn main() -> ExitCode {
                     sleep_ms = ms;
                 }
             }
+            "run" => {
+                if let Some(path) = args.next() {
+                    let contents = std::fs::read_to_string(&path).unwrap_or_default();
+                    say.push(format!("run {path}"));
+                    if contents.contains("FAIL") {
+                        stderr_lines.push(format!("failed {path}"));
+                        exit_code = 1;
+                    }
+                }
+            }
+            "jest" => return run_jest(&mut args),
             "usage" => {
                 if let Some(json) = &usage_json
                     && args.next().as_deref() == Some("--json")
@@ -398,6 +413,40 @@ fn main() -> ExitCode {
             "{{\"type\":\"result\",\"is_error\":{},\"text\":\"{result_text}\"}}",
             exit_code != 0
         )),
+    }
+    ExitCode::from(exit_code)
+}
+
+fn run_jest(args: &mut impl Iterator<Item = String>) -> ExitCode {
+    let mut stdout_lines: Vec<String> = Vec::new();
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut writes: Vec<(String, String)> = Vec::new();
+    let mut exit_code: u8 = 0;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--stdout" => stdout_lines.push(args.next().unwrap_or_default()),
+            "--stderr" => stderr_lines.push(args.next().unwrap_or_default()),
+            "--exit-code" => {
+                exit_code = args.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            }
+            "--write" => {
+                if let Some((path, text)) = args.next().as_deref().and_then(|s| s.split_once('=')) {
+                    writes.push((path.to_owned(), text.to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (path, text) in &writes {
+        let _ = std::fs::write(path, text);
+    }
+    for line in &stdout_lines {
+        emit(line);
+    }
+    for line in &stderr_lines {
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
     }
     ExitCode::from(exit_code)
 }

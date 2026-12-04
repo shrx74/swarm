@@ -21,7 +21,9 @@ pub mod service;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
-    CheckCommand, CheckError, CheckReport, CheckResult, GateStatus, ProjectProfile, run_checks,
+    CheckCommand, CheckError, CheckReport, CheckResult, FailedPrepare, GateStatus, JestCounts,
+    JestSummary, JestTestSuite, LuneTestSuite, PrepareStep, ProjectProfile, parse_jest_summary,
+    run_checks,
 };
 pub use conflicts::{ConflictScanError, ConflictWarning, ConflictWatch, scan};
 pub use dispatch::{
