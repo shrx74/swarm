@@ -103,9 +103,9 @@ _Last updated: 2026-12-04_
 - **M4.7** Safety net for simple tasks: a branch that changes a file another running task owns
   is held; more than `simple_file_limit` (20) changed files → the orchestrator reviews it against
   the task text, or it is held when no orchestrator is free.
-- **M6.3b (engine)** `preview::PreviewServer` starts `rojo serve` for a task's preview port
-  through `platform::process`, keeps its last 50 output lines, and stops it (also on drop).
-  CLI/app commands are still to do.
+- **M6.3b** `swarm-cli task preview <id>` serves a task's worktree on a dedicated localhost port.
+  It logs start and stop, removes the temporary project on exit, and prints Rojo's recent output
+  when Rojo exits unexpectedly. The app button is tracked in M6.3c.
 - **M3.7** `crates/engine/tests/parallel.rs`: several tasks on several fake agents, cap 2 on one
   agent, overlapping globs and `studio` serialised, rate-limit failover, cancel stops all runs.
 - **M5.4** App run bar (start/stop the runner on its own thread) and a live output panel per

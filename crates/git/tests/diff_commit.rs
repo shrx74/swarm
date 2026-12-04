@@ -147,7 +147,9 @@ async fn swarm_scratch_files_are_never_listed_or_committed() {
         CommitOutcome::Empty
     ));
 
-    // Only the top-level file is Swarm's; a same-named file deeper down is the agent's.
+    // A nested preview belongs to Swarm. A nested check output belongs to the agent.
+    let nested_preview = repo.join("sub/.swarm-preview.project.json");
+    std::fs::write(&nested_preview, "scratch\n").unwrap();
     std::fs::write(repo.join("sub").join(".swarm-check.rbxl"), "agent\n").unwrap();
     std::fs::write(repo.join("real.luau"), "x\n").unwrap();
     let paths = changed_paths(&repo).await.unwrap();
@@ -159,6 +161,21 @@ async fn swarm_scratch_files_are_never_listed_or_committed() {
     for file in swarm_git::SWARM_SCRATCH_FILES {
         assert!(repo.join(file).is_file(), "scratch file kept on disk");
     }
+    assert!(nested_preview.is_file());
+    let (outcome, tracked) = process::run_collect(
+        ProcessSpec::new("git", Duration::from_secs(30))
+            .cwd(&repo)
+            .args(["ls-files", "sub/.swarm-preview.project.json"]),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(outcome.success(), "{tracked:?}");
+    assert!(
+        tracked
+            .iter()
+            .all(|line| line.stream != process::Stream::Stdout)
+    );
 }
 
 #[tokio::test]

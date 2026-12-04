@@ -78,8 +78,6 @@ Legend: [x] done · [ ] open
 - [x] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
 - [ ] M5.2b Login check off the engine thread (StartRunner login checks moved to the runner
   thread in M5.4b; `CheckLogin` still `block_on`s on the engine thread up to 60 s)
-- [ ] M6.3b Start/stop `rojo serve` for a task's preview port from the CLI and the app (engine
-  `PreviewServer` done; CLI/app commands left)
 - [x] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
 - [x] M4.6b Retry a worker run that itself failed (error exit, timeout) with its output, and one
   that changed files it does not own ("revert X"); the merge skips the checks when `main` did not
@@ -110,6 +108,8 @@ Legend: [x] done · [ ] open
 - [x] M6.1 Roblox profile: `selene`, `stylua --check`, `rojo build`
 - [ ] M6.2 `studio` resource lock (one agent drives Studio via MCP at a time)
 - [x] M6.3 Optional per-task Rojo preview port
+- [x] M6.3b Start/stop `rojo serve` for a task's preview port (CLI; app button left as M6.3c)
+- [ ] M6.3c App button to start/stop a task's preview
 - [x] M6.4 Early conflict warnings with `git merge-tree --write-tree` between running branches
 - [ ] M6.4b Run the conflict scan periodically while tasks run and show warnings on the board
 - [ ] M6.5 Rate-limit failover polish (reset times, backoff)

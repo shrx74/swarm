@@ -13,13 +13,14 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent, run as run_inbox, task, watch};
+use swarm_cli::{Cli, agent, preview, run as run_inbox, task, watch};
 use swarm_core::{AgentId, ProviderKind};
 use swarm_platform::process::EndReason;
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
 use swarm_providers::{LoginIsolation, LoginStatus};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
 #[command(name = "swarm-cli", version, about = "Project Swarm, headless")]
@@ -126,6 +127,14 @@ enum TaskCommand {
         /// Task id, e.g. t7.
         #[arg(value_parser = task::parse_task_id)]
         id: swarm_core::TaskId,
+    },
+    /// Serve a task's worktree to the Rojo Studio plugin until Ctrl+C.
+    Preview {
+        /// Task id, e.g. t7.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+        #[command(flatten)]
+        options: preview::PreviewOptions,
     },
     /// Preview conflicts between active task branches and the target.
     Conflicts {
@@ -271,14 +280,7 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                 ),
             };
             runtime()?.block_on(async {
-                let cancel = tokio_util::sync::CancellationToken::new();
-                let on_ctrl_c = cancel.clone();
-                tokio::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        on_ctrl_c.cancel();
-                    }
-                });
-                run_inbox::run(&mut cli, &opts, cancel, &mut out).await
+                run_inbox::run(&mut cli, &opts, cancel_on_ctrl_c(), &mut out).await
             })?;
         }
         Command::Agent(command) => match command {
@@ -352,6 +354,9 @@ async fn task_command(
         TaskCommand::Cancel { id } => {
             task::cancel(cli, id, out)?;
         }
+        TaskCommand::Preview { id, options } => {
+            preview::run(cli, id, &options, cancel_on_ctrl_c(), out).await?;
+        }
         TaskCommand::Conflicts { repo, target, json } => {
             task::conflicts(cli, &repo, &target, json, out).await?;
         }
@@ -395,6 +400,17 @@ async fn task_command(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cancel_on_ctrl_c() -> CancellationToken {
+    let cancel = CancellationToken::new();
+    let on_ctrl_c = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_ctrl_c.cancel();
+        }
+    });
+    cancel
 }
 
 fn confirm_remove(cli: &Cli, id: &AgentId) -> anyhow::Result<bool> {

@@ -36,6 +36,8 @@
 //!   --login                create `$FAKE_AGENT_HOME/logged-in`, then exit
 //!   --login-interactive    print `tty=<bool>` and `Paste the code:`, read a line; `letmein`
 //!                          logs in (exit 0), anything else exits 1 (needs a terminal to matter)
+//!   serve <PROJECT>       accept Rojo arguments. A JSON project with `fakeAgentSleepMs`
+//!                         binds `servePort` on localhost and stays up for that many ms.
 #![forbid(unsafe_code)]
 
 use std::io::Write;
@@ -90,6 +92,7 @@ fn main() -> ExitCode {
     let mut write_if: Vec<(String, String, String)> = Vec::new();
     let mut remove_if: Vec<(String, String)> = Vec::new();
     let mut exit_code_if: Vec<(String, u8)> = Vec::new();
+    let mut preview_listener = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -147,6 +150,29 @@ fn main() -> ExitCode {
             ),
             "--usage" => usage = args.next(),
             "--usage-json" => usage_json = args.next(),
+            "serve" => {
+                let project = args
+                    .next()
+                    .and_then(|path| std::fs::read_to_string(path).ok());
+                let project: Option<serde_json::Value> =
+                    project.and_then(|json| serde_json::from_str(&json).ok());
+                if let Some(project) = project
+                    && let Some(ms) = project
+                        .get("fakeAgentSleepMs")
+                        .and_then(serde_json::Value::as_u64)
+                    && let Some(port) = project.get("servePort").and_then(serde_json::Value::as_u64)
+                    && let Ok(port) = u16::try_from(port)
+                {
+                    match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+                        Ok(listener) => preview_listener = Some(listener),
+                        Err(err) => {
+                            eprintln!("fake-agent could not bind preview port {port}: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    sleep_ms = ms;
+                }
+            }
             "usage" => {
                 if let Some(json) = &usage_json
                     && args.next().as_deref() == Some("--json")
@@ -186,6 +212,7 @@ fn main() -> ExitCode {
         }
     }
 
+    let _preview_listener = preview_listener;
     if prompt_stdin {
         let _ = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut prompt);
     }

@@ -10,12 +10,13 @@ use crate::run::git;
 /// committed.
 pub const SWARM_SCRATCH_FILES: &[&str] = &[".swarm-preview.project.json", ".swarm-check.rbxl"];
 
-/// `-- . :(exclude)<file>...` for every [`SWARM_SCRATCH_FILES`] entry.
+/// Exclude scratch files, including Rojo previews beside nested project files.
 pub(crate) fn pathspec_without_scratch() -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec!["--".into(), ".".into()];
     for file in SWARM_SCRATCH_FILES {
         args.push(format!(":(top,exclude,literal){file}").into());
     }
+    args.push(":(top,exclude,glob)**/.swarm-preview.project.json".into());
     args
 }
 
