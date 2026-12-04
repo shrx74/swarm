@@ -178,6 +178,8 @@ pub struct RetryJob {
     pub owns: Vec<String>,
     /// Which retry this is (1 for the first).
     pub attempt: u32,
+    /// Why the attempt is being retried, for the event log.
+    pub reason: String,
 }
 
 /// Send a reviewed task back to the agent that made it, in the same worktree, resuming the
@@ -217,7 +219,12 @@ pub async fn retry_task(
         "retry",
         Some(id),
         Some(agent.id),
-        &format!("attempt {} on {}: {how}", job.attempt + 1, agent.id),
+        &format!(
+            "attempt {} on {}: {how}. Reason: {}",
+            job.attempt + 1,
+            agent.id,
+            job.reason
+        ),
     )?;
     run_in_worktree(
         store,

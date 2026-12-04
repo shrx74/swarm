@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use swarm_core::{AgentId, TaskState};
-use swarm_engine::{ProjectProfile, Runner, RunnerAgent, RunnerConfig};
+use swarm_core::{AgentId, TaskId, TaskState};
+use swarm_engine::{MergeQueue, ProjectProfile, Runner, RunnerAgent, RunnerConfig};
 use swarm_platform::process::{self, ProcessSpec, Stream};
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::AgentContext;
@@ -593,6 +593,142 @@ async fn a_simple_task_that_fails_its_checks_is_retried_with_the_check_output() 
             .any(|(k, m)| k == "checks" && m.contains("checks already passed")),
         "{log:?}"
     );
+}
+
+#[tokio::test]
+async fn post_rebase_check_failure_retries_the_same_session_and_merges() {
+    let (s, store, task) = run_post_rebase_check_failure("rebase-retry", 1).await;
+    let log = kinds(&store, task);
+    assert_eq!(
+        store.task(task).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    let retries: Vec<_> = log.iter().filter(|(kind, _)| kind == "retry").collect();
+    assert_eq!(retries.len(), 1, "{log:?}");
+    assert!(retries[0].1.contains("resuming session fake-session-1"));
+    assert!(
+        retries[0]
+            .1
+            .contains("checks failed after rebasing onto the latest main")
+    );
+    assert!(s.repo.join("first.txt").is_file());
+    assert!(!s.repo.join("second.txt").exists());
+    assert!(s.repo.join("fixed.txt").is_file(), "{log:?}");
+    // The original commit is still in history, followed by the fix in the same branch.
+    let history = git(&s.repo, &["log", "--format=%s"]).await;
+    assert_eq!(
+        history
+            .lines()
+            .filter(|line| *line == format!("swarm: {task}"))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn post_rebase_check_failure_without_retries_is_held() {
+    let (s, store, task) = run_post_rebase_check_failure("rebase-hold", 0).await;
+    let log = kinds(&store, task);
+    let record = store.task(task).unwrap().unwrap();
+    assert!(
+        matches!(record.state(), TaskState::Held { reason }
+            if reason.contains("checks failed after rebasing onto the latest main")),
+        "{:?} {log:?}",
+        record.state()
+    );
+    assert!(log.iter().any(|(kind, _)| kind == "hold"));
+    assert!(!log.iter().any(|(kind, _)| kind == "retry"));
+    assert!(
+        store
+            .task_output(task)
+            .unwrap()
+            .unwrap()
+            .contains("incompatible files")
+    );
+    assert!(!s.repo.join("second.txt").exists());
+    let run = store.task_run(task).unwrap().unwrap();
+    assert!(run.worktree.join("second.txt").is_file());
+    assert_eq!(
+        git(&run.worktree, &["rev-parse", "HEAD^"]).await,
+        git(&s.repo, &["rev-parse", "HEAD"]).await
+    );
+}
+
+async fn run_post_rebase_check_failure(tag: &str, max_retries: u32) -> (Setup, Store, TaskId) {
+    let s = setup(tag).await;
+    let profile = s._tmp.0.join("profile.toml");
+    std::fs::write(
+        &profile,
+        r#"version = 1
+name = "test"
+[[checks]]
+program = "git"
+args = ["-c", '''alias.swarm-check=!if test -f first.txt && test -f second.txt; then printf '%s %s\n' incompatible files; exit 1; fi''', "swarm-check"]
+"#,
+    )
+    .unwrap();
+    let mut cfg = config(&s);
+    cfg.profile = ProjectProfile::load(&profile).unwrap();
+    cfg.max_retries = max_retries;
+    let mut store = Store::open(&s.db).unwrap();
+    let first = store.add_task("!quick add first").unwrap().id;
+    let second = store.add_task("!quick add second").unwrap().id;
+    let agents = vec![
+        agent(&s.app, "w1", &["--write", "first.txt=first"]),
+        agent(
+            &s.app,
+            "w2",
+            &[
+                "--write-if",
+                "add second::second.txt=second",
+                "--remove-if",
+                "checks failed after rebasing::second.txt",
+                "--write-if",
+                "incompatible files::fixed.txt=fixed",
+            ],
+        ),
+    ];
+    let cancel = CancellationToken::new();
+    let mut runner = Runner::new(cfg.clone(), agents, None, cancel.clone()).unwrap();
+    assert_eq!(
+        runner.step(&mut store).await.unwrap().started,
+        [first, second]
+    );
+    // Both branches start at the original main. Merge the first before letting the runner
+    // advance the second, independent of agent and check timing.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if [first, second]
+                .iter()
+                .all(|&id| store.task(id).unwrap().unwrap().state() == &TaskState::Reviewing)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let merged = MergeQueue::new(&s.repo, "main")
+        .unwrap()
+        .merge(&mut store, first, &cfg.profile, &worktrees(&s), cancel)
+        .await
+        .unwrap();
+    assert_eq!(merged.state, TaskState::Merged);
+
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, second);
+    let approved = log
+        .iter()
+        .position(|(kind, msg)| kind == "review" && msg == "approved: 1 check(s) passed")
+        .unwrap();
+    let rebase_failure = log
+        .iter()
+        .position(|(kind, msg)| kind == "checks" && msg.contains("checks failed after rebasing"))
+        .unwrap();
+    assert!(approved < rebase_failure, "{log:?}");
+    (s, store, second)
 }
 
 #[tokio::test]

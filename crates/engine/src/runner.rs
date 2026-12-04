@@ -147,7 +147,7 @@ enum Done {
     },
     Merge {
         task: TaskId,
-        result: Result<(), String>,
+        result: Result<(), MergeError>,
     },
     Verify {
         task: TaskId,
@@ -158,6 +158,12 @@ enum Done {
         headroom: Option<u16>,
     },
     ConflictScan(Result<Vec<ConflictWarning>, ConflictScanError>),
+}
+
+#[derive(Clone)]
+struct RetryFeedback {
+    reason: String,
+    feedback: String,
 }
 
 /// How often each agent's usage headroom is read again (M3.4c).
@@ -203,7 +209,7 @@ pub struct Runner {
     /// With the commit the checks passed at, so the merge can skip running them again.
     approved: HashMap<TaskId, Option<String>>,
     /// Reviewing tasks waiting to go back to their agent, with the feedback.
-    retries: HashMap<TaskId, String>,
+    retries: HashMap<TaskId, RetryFeedback>,
     /// Last known usage headroom per agent, and when it was asked for.
     headroom: HashMap<AgentId, (Option<u16>, std::time::Instant)>,
     conflict_watch: ConflictWatch,
@@ -345,8 +351,14 @@ impl Runner {
             Done::Merge { task, result } => {
                 self.active.remove(&task);
                 self.approved.remove(&task);
-                if let Err(err) = result {
-                    fail_if_open(store, task, &format!("merge could not be recorded: {err}"))?;
+                match result {
+                    Err(MergeError::RebasedChecksFailed { reason, output }) => {
+                        self.verified(store, task, rejected_check(reason, output), report)?;
+                    }
+                    Err(err) => {
+                        fail_if_open(store, task, &format!("merge could not be recorded: {err}"))?;
+                    }
+                    Ok(()) => {}
                 }
                 report.finished.push(task);
             }
@@ -404,7 +416,13 @@ impl Runner {
                             self.cfg.max_retries
                         ),
                     )?;
-                    self.retries.insert(task, feedback);
+                    self.retries.insert(
+                        task,
+                        RetryFeedback {
+                            reason: why,
+                            feedback,
+                        },
+                    );
                 } else {
                     store.set_task_output(task, &feedback)?;
                     let reason = format!(
@@ -587,7 +605,13 @@ impl Runner {
                 self.cfg.max_retries
             ),
         )?;
-        self.retries.insert(task, feedback);
+        self.retries.insert(
+            task,
+            RetryFeedback {
+                reason: reason.clone(),
+                feedback,
+            },
+        );
         Ok(())
     }
 
@@ -872,7 +896,7 @@ impl Runner {
         report: &mut StepReport,
     ) -> Result<(), RunnerError> {
         let now = Timestamp::now();
-        let waiting: Vec<(TaskId, String)> = self
+        let waiting: Vec<_> = self
             .retries
             .iter()
             .map(|(id, feedback)| (*id, feedback.clone()))
@@ -909,7 +933,7 @@ impl Runner {
                 }
             };
             let retry = match render_retry(&RetryInput {
-                feedback: &feedback,
+                feedback: &feedback.feedback,
             }) {
                 Ok(text) => text,
                 Err(err) => {
@@ -929,6 +953,7 @@ impl Runner {
                 prompt,
                 owns: first.owns,
                 attempt: retries_used(store, id)?.saturating_add(1),
+                reason: clip(&feedback.reason),
             };
             self.retries.remove(&id);
             self.active.insert(id);
@@ -1074,7 +1099,7 @@ impl Runner {
             let id = task.id;
             self.work.spawn(async move {
                 let result = async {
-                    let mut store = Store::open(&db).map_err(|e| e.to_string())?;
+                    let mut store = Store::open(&db)?;
                     queue
                         .merge_checked(
                             &mut store,
@@ -1086,7 +1111,6 @@ impl Runner {
                         )
                         .await
                         .map(drop)
-                        .map_err(|e| e.to_string())
                 }
                 .await;
                 Done::Merge { task: id, result }
@@ -1317,12 +1341,7 @@ async fn verify(job: VerifyJob) -> Verified {
         GateStatus::Cancelled => return Verified::Error("cancelled during checks".into()),
         GateStatus::Failed => {
             let (why, output) = check_failure(&report);
-            let feedback = if output.is_empty() {
-                why.clone()
-            } else {
-                format!("{why}\n\n{output}")
-            };
-            return Verified::Rejected { why, feedback };
+            return rejected_check(why, output);
         }
     };
     let Some(agent) = reviewer else {
@@ -1389,6 +1408,15 @@ fn short_list(items: &[String]) -> String {
     } else {
         head
     }
+}
+
+fn rejected_check(why: String, output: String) -> Verified {
+    let feedback = if output.is_empty() {
+        why.clone()
+    } else {
+        format!("{why}\n\n{output}")
+    };
+    Verified::Rejected { why, feedback }
 }
 
 /// Retries already made for `task` (one `retry` event each, so a restart keeps the count).
