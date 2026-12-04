@@ -29,7 +29,8 @@ pub struct ReadyTask {
 pub struct AgentSlot {
     /// Agent id.
     pub id: AgentId,
-    /// Current state. Only [`AgentState::Idle`], or a rate limit that has expired, can take work.
+    /// Current state. `Idle`, `Busy` (still under its cap), or a rate limit that has expired
+    /// can take work. `LoggedOut`, `Error` and a live rate limit cannot.
     pub state: AgentState,
     /// Tasks this agent is already running, before this call.
     pub running_count: u8,
@@ -93,9 +94,9 @@ pub struct Pick {
 /// `ready` is in queue order and each task is considered once, in that order. A task
 /// that cannot start is recorded in [`Pick::skipped`] and does not stop later tasks.
 ///
-/// An agent is assignable when its state is idle ([`AgentState::is_available`]) or its
-/// rate limit has expired ([`AgentState::rate_limit_expired`]) and `running_count` plus
-/// tasks already given to it in this call is below `concurrency_cap`. One agent may
+/// An agent is assignable when it is idle, busy, or past its rate limit
+/// ([`AgentState::rate_limit_expired`]), and `running_count` plus tasks already given to it
+/// in this call is below `concurrency_cap`. One agent may
 /// take several tasks in one call, up to that cap. A task with [`ReadyTask::preferred_agent`]
 /// set is offered only to that agent; if that agent is not assignable the task is
 /// skipped with [`SkipReason::PreferredAgentBusy`].
@@ -193,15 +194,27 @@ fn choose_agent<'a>(
         })
 }
 
-/// Idle, or past a rate limit, and still under the concurrency cap.
+/// Logged in and not blocked (idle, busy, or past a rate limit), and under the concurrency cap.
+///
+/// Each agent has its own profile and so its own login: its cap is its account's cap. A
+/// `Busy` agent with a cap above 1 can take more work until the cap is reached.
 fn assignable(agent: &AgentSlot, extra: u8, now: Timestamp) -> bool {
-    let free = agent.state.is_available() || agent.state.rate_limit_expired(now);
-    free && u16::from(agent.running_count) + u16::from(extra) < u16::from(agent.concurrency_cap)
+    let free = match &agent.state {
+        AgentState::Idle | AgentState::Busy { .. } => true,
+        AgentState::RateLimited { .. } => agent.state.rate_limit_expired(now),
+        AgentState::LoggedOut | AgentState::Error { .. } => false,
+    };
+    free && load(agent, extra) < u16::from(agent.concurrency_cap)
 }
 
-/// Tasks already running plus tasks assigned earlier in this call.
+/// Tasks already running plus tasks assigned earlier in this call. A `Busy` agent runs at
+/// least one task even if the caller's count says 0.
 fn load(agent: &AgentSlot, extra: u8) -> u16 {
-    u16::from(agent.running_count) + u16::from(extra)
+    let running = match agent.state {
+        AgentState::Busy { .. } => agent.running_count.max(1),
+        _ => agent.running_count,
+    };
+    u16::from(running) + u16::from(extra)
 }
 
 fn slots_taken(taken: &HashMap<AgentId, u8>, id: &AgentId) -> u8 {
@@ -549,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn logged_out_busy_and_error_are_not_assignable() {
+    fn logged_out_full_busy_and_error_are_not_assignable() {
         let states = [
             AgentState::LoggedOut,
             busy(),
@@ -569,6 +582,51 @@ mod tests {
             assert_eq!(outcome.skipped[0].reason, SkipReason::NoIdleAgent);
             assert_eq!(locks.active_count(), 0);
         }
+    }
+
+    #[test]
+    fn a_busy_agent_under_its_cap_takes_more_work() {
+        let agents = [agent("a", busy(), 1, 3)];
+        let ready = [
+            task(1, &["src/a.luau"], &[], None),
+            task(2, &["src/b.luau"], &[], None),
+            task(3, &["src/c.luau"], &[], None),
+        ];
+        let mut locks = LockManager::new();
+        let outcome = pick(&ready, &agents, &mut locks, Timestamp(0));
+        let got: Vec<_> = outcome.assigned.iter().map(|a| a.task).collect();
+        assert_eq!(got, [TaskId(1), TaskId(2)], "1 running + 2 new = cap 3");
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].reason, SkipReason::NoIdleAgent);
+    }
+
+    #[test]
+    fn a_busy_agent_reporting_zero_running_still_counts_one() {
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[
+                task(1, &["src/a.luau"], &[], None),
+                task(2, &["src/b.luau"], &[], None),
+            ],
+            &[agent("a", busy(), 0, 2)],
+            &mut locks,
+            Timestamp(0),
+        );
+        assert_eq!(outcome.assigned.len(), 1);
+    }
+
+    #[test]
+    fn prefers_the_less_loaded_agent_even_if_busy() {
+        // b is busy with 1 of 4; a is idle but already at 2 of 4.
+        let agents = [idle("a", 2, 4), agent("b", busy(), 1, 4)];
+        let mut locks = LockManager::new();
+        let outcome = pick(
+            &[task(1, &["src/a.luau"], &[], None)],
+            &agents,
+            &mut locks,
+            Timestamp(0),
+        );
+        assert_eq!(outcome.assigned[0].agent.as_str(), "b");
     }
 
     #[test]

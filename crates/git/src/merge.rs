@@ -180,6 +180,20 @@ pub async fn delete_merged_branch(repo: &Path, branch: &str) -> Result<(), GitEr
     Ok(())
 }
 
+/// Delete a task branch whose work is being thrown away (`git branch -D`). Only for
+/// `swarm/...` branches, so a mistake cannot delete a user's branch.
+pub async fn discard_task_branch(repo: &Path, branch: &str) -> Result<(), GitError> {
+    if !branch.starts_with("swarm/") {
+        return Err(GitError::NotTaskBranch(branch.to_owned()));
+    }
+    git(
+        repo,
+        &["branch".into(), "-D".into(), "--".into(), branch.into()],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn rebase_in_progress(worktree: &Path) -> Result<bool, GitError> {
     for dir in ["rebase-merge", "rebase-apply"] {
         let path = git(

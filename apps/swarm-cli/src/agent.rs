@@ -217,7 +217,7 @@ pub fn usage(cli: &Cli, as_json: bool, out: &mut dyn Write) -> anyhow::Result<()
     )
 }
 
-fn dollars(micros: u64) -> String {
+pub(crate) fn dollars(micros: u64) -> String {
     let units = micros / 100 + u64::from(micros % 100 >= 50);
     format!("{}.{:04}", units / 10_000, units % 10_000)
 }

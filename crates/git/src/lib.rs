@@ -13,7 +13,8 @@ mod worktree;
 pub use commit::{CommitOutcome, commit_all};
 pub use diff::{changed_path_bufs, changed_paths};
 pub use merge::{
-    FastForwardOutcome, RebaseOutcome, delete_merged_branch, fast_forward, rebase_onto, rev_parse,
+    FastForwardOutcome, RebaseOutcome, delete_merged_branch, discard_task_branch, fast_forward,
+    rebase_onto, rev_parse,
 };
 pub use worktree::{GitError, Worktree, Worktrees, default_root};
 

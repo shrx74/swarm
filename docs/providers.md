@@ -106,6 +106,10 @@ scrubbed fixtures in `crates/providers/tests/fixtures/codex/`.
 - A profile whose config asks a human for approval makes `exec` reject every request (stderr
   warning); Swarm passes `-c approval_policy=never` (the sandbox still applies). `-c` values that
   are not valid TOML are taken as raw strings, so no quotes are needed.
+- `-s workspace-write` in a git worktree cannot `git add`/`commit`: the worktree's index lives
+  under the main repo's `.git/worktrees/`, outside the writable roots, so `index.lock` is denied.
+  Fine for Swarm (Swarm makes the commit), but worker prompts must not ask the agent to commit.
+  Tests that inspect processes (`tasklist`) can also fail inside the sandbox.
 - Empty `CODEX_HOME`: `exec` retries 5× per transport with 401, then `turn.failed`, exit 1
   (~25 s). Swarm reports "not logged in: ...".
 - Not observed live: a usage-limit message (handled by text: "usage limit" / "rate limit" / 429 /
@@ -177,6 +181,10 @@ on the user's signed-in account (approved); scrubbed fixtures in
   `response`, `denied_actions:[{"action":"command","display_name":"Bash"}]`, exit 0, and stderr
   says `jetski: no output produced — ... Add an allow-rule under permissions.allow in
   settings.json ... or --dangerously-skip-permissions`. Swarm reports this as a failure.
+- **Modes (seen driving agy as a worker):** `--mode auto` errors "not available for this
+  account"; the default mode denies even `read_file`; `--mode accept-edits` allows reads and
+  edits, but the first denied `run_command` ends the turn. Worker prompts for agy must say
+  "do not run commands" up front; Swarm runs the checks itself.
 - Stdin errors: `result.status:"ERROR"` with `error`, exit 1, `error: ...` on stderr.
 - Not observed: usage-limit errors (handled by text: quota / RESOURCE_EXHAUSTED / 429 / rate
   limit), the non-TTY stdout hangs reported for some versions (none seen with 1.5.24; the

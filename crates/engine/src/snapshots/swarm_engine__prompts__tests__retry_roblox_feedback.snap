@@ -1,0 +1,22 @@
+---
+source: crates/engine/src/prompts.rs
+expression: rendered
+---
+Your previous attempt did not pass verification. Review the failure details below and fix only the reported issues.
+
+<feedback>
+Checks failed:
+- selene src (exit 1):
+  error[unused_variable]: `item` is assigned a value, but never used
+    src/server/Shop/PurchaseHandler.luau:4:11
+
+Stray files outside owned paths (revert these):
+- src/shared/ShopTypes.luau
+</feedback>
+
+Rules:
+- Fix only what is reported above; do not make unrelated changes.
+- Stay within your owned paths and revert any stray files if listed above.
+- Do not commit, merge, rebase, or switch branches (Swarm makes the commit).
+- Finish with a short summary of what you fixed.
+

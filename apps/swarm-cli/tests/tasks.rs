@@ -1,4 +1,4 @@
-//! M2.2: `task submit` returns immediately and can be called again and again.
+//! CLI task inbox and board tests.
 
 #![allow(
     clippy::unwrap_used,
@@ -57,6 +57,31 @@ async fn swarm(data: &DataDir, args: &[&str]) -> Output {
         stdout: pick(Stream::Stdout),
         stderr: pick(Stream::Stderr),
     }
+}
+
+#[tokio::test]
+async fn watch_once_prints_the_board_to_stdout() {
+    let data = DataDir::new("watch once");
+    let out = swarm(
+        &data,
+        &["agent", "add", "codex", "worker", "--orchestrator"],
+    )
+    .await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let out = swarm(&data, &["task", "submit", "fix the shop"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+
+    let out = swarm(&data, &["watch", "--once"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(
+        out.stdout.lines().filter(|line| *line == "Agents").count(),
+        1
+    );
+    assert!(out.stdout.contains("worker codex busy 0/1 [orchestrator]"));
+    assert!(out.stdout.contains("$0.0000 (estimate)"));
+    assert!(out.stdout.contains("  queued\n    t1  fix the shop"));
+    assert!(out.stdout.contains("Recent events"));
+    assert!(!out.stdout.contains('\x1b'));
 }
 
 #[tokio::test]

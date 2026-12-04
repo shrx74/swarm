@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent, task};
+use swarm_cli::{Cli, agent, task, watch};
 use swarm_core::{AgentId, ProviderKind};
 use swarm_platform::process::EndReason;
 use swarm_platform::profiles::AppDirs;
@@ -39,6 +39,15 @@ enum Command {
     /// The task inbox.
     #[command(subcommand)]
     Task(TaskCommand),
+    /// Show the live board of tasks and agents.
+    Watch {
+        /// Milliseconds between board refreshes.
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+        interval_ms: u64,
+        /// Print one frame and exit.
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -184,13 +193,23 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
         None => AppDirs::from_env()?,
     };
     let mut cli = Cli::open(app, swarm_cli::real_providers())?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
     let mut out = std::io::stdout();
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    };
     match args.command {
+        Command::Watch { interval_ms, once } => {
+            watch::run(
+                &cli.store,
+                Duration::from_millis(interval_ms),
+                once,
+                &mut out,
+            )?;
+        }
         Command::Task(command) => {
-            return runtime.block_on(task_command(&mut cli, command, &mut out));
+            return runtime()?.block_on(task_command(&mut cli, command, &mut out));
         }
         Command::Agent(command) => match command {
             AgentCommand::Add {
@@ -214,7 +233,7 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
             AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
             AgentCommand::Usage { json } => agent::usage(&cli, json, &mut out)?,
             AgentCommand::Status { id, json } => {
-                runtime.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
+                runtime()?.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
             }
             AgentCommand::Remove {
                 id,
@@ -233,7 +252,7 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                 timeout_mins,
             } => {
                 let timeout = Duration::from_secs(timeout_mins.max(1).saturating_mul(60));
-                return runtime.block_on(login_command(&cli, &id, force, timeout));
+                return runtime()?.block_on(login_command(&cli, &id, force, timeout));
             }
         },
     }

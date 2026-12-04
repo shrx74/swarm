@@ -11,7 +11,8 @@ Legend: [x] done · [ ] open
   `unsafe_code` forbidden, clippy denies `unwrap`/`expect`/`panic`/`todo`/indexing outside tests,
   layering test, `fake-agent` binary with end-to-end tests, provider flags in `docs/providers.md`,
   CI workflow.
-- [ ] M0.10 Merge the stacked M0.7 → M0.9 branches into `main` and get CI green on GitHub.
+- [x] M0.10 Land the stacked branches on `main` and get CI green on GitHub (PR #4, Windows +
+  Ubuntu).
 
 ## M1 — Providers and logins (in progress)
 - [x] M1.1 Core types (Agent, Provider kind, ids, errors)
@@ -49,13 +50,13 @@ Legend: [x] done · [ ] open
 - [x] M3.1 Lock manager: path globs + named resources (e.g. `studio`)
 - [x] M3.2 Scheduler: idle agent + ready task + no lock overlap (pure `engine::schedule::pick`; not
   wired into a run loop yet)
-- [ ] M3.3 Per-account concurrency cap (default 1). `pick` takes the cap but only assigns `Idle`
-  agents, so a `Busy` agent under its cap gets nothing; fix that here. Cap is per account, not
-  per agent.
+- [x] M3.3 Per-account concurrency cap (default 1): `pick` also gives work to a `Busy` agent
+  still under its cap. One agent = one profile = one login, so the agent's cap is the account's.
 - [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
 - [ ] M3.4b Prefer the agent with the most headroom in `pick` (uses M3.4 totals / `agy usage`)
-- [ ] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent
-- [ ] M3.6 `swarm-cli watch`: live board of all tasks and agents
+- [x] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent (attempt is
+  discarded; resuming it on the same agent after reset is M6.5 / M4.6)
+- [x] M3.6 `swarm-cli watch`: live board of all tasks and agents (`--once` for plain output)
 - [ ] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
 
 ## M4 — Orchestrator
@@ -68,11 +69,13 @@ Legend: [x] done · [ ] open
 - [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
 - [ ] M4.5 Review step for planned tasks: diff vs acceptance list
 - [ ] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
+- [ ] M4.9 agy adapter runs with `--mode accept-edits` (default mode denies even reads) and the
+  agy worker prompt forbids shell commands: a denied command ends the turn
 - [ ] M4.7 Safety net for "simple" tasks that touch too many files or locked files
-- [ ] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
+- [x] M4.8 Prompt templates in `crates/engine/prompts/` with snapshot tests
 
 ## M5 — Desktop app (egui)
-- [ ] M5.1 App shell, engine runs off the UI thread
+- [x] M5.1 App shell, engine runs off the UI thread (`engine::service` + channels)
 - [ ] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
 - [ ] M5.3 Task input + board
 - [ ] M5.4 Live output per agent

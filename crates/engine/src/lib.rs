@@ -8,7 +8,9 @@ pub mod checks;
 pub mod dispatch;
 pub mod merge;
 pub mod ownership;
+pub mod prompts;
 pub mod schedule;
+pub mod service;
 
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
@@ -17,7 +19,15 @@ pub use checks::{
 pub use dispatch::{Dispatched, EngineError, IdleAgent, dispatch_one};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use ownership::{OwnershipError, StrayPath, StrayReason, hold_reason, stray_paths};
+pub use prompts::{
+    DEFAULT_DIFF_MAX_BYTES, PlanInput, PromptError, RetryInput, ReviewInput, TriageInput,
+    WorkerInput, neutralize_closing_tag, render_plan, render_retry, render_review,
+    render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
+};
 pub use schedule::{AgentSlot, Assignment, Pick, ReadyTask, SkipReason, Skipped, pick};
+pub use service::{
+    AgentRow, Command, EngineHandle, EngineService, Event, SHUTDOWN_TIMEOUT, ServiceError, TaskRow,
+};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;

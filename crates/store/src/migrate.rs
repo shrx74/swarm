@@ -47,6 +47,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "usage",
         sql: include_str!("../migrations/0005_usage.sql"),
     },
+    Migration {
+        version: 6,
+        name: "agent_rate_limit",
+        sql: include_str!("../migrations/0006_agent_rate_limit.sql"),
+    },
 ];
 
 /// Schema version this build writes.
@@ -215,8 +220,8 @@ mod tests {
     #[test]
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
-        assert_eq!(latest_version(), 5);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("usage"));
+        assert_eq!(latest_version(), 6);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("agent_rate_limit"));
     }
 
     #[test]
@@ -239,8 +244,8 @@ mod tests {
             .unwrap();
         assert_eq!(store.schema_version().unwrap(), 4);
 
-        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [5]);
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [5, 6]);
+        assert_eq!(store.schema_version().unwrap(), 6);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         assert_eq!(store.agent(&agent).unwrap(), Some(worker));
         assert_eq!(store.events_for_task(task.id).unwrap(), [event]);

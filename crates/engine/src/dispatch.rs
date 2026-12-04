@@ -5,17 +5,23 @@
 //! unlocks. On success, Swarm checks ownership on the real diff and makes the commit. The
 //! worktree stays until a later merge removes it.
 //!
+//! A run that hits the provider's usage limit is not a failure of the task: the agent is
+//! marked rate limited (until the provider's reset time, or an exponential backoff), the
+//! worktree and branch are thrown away, and the task goes back to the queue for another agent.
+//!
 //! The run stops at `timeout`, when `cancel` fires, or when another process asks through the
 //! store ([`Store::request_cancel`]); each kills the agent's whole process tree. A run that does
 //! not succeed keeps the tail of the agent's output on the task.
 
 use std::time::Duration;
 
-use swarm_core::{AgentId, TaskId, TaskState};
-use swarm_git::{CommitOutcome, Worktree, Worktrees, changed_paths, commit_all};
+use swarm_core::{AgentId, TaskId, TaskState, Timestamp};
+use swarm_git::{
+    CommitOutcome, Worktree, Worktrees, changed_paths, commit_all, discard_task_branch,
+};
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{AgentEvent, Provider, RunRequest, RunStatus};
-use swarm_store::{Store, StoreError, TaskRun, UsageRecord};
+use swarm_store::{Backoff, Store, StoreError, TaskRun, UsageRecord};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -183,6 +189,13 @@ pub async fn dispatch_one(
         let _ = store.add_event(kind, Some(id), Some(agent.id), &message);
     }
 
+    if let Some(reset_at) = rate_limit_of(&summary.status, &events) {
+        return requeue_rate_limited(store, agent.id, worktrees, &worktree, reset_at).await;
+    }
+    if matches!(summary.status, RunStatus::Success) {
+        store.clear_rate_limit(agent.id)?;
+    }
+
     if !matches!(summary.status, RunStatus::Success) {
         let output = cancel::failure_output(&events, summary.final_text.as_deref());
         store.set_task_output(id, &output)?;
@@ -255,6 +268,88 @@ async fn finish_success(
         task: id,
         agent: agent.clone(),
         worktree: Some(worktree.clone()),
+        state,
+    }))
+}
+
+/// `Some(reset_at)` when the run ended because of a usage limit: the provider said so, or
+/// the run failed after reporting one.
+fn rate_limit_of(status: &RunStatus, events: &[AgentEvent]) -> Option<Option<Timestamp>> {
+    match status {
+        RunStatus::RateLimited { reset_at } => Some(*reset_at),
+        RunStatus::Failed { .. } => events.iter().rev().find_map(|event| match event {
+            AgentEvent::RateLimited { reset_at } => Some(*reset_at),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+/// Mark the agent limited, throw the attempt away, and put the task back in the queue.
+///
+/// If the worktree or branch cannot be removed, the task is held instead: a later dispatch
+/// would trip over them.
+async fn requeue_rate_limited(
+    store: &mut Store,
+    agent: &AgentId,
+    worktrees: &Worktrees,
+    worktree: &Worktree,
+    reset_at: Option<Timestamp>,
+) -> Result<Option<Dispatched>, EngineError> {
+    let id = worktree.task;
+    let now = Timestamp::now();
+    const THEN: &str = "the attempt is discarded and the task goes back to the queue";
+    // Recording the limit must not strand the task in `running`: log the failure and go on.
+    let message = match store.record_rate_limit(agent, reset_at, now, Backoff::default()) {
+        Ok(limit) => {
+            let wait_s = limit.until.0.saturating_sub(now.0) / 1000;
+            let source = if reset_at.is_some_and(|at| at > now) {
+                "provider reset time"
+            } else {
+                "backoff"
+            };
+            format!(
+                "{agent} hit its usage limit (#{} in a row); free again in {wait_s}s ({source}); {THEN}",
+                limit.streak
+            )
+        }
+        Err(err) => {
+            format!("{agent} hit its usage limit, but it could not be recorded ({err}); {THEN}")
+        }
+    };
+    store.add_event("rate_limit", Some(id), Some(agent), &message)?;
+
+    let cleanup = async {
+        worktrees.remove(worktree).await?;
+        discard_task_branch(&worktree.repo, &worktree.branch).await
+    };
+    if let Err(err) = cleanup.await {
+        let reason = clip(&format!(
+            "rate limited, and the attempt could not be cleaned up: {err}"
+        ));
+        store.add_event("error", Some(id), Some(agent), &reason)?;
+        let state = TaskState::Held { reason };
+        store.transition_task(id, state.clone())?;
+        return Ok(Some(Dispatched {
+            task: id,
+            agent: agent.clone(),
+            worktree: Some(worktree.clone()),
+            state,
+        }));
+    }
+    store.clear_task_run(id)?;
+    store.add_event(
+        "requeue",
+        Some(id),
+        Some(agent),
+        &format!("removed {} and its worktree", worktree.branch),
+    )?;
+    let state = TaskState::Queued;
+    store.transition_task(id, state.clone())?;
+    Ok(Some(Dispatched {
+        task: id,
+        agent: agent.clone(),
+        worktree: None,
         state,
     }))
 }

@@ -137,6 +137,14 @@ pub async fn run_one(
         .store
         .agent(agent_id)?
         .with_context(|| format!("no agent named {:?}", agent_id.as_str()))?;
+    let now = swarm_core::Timestamp::now();
+    if let Some(limit) = cli.store.rate_limit(agent_id, now)? {
+        anyhow::bail!(
+            "{} hit its usage limit and is free again in {}s; give the task to another agent",
+            agent_id.as_str(),
+            limit.until.0.saturating_sub(now.0).div_ceil(1000)
+        );
+    }
     let provider = cli.provider(record.provider, record.model.as_deref());
     let profile = cli.app.ensure_profile(agent_id, record.provider)?;
     let context = AgentContext::resolve(provider.as_ref(), profile)?;

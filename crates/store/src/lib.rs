@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+mod board;
 pub mod events;
+mod limits;
 pub mod migrate;
 pub mod output;
 pub mod runs;
@@ -22,7 +24,9 @@ use rusqlite::Connection;
 use swarm_core::{TaskId, Timestamp};
 
 pub use agents::{AgentRecord, NewAgent};
+pub use board::{BoardAgent, BoardSnapshot, BoardTask};
 pub use events::{EventRecord, MAX_EVENT_MESSAGE_CHARS};
+pub use limits::{Backoff, RateLimit};
 pub use output::MAX_TASK_OUTPUT_CHARS;
 pub use runs::TaskRun;
 pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};

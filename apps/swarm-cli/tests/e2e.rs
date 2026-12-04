@@ -281,3 +281,29 @@ async fn merging_without_a_profile_says_no_checks_ran() {
     assert!(String::from_utf8_lossy(&out).contains("without project checks"));
     assert!(s.repo.join("task0.txt").is_file());
 }
+
+#[tokio::test]
+async fn a_rate_limited_agent_is_refused_until_its_limit_resets() {
+    let mut s = setup("limited").await;
+    task::submit(&s.cli, "add task0", &mut Vec::new()).unwrap();
+    let now = swarm_core::Timestamp::now();
+    s.cli
+        .store
+        .record_rate_limit(&s.agent, None, now, swarm_store::Backoff::default())
+        .unwrap();
+    let (agent, repo, root) = (s.agent.clone(), s.repo.clone(), s.worktrees.clone());
+    let err = task::run_one(
+        &mut s.cli,
+        &agent,
+        &repo,
+        &root,
+        Duration::from_secs(60),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("usage limit"), "{err}");
+    // The task was not touched.
+    let rows = s.cli.store.tasks().unwrap();
+    assert_eq!(rows[0].state(), &TaskState::Queued);
+}
