@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_core::{AgentId, AgentState, Subtask, TaskId, TaskState, Timestamp};
-use swarm_git::{Worktrees, branch_changed_paths, branch_diff};
+use swarm_git::{Worktrees, branch_changed_paths, branch_diff, rev_parse};
 use swarm_locks::{LockGuard, LockManager};
 use swarm_providers::Provider;
 use swarm_providers::driver::AgentContext;
@@ -161,7 +161,11 @@ const HEADROOM_TIMEOUT: Duration = Duration::from_secs(30);
 /// What verifying one finished run found.
 enum Verified {
     /// Checks passed, and the review (when there is one) passed.
-    Approved { note: String },
+    Approved {
+        note: String,
+        /// The commit the checks passed at.
+        head: Option<String>,
+    },
     /// Checks or review failed; `feedback` goes to the agent, `why` to the log.
     Rejected { why: String, feedback: String },
     /// The orchestrator hit its usage limit before it could review.
@@ -188,7 +192,8 @@ pub struct Runner {
     /// Tasks with a run, verification or merge in flight.
     active: HashSet<TaskId>,
     /// Reviewing tasks that passed verification and may merge.
-    approved: HashSet<TaskId>,
+    /// With the commit the checks passed at, so the merge can skip running them again.
+    approved: HashMap<TaskId, Option<String>>,
     /// Reviewing tasks waiting to go back to their agent, with the feedback.
     retries: HashMap<TaskId, String>,
     /// Last known usage headroom per agent, and when it was asked for.
@@ -218,7 +223,7 @@ impl Runner {
             running: HashMap::new(),
             work: JoinSet::new(),
             active: HashSet::new(),
-            approved: HashSet::new(),
+            approved: HashMap::new(),
             retries: HashMap::new(),
             headroom: HashMap::new(),
             queue,
@@ -309,6 +314,7 @@ impl Runner {
                 if let Err(err) = result {
                     fail_if_open(store, task, &format!("run could not be recorded: {err}"))?;
                 }
+                self.send_back_if_retryable(store, task)?;
                 report.finished.push(task);
             }
             Done::Merge { task, result } => {
@@ -345,9 +351,9 @@ impl Runner {
             return Ok(());
         }
         match result {
-            Verified::Approved { note } => {
+            Verified::Approved { note, head } => {
                 store.add_event("review", Some(task), None, &format!("approved: {note}"))?;
-                self.approved.insert(task);
+                self.approved.insert(task, head);
                 report.approved.push(task);
             }
             Verified::Rejected { why, feedback } => {
@@ -435,11 +441,67 @@ impl Runner {
         }
     }
 
+    /// A run that failed, or changed files it does not own, goes back to its agent (with the
+    /// failure output or the stray files) while retries are left; otherwise it stays held.
+    fn send_back_if_retryable(
+        &mut self,
+        store: &mut Store,
+        task: TaskId,
+    ) -> Result<(), RunnerError> {
+        let Some(record) = store.task(task)? else {
+            return Ok(());
+        };
+        let TaskState::Held { reason } = record.state() else {
+            return Ok(());
+        };
+        let last = store.events_for_task(task)?.into_iter().rev().find(|e| {
+            matches!(
+                e.kind.as_str(),
+                "run_failed" | "ownership" | "retry" | "dispatch"
+            )
+        });
+        let feedback = match last.as_ref().map(|e| e.kind.as_str()) {
+            Some("run_failed") => match store.task_output(task)? {
+                Some(output) if !output.trim().is_empty() => {
+                    format!("{reason}\n\nThe end of your output:\n{output}")
+                }
+                _ => reason.clone(),
+            },
+            Some("ownership") => format!(
+                "{reason}\n\nRevert your changes to those files (restore them exactly as they \
+                 were) and keep only the changes inside the paths you own."
+            ),
+            _ => return Ok(()),
+        };
+        let used = retries_used(store, task)?;
+        if used >= self.cfg.max_retries {
+            store.add_event(
+                "hold",
+                Some(task),
+                None,
+                &format!("no retries left ({used} used); waiting for you"),
+            )?;
+            return Ok(());
+        }
+        store.add_event(
+            "hold",
+            Some(task),
+            None,
+            &format!(
+                "sending it back (retry {} of {})",
+                used + 1,
+                self.cfg.max_retries
+            ),
+        )?;
+        self.retries.insert(task, feedback);
+        Ok(())
+    }
+
     /// Drop the locks of tasks that no longer run or wait to merge.
     fn release_locks(&mut self, store: &Store) -> Result<(), RunnerError> {
         let mut done = Vec::new();
         for id in self.held.keys() {
-            if self.active.contains(id) {
+            if self.active.contains(id) || self.retries.contains_key(id) {
                 continue;
             }
             let state = store.task(*id)?.map(|t| t.state().clone());
@@ -823,7 +885,7 @@ impl Runner {
         for task in store.tasks()? {
             if task.state() != &TaskState::Reviewing
                 || self.active.contains(&task.id)
-                || self.approved.contains(&task.id)
+                || self.approved.contains_key(&task.id)
                 || self.retries.contains_key(&task.id)
             {
                 continue;
@@ -868,7 +930,7 @@ impl Runner {
                     None,
                     "approved: no checks, and no orchestrator to review",
                 )?;
-                self.approved.insert(task.id);
+                self.approved.insert(task.id, None);
                 report.approved.push(task.id);
                 continue;
             }
@@ -894,13 +956,14 @@ impl Runner {
         for task in store.tasks()? {
             // A planned task waits in `running` while its subtasks work; it never merges itself.
             if task.state() != &TaskState::Reviewing
-                || !self.approved.contains(&task.id)
+                || !self.approved.contains_key(&task.id)
                 || self.active.contains(&task.id)
                 || store.task_run(task.id)?.is_none()
             {
                 continue;
             }
             self.active.insert(task.id);
+            let checked_head = self.approved.get(&task.id).cloned().flatten();
             let db = self.cfg.db.clone();
             let queue = Arc::clone(&self.queue);
             let profile = self.cfg.profile.clone();
@@ -911,7 +974,14 @@ impl Runner {
                 let result = async {
                     let mut store = Store::open(&db).map_err(|e| e.to_string())?;
                     queue
-                        .merge(&mut store, id, &profile, &worktrees, cancel)
+                        .merge_checked(
+                            &mut store,
+                            id,
+                            &profile,
+                            &worktrees,
+                            checked_head.as_deref(),
+                            cancel,
+                        )
                         .await
                         .map(drop)
                         .map_err(|e| e.to_string())
@@ -950,7 +1020,13 @@ impl Runner {
                 report.closed.push(parent.id);
             } else if let Some((id, state)) = states
                 .iter()
-                .find(|(_, s)| matches!(s, TaskState::Failed { .. } | TaskState::Held { .. }))
+                // A held subtask waiting for its retry is not stuck, nor is one whose run has
+                // not been collected yet (it may be about to go back to its agent).
+                .find(|(id, s)| {
+                    matches!(s, TaskState::Failed { .. } | TaskState::Held { .. })
+                        && !self.retries.contains_key(id)
+                        && !self.active.contains(id)
+                })
             {
                 let reason = format!(
                     "subtask {id} is {}: {}",
@@ -997,6 +1073,7 @@ fn job_for(
             task: task.id,
             prompt,
             owns: Vec::new(),
+            hold_failed_run: true,
         });
     };
     let subtask = Subtask {
@@ -1019,6 +1096,7 @@ fn job_for(
         task: task.id,
         prompt,
         owns: spec.owns.clone(),
+        hold_failed_run: true,
     })
 }
 
@@ -1131,6 +1209,7 @@ async fn verify(job: VerifyJob) -> Verified {
         Ok(report) => report,
         Err(err) => return Verified::Error(err.to_string()),
     };
+    let head = rev_parse(&worktree, "HEAD").await.ok();
     let checks_summary = match report.status {
         GateStatus::Passed => format!("{} check(s) passed", report.checks.len()),
         GateStatus::Cancelled => return Verified::Error("cancelled during checks".into()),
@@ -1147,6 +1226,7 @@ async fn verify(job: VerifyJob) -> Verified {
     let Some(agent) = reviewer else {
         return Verified::Approved {
             note: checks_summary,
+            head,
         };
     };
     let diff = match branch_diff(&worktree, &cfg.target).await {
@@ -1166,6 +1246,7 @@ async fn verify(job: VerifyJob) -> Verified {
                     Some(why) => format!("{checks_summary}; {why}, and the review passed it"),
                     None => format!("{checks_summary}; review passed"),
                 },
+                head,
             },
             Verdict::Fail => {
                 let reasons = outcome.review.reasons;

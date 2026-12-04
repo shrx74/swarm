@@ -475,6 +475,12 @@ async fn a_simple_task_that_fails_its_checks_is_retried_with_the_check_output() 
         "{log:?}"
     );
     assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+    // Verification already ran the checks at this commit and main did not move.
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "checks" && m.contains("checks already passed")),
+        "{log:?}"
+    );
 }
 
 #[tokio::test]
@@ -627,4 +633,109 @@ async fn a_simple_task_that_edits_a_file_another_running_task_owns_is_held() {
         std::fs::read_to_string(s.repo.join("shared.txt")).unwrap(),
         "planned"
     );
+}
+
+#[tokio::test]
+async fn a_run_that_fails_is_sent_back_with_its_output_and_can_still_merge() {
+    let s = setup("runfail").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick flaky").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--say",
+            "compile error in shop",
+            "--exit-code",
+            "1",
+            "--exit-code-if",
+            "did not pass=0",
+            "--write-if",
+            "compile error in shop::fixed.txt=ok",
+        ],
+    )];
+    let mut runner = Runner::new(config(&s), agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert!(log.iter().any(|(k, _)| k == "run_failed"), "{log:?}");
+    assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 1);
+    // The retry prompt carried the failed run's output.
+    assert!(s.repo.join("fixed.txt").is_file(), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_failing_run_is_held_once_its_retries_are_used_up() {
+    let s = setup("runfailcap").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick broken").unwrap().id;
+    let agents = vec![agent(&s.app, "w1", &["--exit-code", "1"])];
+    let mut runner = Runner::new(config(&s), agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason } if reason.contains("run failed")),
+        "{state:?} {log:?}"
+    );
+    assert_eq!(log.iter().filter(|(k, _)| k == "retry").count(), 2);
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "hold" && m.contains("no retries left")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn stray_files_are_sent_back_to_be_reverted() {
+    let s = setup("stray").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!plan one file").unwrap().id;
+    let plan = one_subtask_plan();
+    let agents = vec![
+        agent(
+            &s.app,
+            "zorch",
+            &["--structured", &plan, "--structured-if", PASS],
+        ),
+        agent(
+            &s.app,
+            "w1",
+            &[
+                "--write",
+                "a.txt=right",
+                // Only the first prompt (the subtask itself) leaves a stray file behind.
+                "--write-if",
+                "Write a.txt::stray.txt=oops",
+                "--remove-if",
+                "Revert your changes::stray.txt",
+            ],
+        ),
+    ];
+    let mut runner = Runner::new(
+        config(&s),
+        agents,
+        Some(AgentId::new("zorch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let child = store.children(parent).unwrap()[0];
+    let log = kinds(&store, child);
+    assert_eq!(
+        store.task(child).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+    assert!(log.iter().any(|(k, _)| k == "ownership"), "{log:?}");
+    assert!(!s.repo.join("stray.txt").exists());
+    assert!(s.repo.join("a.txt").is_file());
 }

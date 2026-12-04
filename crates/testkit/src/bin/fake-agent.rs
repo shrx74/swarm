@@ -25,6 +25,10 @@
 //!                          match wins over `--structured` (repeatable)
 //!   --write-if <NEEDLE>::<PATH>=<TEXT>
 //!                          like `--write` when the prompt contains NEEDLE (repeatable)
+//!   --remove-if <NEEDLE>::<PATH>
+//!                          delete PATH when the prompt contains NEEDLE (repeatable)
+//!   --exit-code-if <NEEDLE>=<N>
+//!                          like `--exit-code` when the prompt contains NEEDLE (first wins)
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
 //!   --usage-json <JSON>    print JSON and exit when followed by `usage --json` (agy status)
 //!   --echo-prompt          use the prompt as the result text
@@ -84,6 +88,8 @@ fn main() -> ExitCode {
     let mut echo_prompt = false;
     let mut structured_if: Vec<(String, String)> = Vec::new();
     let mut write_if: Vec<(String, String, String)> = Vec::new();
+    let mut remove_if: Vec<(String, String)> = Vec::new();
+    let mut exit_code_if: Vec<(String, u8)> = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -97,6 +103,21 @@ fn main() -> ExitCode {
                 if let Some((needle, json)) = args.next().as_deref().and_then(|s| s.split_once('='))
                 {
                     structured_if.push((needle.to_owned(), json.to_owned()));
+                }
+            }
+            "--remove-if" => {
+                if let Some((needle, path)) =
+                    args.next().as_deref().and_then(|s| s.split_once("::"))
+                {
+                    remove_if.push((needle.to_owned(), path.to_owned()));
+                }
+            }
+            "--exit-code-if" => {
+                if let Some((needle, code)) =
+                    args.next().as_deref().and_then(|s| s.rsplit_once('='))
+                    && let Ok(code) = code.parse()
+                {
+                    exit_code_if.push((needle.to_owned(), code));
                 }
             }
             "--write-if" => {
@@ -172,6 +193,21 @@ fn main() -> ExitCode {
     for (needle, path, text) in &write_if {
         if prompt.contains(needle.as_str()) {
             writes.push((path.clone(), text.clone()));
+        }
+    }
+    if let Some((_, code)) = exit_code_if
+        .iter()
+        .find(|(needle, _)| prompt.contains(needle.as_str()))
+    {
+        exit_code = *code;
+    }
+    for (needle, path) in &remove_if {
+        if prompt.contains(needle.as_str()) {
+            let ok = std::fs::remove_file(path).is_ok();
+            emit(&format!(
+                "{{\"type\":\"file_remove\",\"path\":\"{}\",\"ok\":{ok}}}",
+                json_escape(path)
+            ));
         }
     }
     if let Some((_, json)) = structured_if

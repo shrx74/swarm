@@ -108,6 +108,22 @@ impl MergeQueue {
         worktrees: &Worktrees,
         cancel: CancellationToken,
     ) -> Result<MergeResult, MergeError> {
+        self.merge_checked(store, task, profile, worktrees, None, cancel)
+            .await
+    }
+
+    /// [`merge`](Self::merge), when the checks already passed on the branch at commit
+    /// `checked_head`: if the rebase leaves the branch at exactly that commit (the target has
+    /// not moved), the checks are not run a second time.
+    pub async fn merge_checked(
+        &self,
+        store: &mut Store,
+        task: TaskId,
+        profile: &ProjectProfile,
+        worktrees: &Worktrees,
+        checked_head: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<MergeResult, MergeError> {
         let _turn = self.gate.lock().await;
         let record = store.task(task)?.ok_or(StoreError::TaskNotFound(task))?;
         if record.state() != &TaskState::Reviewing {
@@ -141,41 +157,56 @@ impl MergeQueue {
                 Ok(sha) => sha,
                 Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
             };
-            match rebase_onto(&wt.path, &base).await {
-                Ok(RebaseOutcome::Rebased { head }) => log(
-                    store,
-                    "rebase",
-                    &format!(
-                        "{} rebased onto {} at {}",
-                        wt.branch,
-                        short(&base),
-                        short(&head)
-                    ),
-                )?,
+            let head = match rebase_onto(&wt.path, &base).await {
+                Ok(RebaseOutcome::Rebased { head }) => {
+                    log(
+                        store,
+                        "rebase",
+                        &format!(
+                            "{} rebased onto {} at {}",
+                            wt.branch,
+                            short(&base),
+                            short(&head)
+                        ),
+                    )?;
+                    head
+                }
                 Ok(RebaseOutcome::Conflict { paths }) => {
                     let reason = conflict_reason(&self.target, &paths);
                     return finish(store, task, &agent, held(&reason));
                 }
                 Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
-            }
-
-            let report = match run_checks(profile, &wt.path, cancel.clone()).await {
-                Ok(report) => report,
-                Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
             };
-            match report.status {
-                GateStatus::Passed => log(
+
+            if checked_head.is_some_and(|checked| checked == head) {
+                log(
                     store,
                     "checks",
-                    &format!("{} check(s) passed", report.checks.len()),
-                )?,
-                GateStatus::Cancelled => {
-                    return finish(store, task, &agent, failed("cancelled during checks"));
-                }
-                GateStatus::Failed => {
-                    let (reason, output) = check_failure(&report);
-                    store.set_task_output(task, &output)?;
-                    return finish(store, task, &agent, failed(&reason));
+                    &format!(
+                        "checks already passed at {} ({} has not moved)",
+                        short(&head),
+                        self.target
+                    ),
+                )?;
+            } else {
+                let report = match run_checks(profile, &wt.path, cancel.clone()).await {
+                    Ok(report) => report,
+                    Err(err) => return finish(store, task, &agent, failed(&err.to_string())),
+                };
+                match report.status {
+                    GateStatus::Passed => log(
+                        store,
+                        "checks",
+                        &format!("{} check(s) passed", report.checks.len()),
+                    )?,
+                    GateStatus::Cancelled => {
+                        return finish(store, task, &agent, failed("cancelled during checks"));
+                    }
+                    GateStatus::Failed => {
+                        let (reason, output) = check_failure(&report);
+                        store.set_task_output(task, &output)?;
+                        return finish(store, task, &agent, failed(&reason));
+                    }
                 }
             }
 

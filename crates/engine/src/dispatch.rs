@@ -75,6 +75,9 @@ pub struct Job {
     /// Path globs the task may change. Empty means any path except `.git` and lock files
     /// (simple tasks, which have no plan).
     pub owns: Vec<String>,
+    /// A run that fails (error exit, timeout) is held, not failed, with a `run_failed` event,
+    /// so the caller can send it back to the agent. Off for one-shot dispatch.
+    pub hold_failed_run: bool,
 }
 
 /// Dispatch the oldest queued task to `agent`. `Ok(None)` when the inbox is empty.
@@ -101,6 +104,7 @@ pub async fn dispatch_one(
         task: queued.id,
         prompt: queued.prompt.clone(),
         owns: owns.to_vec(),
+        hold_failed_run: false,
     };
     dispatch_task(store, agent, worktrees, repo, &job, timeout, cancel).await
 }
@@ -155,6 +159,7 @@ pub async fn dispatch_task(
             resume: None,
             owns,
             timeout,
+            hold_failed_run: job.hold_failed_run,
         },
         cancel,
     )
@@ -224,6 +229,7 @@ pub async fn retry_task(
             resume: run.session_id.clone(),
             owns: &job.owns,
             timeout,
+            hold_failed_run: true,
         },
         cancel,
     )
@@ -235,6 +241,7 @@ struct RunPlan<'a> {
     resume: Option<swarm_core::SessionId>,
     owns: &'a [String],
     timeout: Duration,
+    hold_failed_run: bool,
 }
 
 /// Lock the worktree, run the agent there, record what it said as it says it, unlock, then
@@ -349,7 +356,20 @@ async fn run_in_worktree(
     if !matches!(summary.status, RunStatus::Success) {
         let output = cancel::failure_output(&events, summary.final_text.as_deref());
         store.set_task_output(id, &output)?;
-        let state = task_state(&summary.status);
+        let retryable = matches!(
+            summary.status,
+            RunStatus::Failed { .. } | RunStatus::TimedOut
+        );
+        let state = if plan.hold_failed_run && retryable {
+            let reason = clip(&format!(
+                "run failed: {}",
+                finish_message(&summary.status, None)
+            ));
+            store.add_event("run_failed", Some(id), Some(agent.id), &reason)?;
+            TaskState::Held { reason }
+        } else {
+            task_state(&summary.status)
+        };
         store.transition_task(id, state.clone())?;
         return Ok(Some(Dispatched {
             task: id,
