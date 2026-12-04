@@ -1,0 +1,241 @@
+# Project Swarm — User Guide
+
+Project Swarm turns several AI coding CLI subscriptions into one local team. You submit tasks to an inbox; one **orchestrator** agent triages them and breaks multi-part work into subtasks, **worker** agents run in parallel inside isolated `git` worktrees, a lock manager stops two runs touching the same files or resources, and every finished branch is verified (project checks and, for planned subtasks, an orchestrator review) before a serial merge queue rebases and fast-forwards it into `main`.
+
+This guide covers using Swarm on Windows with a Rojo game repository and any mix of Claude Code, Codex CLI, Cursor Agent, and Antigravity CLI (`agy`).
+
+## 1. Build and run
+
+Build both binaries from the repository root:
+
+```powershell
+cargo build --release
+```
+
+This produces two executables:
+
+- `target\release\swarm.exe` — the desktop app (`egui`).
+- `target\release\swarm-cli.exe` — the headless CLI.
+
+Both share the same SQLite database and profile folders, stored in `%LOCALAPPDATA%\Project Swarm` by default. You can override that location with `SWARM_HOME` or `--data-dir <PATH>` (accepted by both `swarm` and `swarm-cli`). Do not put the data folder under `%TEMP%`.
+
+```powershell
+.\target\release\swarm.exe
+.\target\release\swarm-cli.exe --help
+```
+
+Everything you can run from the desktop app has a CLI equivalent, and interactive agent login is currently done through `swarm-cli`.
+
+## 2. Add agents and log them in
+
+Each agent is one subscription login for one provider CLI. Swarm creates a separate profile folder at `<data>\profiles\<agent-id>\` and points the CLI at it (`CLAUDE_CONFIG_DIR` for Claude, `CODEX_HOME` for Codex, `USERPROFILE` + `HOME` + `APPDATA` for Cursor). Swarm never stores or reads tokens itself — each CLI keeps its own credentials inside that folder.
+
+Supported provider names: `claude` (or `claude-code`), `codex`, `cursor` (or `cursor-agent`), and `antigravity` (or `agy`).
+
+Add agents from the CLI (or from the **Agents** panel in the desktop app):
+
+```powershell
+swarm-cli agent add claude claude-1
+swarm-cli agent add codex codex-1 --cap 1
+swarm-cli agent add cursor cursor-1 --name "Cursor worker"
+swarm-cli agent add antigravity agy-1
+```
+
+Optional flags on `agent add`: `--name <NAME>`, `--cap <1-16>` (parallel runs on this login, default `1`; the app slider offers `1-8`), `--model <MODEL>`, and `--orchestrator`.
+
+Log each agent in from an interactive terminal (press `Ctrl+]` to abort):
+
+```powershell
+swarm-cli agent login claude-1
+swarm-cli agent login codex-1
+swarm-cli agent login cursor-1
+swarm-cli agent login agy-1
+```
+
+Useful options and checks:
+
+```powershell
+swarm-cli agent login claude-1 --force --timeout-mins 15
+swarm-cli agent status
+swarm-cli agent list
+swarm-cli agent usage
+swarm-cli agent remove codex-1 --yes
+```
+
+Pass `--keep-profile` to `agent remove` if you want to keep the profile folder and its login on disk.
+
+**Antigravity (`agy`) note:** on Windows, `agy` stores its credentials in Windows Credential Manager (`gemini:antigravity`), not in a folder. That means only one Antigravity account is supported per Windows user, and Swarm refuses to add a second `agy` agent. `agy` also has no login subcommand: `swarm-cli agent login agy-1` launches `agy` interactively — sign in, then exit it.
+
+## 3. Pick the orchestrator
+
+The first `claude` agent you add becomes the orchestrator automatically when none is set. You can choose a different agent when adding it:
+
+```powershell
+swarm-cli agent add codex codex-1 --orchestrator
+```
+
+To switch the orchestrator later, open the desktop app (`swarm`) and click **Make orchestrator** on the agent you want in the **Agents** panel (there is no `swarm-cli` subcommand to switch it after creation yet).
+
+If no logged-in orchestrator is set when you run, every task is treated as simple and any `!plan` task fails.
+
+## 4. Submit tasks
+
+Queue tasks one after another; submission writes to the database and returns immediately without starting an agent.
+
+```powershell
+swarm-cli task submit fix the shop buy button alignment
+swarm-cli task submit "!quick" rename CoinLabel to GoldLabel in src/client/Hud.luau
+swarm-cli task submit "!plan" add a daily reward system with server validation and client UI
+```
+
+To read a longer prompt from stdin:
+
+```powershell
+Get-Content prompt.txt -Raw | swarm-cli task submit --stdin
+```
+
+In the desktop app, type into the **Task** box at the top of the board: `Enter` submits, `Shift+Enter` inserts a new line.
+
+### How triage works
+
+- **Plain text:** the orchestrator makes one short classification call (`simple` or `multi`).
+- **`!quick` prefix:** skips triage and runs as `simple`.
+- **`!plan` prefix:** skips triage and runs as `multi`.
+
+A **simple** task goes straight to one free agent with no plan and no AI review; project checks and the simple-task safety net still run before merge. A **multi** task is planned by the orchestrator into child subtasks — each with owned file globs, dependencies, resources and acceptance criteria — which then run in parallel whenever their dependencies are merged and their locks do not overlap.
+
+## 5. Run the inbox
+
+Before running on a Rojo game repo, install `selene`, `stylua`, and `rojo` on `PATH` and add `.swarm-check.rbxl` to your game repo's `.gitignore` (see [docs/roblox.md](roblox.md)). Make sure your main checkout is on `main` with no tracked changes, and keep `rojo serve` running only in the main checkout.
+
+### From the CLI
+
+```powershell
+swarm-cli run --repo C:\path\to\my-game --profile profiles\roblox.toml
+```
+
+Other flags on `swarm-cli run`:
+
+- `--target <BRANCH>` — branch to merge into (default `main`).
+- `--worktree-root <PATH>` — folder for task worktrees (default `C:\swarm-wt`).
+- `--timeout-mins <N>` — per-worker run deadline (default `30`).
+- `--orchestrator-timeout-mins <N>` — per-orchestrator question deadline (default `10`).
+
+Without `--profile`, Swarm merges without running project checks. `swarm-cli run` exits when nothing is queued, running, or waiting to merge; `Ctrl+C` cancels all active runs and kills their process trees.
+
+(For manual single-task dispatch without triage or auto-merge, `swarm-cli task run <agent> --repo <PATH>` dispatches the oldest queued task to that agent.)
+
+### From the desktop app
+
+Fill in the **Run** bar at the top of the window (`repo`, `target`, optional `profile`, optional `worktrees`) and click **Start**. Click **Stop** to cancel. Note that the runner stops once the inbox is empty, so tasks submitted afterwards wait until you click **Start** again.
+
+### Task states
+
+Every task moves through six states:
+
+| State | Meaning |
+|---|---|
+| `queued` | Waiting in the inbox (or waiting for dependencies / a free agent / locks). |
+| `running` | An agent is working in its worktree, or a planned parent task has subtasks in flight. |
+| `reviewing` | Worker finished and Swarm committed its changes; waiting on checks, orchestrator review, or the merge queue. |
+| `merged` | Rebased onto `target`, checks passed, fast-forwarded into `target`, worktree and branch removed. |
+| `held` | Paused for human review or intervention; worktree and branch are kept. |
+| `failed` | Stopped because of an error, timeout, cancellation, or failed merge-queue checks; worktree is kept if created. |
+
+### Event log kinds
+
+Every decision and side effect is recorded in the event log:
+
+- `triage` — task classified as `simple` or `multi` (by override or orchestrator).
+- `plan` — orchestrator created subtasks for a `multi` task, or closed the parent once all subtasks merged.
+- `wait` — a ready task or retry is waiting (lock held, no free agent, or rate-limited agent/orchestrator).
+- `dispatch` — task started on an agent.
+- `worktree` — worktree created (shows branch and path) or removed after merge.
+- `lock` / `unlock` — `git worktree lock` acquired before a run and released after.
+- `text`, `tool`, `warning`, `error` — live agent output, tool calls, stderr/warnings, and errors.
+- `usage` — token counts and estimated cost recorded from the run's final event.
+- `finished` — agent process ended (success, failed, timed out, cancelled, or rate limited).
+- `diff` — number of changed paths in the worktree after a run.
+- `ownership` — stray files detected outside `owns` (or `.git` / lock files); task held.
+- `commit` — Swarm committed the worktree changes onto the task branch.
+- `review` — verification verdict (project checks and, for subtasks, orchestrator review): approved or rejected for retry.
+- `retry` — rejected task sent back to the same agent, resuming its session when recorded.
+- `safety` — simple-task safety net held the task.
+- `hold` — task moved to `held` (retries exhausted, rebase conflict, dirty main checkout, or a failed/held subtask).
+- `merge` — merge queue started, retried after `target` moved, or finished fast-forwarding.
+- `rebase` — task branch rebased onto the latest `target`.
+- `checks` — project checks passed in the merge queue.
+- `branch` — task branch deleted after merge.
+- `rate_limit` / `requeue` — agent hit a usage limit; attempt discarded and task returned to `queued`.
+- `cancel` — task cancelled before starting or running process tree killed.
+- `conflict_warning` / `conflict_cleared` — merge-preview conflict found or cleared by `task conflicts`.
+
+## 6. When a task is held or failed
+
+Check the reason and saved failure output with:
+
+```powershell
+swarm-cli task list --json
+```
+
+Common reasons:
+
+- **Stray files (`ownership`):** the agent edited a path outside its subtask's `owns` globs, or touched `.git` or a lock file (`Cargo.lock`, `package-lock.json`, etc.).
+- **Safety net (`safety`):** a simple task changed a file owned by another running task, or changed more than 20 files and either no orchestrator was free or the orchestrator rejected the diff.
+- **Retries used up (`hold`):** project checks or orchestrator review still failed after 2 retries.
+- **Conflicts or dirty main checkout (`hold`):** rebasing onto `main` conflicted, the main checkout was on the wrong branch or had tracked changes, or `main` kept moving past 3 rebases.
+- **Checks failed (`failed`):** project checks failed during the merge queue; the tail of the check output is saved in `last_output`.
+- **Worker error / timeout / cancel (`failed`):** the agent exited non-zero, hit `--timeout-mins`, or was cancelled.
+
+### What you can do today
+
+- Cancel a `queued` or `running` task:
+  ```powershell
+  swarm-cli task cancel t7
+  ```
+- Merge a task that is in `reviewing` (for example after `swarm-cli task run`):
+  ```powershell
+  swarm-cli task merge t7 --repo C:\path\to\my-game --profile profiles\roblox.toml
+  ```
+- Inspect or finish a `held` or `failed` task by hand: there is no CLI or UI command yet to unhold, re-queue, or discard a held/failed task (`task merge` only accepts `reviewing`). Open its worktree under `C:\swarm-wt\<task-id>` (check the `worktree` event for the exact path and branch), inspect with `git status` / `git diff`, fix or merge manually if you want the changes, then clean up with `git worktree remove` and `git branch -D`.
+
+## 7. Watching progress
+
+### From the CLI
+
+```powershell
+swarm-cli watch
+swarm-cli watch --interval-ms 500
+swarm-cli watch --once
+```
+
+`watch` shows agents (load, tokens, estimated cost), tasks grouped by state, and recent events.
+
+To preview merge conflicts between active task branches and `main` (and between active branches) without touching any checkout (requires Git 2.38+):
+
+```powershell
+swarm-cli task conflicts --repo C:\path\to\my-game --target main
+```
+
+Pass `--json` for machine-readable output.
+
+### From the desktop app
+
+- **Board:** six columns by state (`queued`, `running`, `reviewing`, `held`, `failed`, `merged`). Click a card to open the **Task** detail panel and load its diff.
+- **Diff panel:** shows the unified diff of the selected task's branch against the merge target (capped at 2 MB). Click **Diff** on a card or **Refresh** in the panel to reload.
+- **Output panel:** per-agent live stream (`text`, `tool`, `warning`, `error`, `rate_limit`), with one tab per agent.
+- **Event log:** newest-first log with filters by event kind and by the selected task.
+
+## 8. Limits and gotchas
+
+- **Per-account concurrency cap:** default is `1`. Running two tasks at once on the same subscription login shares one usage limit and hits rate limits sooner.
+- **Rate limits:** if a worker hits its provider's usage limit, Swarm marks the agent `RateLimited` (using the provider's reset time, or exponential backoff from 1 minute up to 1 hour), discards the attempt's worktree and branch, and re-queues the task for another agent. If the orchestrator hits its limit, triage, planning, and review wait.
+- **Antigravity headless mode:** `agy` denies shell commands in headless mode. Swarm instructs `agy` workers not to run commands and runs the project checks itself.
+- **Codex sandbox:** Codex runs with `workspace-write`, which cannot write to the main repo's `.git/worktrees/` index, so Codex workers cannot run `git add` or `git commit`. Swarm makes the commit itself.
+- **Windows worktrees and antivirus:** worktrees live on a short path (`C:\swarm-wt\<task-id>`). **Never create junctions or symlinks to shared folders between worktrees** — removing a worktree on Windows can follow a junction and delete files in the main repo. Antivirus and search indexers can briefly lock files during cleanup; Swarm retries deletes with backoff and logs any failure.
+- **Known current rough edges:**
+  - The app's runner stops when the inbox drains (re-click **Start** for later tasks).
+  - Clicking **Check** on an agent's login in the app can block other app commands for up to 60 seconds.
+  - Conflict previews (`task conflicts`) are one-shot today rather than running periodically in the background.
+  - Simple tasks with a profile run project checks twice (once during verification, once in the merge queue), and worker process failures are not automatically retried yet.
+  - Per-task Rojo preview ports are implemented in the engine but not wired into CLI/app commands yet.
