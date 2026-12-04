@@ -74,7 +74,13 @@ The first `claude` agent you add becomes the orchestrator automatically when non
 swarm-cli agent add codex codex-1 --orchestrator
 ```
 
-To switch the orchestrator later, open the desktop app (`swarm`) and click **Make orchestrator** on the agent you want in the **Agents** panel (there is no `swarm-cli` subcommand to switch it after creation yet).
+To switch the orchestrator later, click **Make orchestrator** on the agent in the app's **Agents** panel, or:
+
+```powershell
+swarm-cli agent orchestrator codex-1
+```
+
+`swarm-cli agent orchestrator --none` clears the role.
 
 If no logged-in orchestrator is set when you run, every task is treated as simple and any `!plan` task fails.
 
