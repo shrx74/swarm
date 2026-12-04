@@ -53,11 +53,14 @@ Legend: [x] done · [ ] open
 - [x] M3.3 Per-account concurrency cap (default 1): `pick` also gives work to a `Busy` agent
   still under its cap. One agent = one profile = one login, so the agent's cap is the account's.
 - [x] M3.4 Record usage/cost per run (`run_usage` table, `swarm-cli agent usage`)
-- [ ] M3.4b Prefer the agent with the most headroom in `pick` (uses M3.4 totals / `agy usage`)
+- [x] M3.4b Prefer the agent with the most headroom in `pick` (`AgentSlot.headroom`, permille;
+  known beats unknown; tie-break after running count)
+- [ ] M3.4c Fill in headroom: `agy usage --json` quota, and an estimate from M3.4 totals for the
+  others (today every agent's headroom is unknown, so the tie-break never fires)
 - [x] M3.5 Rate-limit detection → `RateLimited(until)` → re-queue on another agent (attempt is
   discarded; resuming it on the same agent after reset is M6.5 / M4.6)
 - [x] M3.6 `swarm-cli watch`: live board of all tasks and agents (`--once` for plain output)
-- [ ] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
+- [x] M3.7 End-to-end test: several tasks on several fake agents at once, no overlap
 
 ## M4 — Orchestrator
 - [ ] M4.1 Pick the orchestrator agent (setting, default a Claude). Done: first Claude becomes it,
@@ -69,10 +72,13 @@ Legend: [x] done · [ ] open
   required and `additionalProperties: false`; optional fields may need `null` unions).
 - [ ] M4.4 Dependencies: shared contract subtask first, others wait for its merge
 - [x] M4.5 Review step for planned tasks: diff vs acceptance list
-- [ ] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
+- [x] M4.5b Wire the review into the run loop: planned subtasks are reviewed before they merge
 - [ ] M5.2b Login check off the engine thread (today it blocks other app commands up to 60 s)
 - [ ] M6.3b Start/stop `rojo serve` for a task's preview port from the CLI and the app
-- [ ] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
+- [x] M4.6 Retry loop that resumes the worker's session with the failure output; cap, then escalate
+- [ ] M4.6b Retry a worker run that itself failed (non-zero exit, timeout) and checks that fail
+  only after the merge-queue rebase (today both end `failed`); skip the second check run when
+  `main` did not move since verification (simple tasks with checks run them twice today)
 - [x] M4.9 agy adapter runs with `--mode accept-edits` (default mode denies even reads) and the
   agy worker prompt forbids shell commands: a denied command ends the turn
 - [ ] M4.3c Read-only planning: run orchestrator questions where they cannot edit the game
@@ -86,7 +92,10 @@ Legend: [x] done · [ ] open
 - [x] M5.1 App shell, engine runs off the UI thread (`engine::service` + channels)
 - [x] M5.2 Agents panel: add, log in, status, usage, choose orchestrator
 - [x] M5.3 Task input + board
-- [ ] M5.4 Live output per agent
+- [x] M5.4 Live output per agent (run bar: start/stop the runner; output panel per agent; agent
+  events are written as they arrive)
+- [ ] M5.4b Keep the runner alive while the app is open: it stops when the inbox is empty, so
+  tasks typed after that wait for the next Start
 - [ ] M5.5 Diff viewer
 - [x] M5.6 Event log (every dispatch, lock, merge, retry)
 

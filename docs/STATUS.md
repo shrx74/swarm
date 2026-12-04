@@ -89,7 +89,19 @@ _Last updated: 2026-12-04_
   Fixed on the way: IMMEDIATE write transactions (two writers got "database is locked") and
   serialised worktree create/remove (git's `.git/config` lock).
 - **M4.5** `engine::review`: typed pass/fail review of a diff against the acceptance list,
-  re-asked once. Not yet called by the run loop (M4.5b).
+  re-asked once.
+- **M4.5b + M4.6** The run loop verifies every finished run before merge: project checks in the
+  task's worktree, then (planned subtasks) the orchestrator's review of `git diff main...branch`.
+  A rejected run goes back to the same agent, resuming its session with the check output or the
+  review reasons (`max_retries`, default 2; counted from `retry` events, so a restart keeps the
+  count), then the task is held. A task keeps its locks until it merges, fails, is held or
+  re-queued. Agent output is written to the event log as it arrives.
+- **M3.4b** `pick` breaks ties by usage headroom (known beats unknown). No provider fills it in
+  yet (M3.4c).
+- **M3.7** `crates/engine/tests/parallel.rs`: several tasks on several fake agents, cap 2 on one
+  agent, overlapping globs and `studio` serialised, rate-limit failover, cancel stops all runs.
+- **M5.4** App run bar (start/stop the runner on its own thread) and a live output panel per
+  agent.
 - **M5.2** Agents panel: add / remove / make orchestrator / check login from the app (login
   itself still `swarm-cli agent login <id>`).
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.
