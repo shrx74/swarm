@@ -1802,7 +1802,8 @@ async fn verify(job: VerifyJob) -> Verified {
                 "bug mode requires at least one changed test file under configured test folders ({task_type})"
             ));
         }
-        let proof = match verify_bug_proof(&cfg, &worktree, &test_files, cancel.clone()).await {
+        let proof = match verify_bug_proof(&cfg, task, &worktree, &test_files, cancel.clone()).await
+        {
             Ok(proof) => proof,
             Err(err) => return Verified::Error(err),
         };
@@ -1998,6 +1999,7 @@ struct BugProof {
 
 async fn verify_bug_proof(
     cfg: &RunnerConfig,
+    task: TaskId,
     task_worktree: &std::path::Path,
     test_files: &[String],
     cancel: CancellationToken,
@@ -2007,12 +2009,36 @@ async fn verify_bug_proof(
         .create_detached(&cfg.repo, &cfg.target)
         .await
         .map_err(|e| format!("bug proof checkout: {e}"))?;
+    // Whatever happens inside, the scratch base checkout is removed, and a failed removal is
+    // reported in the event log rather than swallowed.
+    let proof = bug_proof_in(cfg, &detached.path, task_worktree, test_files, cancel).await;
+    if let Err(err) = manager.remove_detached(&detached).await {
+        let _ = log_verify_step(
+            &cfg.db,
+            task,
+            "bug-proof",
+            &format!(
+                "could not remove scratch checkout {}: {err}",
+                detached.path.display()
+            ),
+        );
+    }
+    proof
+}
+
+async fn bug_proof_in(
+    cfg: &RunnerConfig,
+    base: &std::path::Path,
+    task_worktree: &std::path::Path,
+    test_files: &[String],
+    cancel: CancellationToken,
+) -> Result<BugProof, String> {
     for rel in test_files {
         let src = task_worktree.join(rel);
         if !src.is_file() {
             continue;
         }
-        let dst = detached.path.join(rel);
+        let dst = base.join(rel);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("bug proof create dir {parent:?}: {e}"))?;
@@ -2020,7 +2046,7 @@ async fn verify_bug_proof(
         std::fs::copy(&src, &dst).map_err(|e| format!("bug proof copy {rel}: {e}"))?;
     }
 
-    let base_report = run_test_files(&cfg.profile, &detached.path, test_files, cancel.clone())
+    let base_report = run_test_files(&cfg.profile, base, test_files, cancel.clone())
         .await
         .map_err(|e| format!("bug proof base tests: {e}"))?;
     let base_failed = base_report.status == GateStatus::Failed;
@@ -2038,11 +2064,13 @@ async fn verify_bug_proof(
                 .iter()
                 .map(|line| line.text.as_str())
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join(
+                    "
+",
+                )
         })
         .unwrap_or_default();
 
-    let _ = manager.remove_detached(&detached).await;
     Ok(BugProof {
         base_failed,
         task_passed,
