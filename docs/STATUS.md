@@ -96,8 +96,9 @@ _Last updated: 2026-12-04_
   review reasons (`max_retries`, default 2; counted from `retry` events, so a restart keeps the
   count), then the task is held. A task keeps its locks until it merges, fails, is held or
   re-queued. Agent output is written to the event log as it arrives.
-- **M3.4b** `pick` breaks ties by usage headroom (known beats unknown). No provider fills it in
-  yet (M3.4c).
+- **M3.4b** `pick` breaks ties by usage headroom (known beats unknown).
+- **M3.4c** The provider driver can read Antigravity's quota from `agy usage --json`.
+  Scheduler integration is pending.
 - **M3.7** `crates/engine/tests/parallel.rs`: several tasks on several fake agents, cap 2 on one
   agent, overlapping globs and `studio` serialised, rate-limit failover, cancel stops all runs.
 - **M5.4** App run bar (start/stop the runner on its own thread) and a live output panel per

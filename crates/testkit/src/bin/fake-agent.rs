@@ -26,6 +26,7 @@
 //!   --write-if <NEEDLE>::<PATH>=<TEXT>
 //!                          like `--write` when the prompt contains NEEDLE (repeatable)
 //!   --login-status         print whether `$FAKE_AGENT_HOME/logged-in` exists, then exit
+//!   --usage-json <JSON>    print JSON and exit when followed by `usage --json` (agy status)
 //!   --echo-prompt          use the prompt as the result text
 //!   --crash                exit with code 3 right after the session/text events, no result
 //!   --login                create `$FAKE_AGENT_HOME/logged-in`, then exit
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
     let mut session: Option<String> = None;
     let mut say: Vec<String> = Vec::new();
     let mut usage: Option<String> = None;
+    let mut usage_json: Option<String> = None;
     let mut structured: Option<String> = None;
     let mut crash = false;
     let mut echo_prompt = false;
@@ -123,6 +125,15 @@ fn main() -> ExitCode {
                     .unwrap_or_else(|| "<unreadable>".into()),
             ),
             "--usage" => usage = args.next(),
+            "--usage-json" => usage_json = args.next(),
+            "usage" => {
+                if let Some(json) = &usage_json
+                    && args.next().as_deref() == Some("--json")
+                {
+                    emit(json);
+                    return ExitCode::SUCCESS;
+                }
+            }
             "--structured" => structured = args.next(),
             "--crash" => crash = true,
             "--echo-prompt" => echo_prompt = true,

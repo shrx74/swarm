@@ -361,3 +361,65 @@ fn login_is_machine_wide() {
         LoginIsolation::MachineWide
     );
 }
+
+fn usage_status(status: &str, groups: serde_json::Value) -> OutputLine {
+    let response = serde_json::json!({
+        "status": status,
+        "response": "Gemini Models\tWeekly Limit Remaining\n",
+        "command": {"data": {"groups": groups}}
+    });
+    line(Stream::Stdout, &response.to_string())
+}
+
+#[test]
+fn headroom_uses_the_tightest_bucket_across_all_groups() {
+    let output = usage_status(
+        "SUCCESS",
+        serde_json::json!([
+            {"name": "Gemini Pro Models", "buckets": [
+                {"id": "pro-weekly", "window": "weekly", "remaining_fraction": 0.95},
+                {"id": "pro-5h", "window": "5h", "remaining_fraction": 0.72}
+            ]},
+            {"name": "Gemini Flash Models", "buckets": [
+                {"id": "flash-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                {"id": "flash-5h", "window": "5h", "remaining_fraction": 0.4169}
+            ]}
+        ]),
+    );
+    let lines = [line(Stream::Stdout, "agy startup notice"), output];
+    assert_eq!(AntigravityProvider::default().headroom(&lines), Some(416));
+}
+
+#[test]
+fn headroom_clamps_out_of_range_fractions() {
+    let provider = AntigravityProvider::default();
+    for (fraction, expected) in [(1.1, 1000), (-0.1, 0)] {
+        let output = usage_status(
+            "SUCCESS",
+            serde_json::json!([{"buckets": [{"remaining_fraction": fraction}]}]),
+        );
+        assert_eq!(provider.headroom(&[output]), Some(expected));
+    }
+}
+
+#[test]
+fn headroom_is_unknown_for_missing_or_invalid_quota() {
+    let provider = AntigravityProvider::default();
+    for groups in [
+        serde_json::json!([{"buckets": [
+            {"window": "weekly", "remaining_fraction": 0.75},
+            {"window": "5h"}
+        ]}]),
+        serde_json::json!([{"buckets": [{"remaining_fraction": "0.5"}]}]),
+        serde_json::json!([]),
+        serde_json::json!([{"buckets": []}]),
+    ] {
+        assert_eq!(provider.headroom(&[usage_status("SUCCESS", groups)]), None);
+    }
+    let failed = usage_status(
+        "ERROR",
+        serde_json::json!([{"buckets": [{"remaining_fraction": 0.5}]}]),
+    );
+    assert_eq!(provider.headroom(&[failed]), None);
+    assert_eq!(provider.headroom(&[line(Stream::Stdout, "garbage")]), None);
+}
