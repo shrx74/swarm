@@ -869,6 +869,8 @@ dependencies = [
  "crossterm",
  "serde_json",
  "swarm-core",
+ "swarm-engine",
+ "swarm-git",
  "swarm-platform",
  "swarm-providers",
  "swarm-store",
@@ -896,11 +898,23 @@ dependencies = [
  "swarm-platform",
  "swarm-providers",
  "swarm-store",
+ "swarm-testkit",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
 name = "swarm-git"
 version = "0.1.0"
+dependencies = [
+ "dunce",
+ "swarm-core",
+ "swarm-platform",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "swarm-locks"

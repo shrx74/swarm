@@ -268,7 +268,10 @@ mod tests {
                 .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            crate::migrate::latest_version()
+        );
         assert!(
             store
                 .agent(&AgentId::new("claude-1").unwrap())

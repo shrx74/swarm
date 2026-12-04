@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
-use swarm_cli::{Cli, agent};
+use swarm_cli::{Cli, agent, task};
 use swarm_core::{AgentId, ProviderKind};
 use swarm_platform::process::EndReason;
 use swarm_platform::profiles::AppDirs;
@@ -36,6 +36,42 @@ enum Command {
     /// Manage agents (one provider CLI account each).
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// The task inbox.
+    #[command(subcommand)]
+    Task(TaskCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskCommand {
+    /// Queue a task and return immediately. Does not start an agent.
+    Submit {
+        /// The task. Several words are joined. Omit with --stdin to read stdin.
+        #[arg(required_unless_present = "stdin", num_args = 1..)]
+        prompt: Vec<String>,
+        /// Read the task text from stdin.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// List tasks, oldest first.
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dispatch the oldest queued task to one logged-in agent.
+    Run {
+        /// Agent id.
+        agent: AgentId,
+        /// Game repo to branch the worktree from.
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// Folder for worktrees (default: C:\\swarm-wt, or /tmp/swarm-wt).
+        #[arg(long, value_name = "PATH")]
+        worktree_root: Option<PathBuf>,
+        /// Give up on the agent after this many minutes.
+        #[arg(long, default_value_t = 30)]
+        timeout_mins: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -122,48 +158,92 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
         .enable_all()
         .build()?;
     let mut out = std::io::stdout();
-    let Command::Agent(command) = args.command;
-    match command {
-        AgentCommand::Add {
-            provider,
-            id,
-            name,
-            cap,
-            model,
-            orchestrator,
-        } => {
-            let opts = agent::AddOptions {
-                id,
+    match args.command {
+        Command::Task(command) => {
+            return runtime.block_on(task_command(&mut cli, command, &mut out));
+        }
+        Command::Agent(command) => match command {
+            AgentCommand::Add {
                 provider,
+                id,
                 name,
-                concurrency_cap: cap,
+                cap,
                 model,
                 orchestrator,
-            };
-            agent::add(&mut cli, opts, &mut out)?;
-        }
-        AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
-        AgentCommand::Status { id, json } => {
-            runtime.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
-        }
-        AgentCommand::Remove {
-            id,
-            keep_profile,
-            yes,
-        } => {
-            if !yes && !keep_profile && !confirm_remove(&cli, &id)? {
-                writeln!(out, "Nothing removed.")?;
-                return Ok(ExitCode::FAILURE);
+            } => {
+                let opts = agent::AddOptions {
+                    id,
+                    provider,
+                    name,
+                    concurrency_cap: cap,
+                    model,
+                    orchestrator,
+                };
+                agent::add(&mut cli, opts, &mut out)?;
             }
-            agent::remove(&cli, &id, keep_profile, &mut out)?;
+            AgentCommand::List { json } => agent::list(&cli, json, &mut out)?,
+            AgentCommand::Status { id, json } => {
+                runtime.block_on(agent::status(&cli, id.as_ref(), json, &mut out))?;
+            }
+            AgentCommand::Remove {
+                id,
+                keep_profile,
+                yes,
+            } => {
+                if !yes && !keep_profile && !confirm_remove(&cli, &id)? {
+                    writeln!(out, "Nothing removed.")?;
+                    return Ok(ExitCode::FAILURE);
+                }
+                agent::remove(&cli, &id, keep_profile, &mut out)?;
+            }
+            AgentCommand::Login {
+                id,
+                force,
+                timeout_mins,
+            } => {
+                let timeout = Duration::from_secs(timeout_mins.max(1).saturating_mul(60));
+                return runtime.block_on(login_command(&cli, &id, force, timeout));
+            }
+        },
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn task_command(
+    cli: &mut Cli,
+    command: TaskCommand,
+    out: &mut std::io::Stdout,
+) -> anyhow::Result<ExitCode> {
+    match command {
+        TaskCommand::Submit { prompt, stdin } => {
+            let text = if stdin {
+                if !prompt.is_empty() {
+                    bail!("pass the task as arguments or --stdin, not both");
+                }
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                buf
+            } else {
+                prompt.join(" ")
+            };
+            task::submit(cli, &text, out)?;
         }
-        AgentCommand::Login {
-            id,
-            force,
+        TaskCommand::List { json } => task::list(cli, json, out)?,
+        TaskCommand::Run {
+            agent,
+            repo,
+            worktree_root,
             timeout_mins,
         } => {
+            let repo =
+                std::path::absolute(&repo).with_context(|| format!("invalid repo {repo:?}"))?;
+            let root = match worktree_root {
+                Some(path) => std::path::absolute(&path)
+                    .with_context(|| format!("invalid worktree folder {path:?}"))?,
+                None => swarm_git::default_root(),
+            };
             let timeout = Duration::from_secs(timeout_mins.max(1).saturating_mul(60));
-            return runtime.block_on(login_command(&cli, &id, force, timeout));
+            task::run_one(cli, &agent, &repo, &root, timeout, out).await?;
         }
     }
     Ok(ExitCode::SUCCESS)

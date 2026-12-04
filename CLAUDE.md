@@ -78,7 +78,7 @@ Project Swarm/
   crates/
     core/          L0  ids, domain types (Agent, Task, Subtask, Plan, Lock), error types
     platform/      L1  process runner, profile dirs, atomic file writes, Windows job objects
-    git/           L1  worktree create/remove, branch, diff, merge, conflict detection
+    git/           L2  worktree create/remove, branch, diff, merge, conflict detection
     providers/     L2  one adapter per CLI (claude, codex, gemini, cursor) behind a trait
     locks/         L2  path-glob + resource lock manager
     store/         L2  SQLite persistence + migrations

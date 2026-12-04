@@ -10,11 +10,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+swarm-core.workspace = true
+swarm-git.workspace = true
+swarm-platform.workspace = true
+swarm-providers.workspace = true
+swarm-store.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
-swarm-core.workspace = true
-swarm-platform.workspace = true
-swarm-git.workspace = true
-swarm-providers.workspace = true
 swarm-locks.workspace = true
-swarm-store.workspace = true
+swarm-testkit.workspace = true

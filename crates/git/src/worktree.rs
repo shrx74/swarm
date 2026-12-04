@@ -1,0 +1,420 @@
+//! One git worktree per task, outside the repo, on a short path.
+//!
+//! Swarm creates the worktree, locks it while an agent runs, then unlocks it. Removal happens
+//! after merge and retries when Windows still has the folder open. A worktree path that is a
+//! symlink or junction is refused: deleting through one can follow it into the main repo.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use swarm_core::TaskId;
+use swarm_platform::process::{self, OutputLine, ProcessError, ProcessSpec, Stream};
+use tokio_util::sync::CancellationToken;
+
+/// Where worktrees are created when the caller does not choose a folder.
+///
+/// Short on purpose (`C:\swarm-wt` on Windows). Not inside the game repo, and not under the
+/// user temp folder.
+pub fn default_root() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\swarm-wt")
+    } else {
+        PathBuf::from("/tmp/swarm-wt")
+    }
+}
+
+/// A worktree Swarm created for one task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    /// The main repository.
+    pub repo: PathBuf,
+    /// The worktree folder (`<root>/t<id>`).
+    pub path: PathBuf,
+    /// Branch checked out there (`swarm/t<id>`).
+    pub branch: String,
+    /// Task it belongs to.
+    pub task: TaskId,
+}
+
+/// Creates, locks and removes worktrees under one root.
+#[derive(Debug, Clone)]
+pub struct Worktrees {
+    root: PathBuf,
+    remove_attempts: u32,
+    remove_wait: Duration,
+}
+
+impl Worktrees {
+    /// Worktrees under `root`. The folder is created on the first [`create`](Self::create).
+    /// `root` must be absolute.
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, GitError> {
+        let root = root.into();
+        if !root.is_absolute() {
+            return Err(GitError::NotAbsolute(root));
+        }
+        Ok(Self {
+            root,
+            remove_attempts: 8,
+            remove_wait: Duration::from_millis(100),
+        })
+    }
+
+    /// Fewer, shorter remove retries. Tests use this so a failure does not wait.
+    pub fn with_remove_retries(mut self, attempts: u32, wait: Duration) -> Self {
+        self.remove_attempts = attempts.max(1);
+        self.remove_wait = wait;
+        self
+    }
+
+    /// The folder worktrees are created in.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Branch name for `task`.
+    pub fn branch_name(task: TaskId) -> String {
+        format!("swarm/{task}")
+    }
+
+    /// Add a worktree for `task` at `<root>/<task>`, branched from `HEAD`.
+    ///
+    /// Sets `core.longpaths` on the repo first. Refuses a root that is inside the repo or a
+    /// repo that is inside the root, and refuses a path that already exists or is a link.
+    pub async fn create(&self, repo: &Path, task: TaskId) -> Result<Worktree, GitError> {
+        let repo = absolute_dir(repo)?;
+        std::fs::create_dir_all(&self.root).map_err(|source| GitError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        let root = dunce::canonicalize(&self.root).map_err(|source| GitError::Io {
+            path: self.root.clone(),
+            source,
+        })?;
+        if overlaps(&root, &repo) {
+            return Err(GitError::OverlapsRepo {
+                root,
+                repo: repo.clone(),
+            });
+        }
+        let path = root.join(task.to_string());
+        if path.exists() || path.symlink_metadata().is_ok() {
+            refuse_link(&path)?;
+            return Err(GitError::AlreadyExists(path));
+        }
+        let branch = Self::branch_name(task);
+        self.git(
+            &repo,
+            &["config".into(), "core.longpaths".into(), "true".into()],
+        )
+        .await?;
+        self.git(
+            &repo,
+            &[
+                "-c".into(),
+                "core.longpaths=true".into(),
+                "worktree".into(),
+                "add".into(),
+                "-b".into(),
+                branch.clone().into(),
+                path.clone().into(),
+                "HEAD".into(),
+            ],
+        )
+        .await?;
+        refuse_link(&path)?;
+        Ok(Worktree {
+            repo,
+            path,
+            branch,
+            task,
+        })
+    }
+
+    /// Whether `core.longpaths` is on for `repo`.
+    pub async fn longpaths_enabled(&self, repo: &Path) -> Result<bool, GitError> {
+        let value = self
+            .git(
+                repo,
+                &["config".into(), "--get".into(), "core.longpaths".into()],
+            )
+            .await?;
+        Ok(value.trim() == "true")
+    }
+
+    /// Lock `wt` so it is not pruned while an agent is using it.
+    pub async fn lock(&self, wt: &Worktree) -> Result<(), GitError> {
+        refuse_link(&wt.path)?;
+        self.git(
+            &wt.repo,
+            &[
+                "worktree".into(),
+                "lock".into(),
+                "--reason".into(),
+                "swarm".into(),
+                "--".into(),
+                wt.path.clone().into(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Unlock `wt`.
+    pub async fn unlock(&self, wt: &Worktree) -> Result<(), GitError> {
+        refuse_link(&wt.path)?;
+        self.git(
+            &wt.repo,
+            &[
+                "worktree".into(),
+                "unlock".into(),
+                "--".into(),
+                wt.path.clone().into(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Whether `wt` is locked, from `git worktree list --porcelain`.
+    pub async fn is_locked(&self, wt: &Worktree) -> Result<bool, GitError> {
+        let text = self
+            .git(
+                &wt.repo,
+                &["worktree".into(), "list".into(), "--porcelain".into()],
+            )
+            .await?;
+        Ok(porcelain_locked(&text, &wt.path))
+    }
+
+    /// Unlock if needed, then remove the worktree. Retries when the folder is still open.
+    /// A symlink or junction is never removed.
+    pub async fn remove(&self, wt: &Worktree) -> Result<(), GitError> {
+        refuse_link(&wt.path)?;
+        let attempts = self.remove_attempts.max(1);
+        let mut last = self.remove_once(wt).await;
+        for _ in 1..attempts {
+            if last.is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(self.remove_wait).await;
+            last = self.remove_once(wt).await;
+        }
+        last
+    }
+
+    async fn remove_once(&self, wt: &Worktree) -> Result<(), GitError> {
+        let _ = self
+            .git(
+                &wt.repo,
+                &[
+                    "worktree".into(),
+                    "unlock".into(),
+                    "--".into(),
+                    wt.path.clone().into(),
+                ],
+            )
+            .await;
+        self.git(
+            &wt.repo,
+            &[
+                "worktree".into(),
+                "remove".into(),
+                "--force".into(),
+                "--".into(),
+                wt.path.clone().into(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn git(&self, repo: &Path, args: &[OsString]) -> Result<String, GitError> {
+        let mut spec = ProcessSpec::new("git", Duration::from_secs(120))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(repo);
+        for arg in args {
+            spec = spec.arg(arg);
+        }
+        let shown = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (outcome, lines) = process::run_collect(spec, CancellationToken::new())
+            .await
+            .map_err(|source| GitError::Process {
+                command: shown.clone(),
+                source,
+            })?;
+        let stdout = collect(&lines, Stream::Stdout);
+        let stderr = collect(&lines, Stream::Stderr);
+        if !outcome.success() {
+            return Err(GitError::Command {
+                command: shown,
+                code: outcome.exit_code,
+                stdout,
+                stderr,
+            });
+        }
+        Ok(stdout)
+    }
+}
+
+/// Something went wrong talking to git, before any agent ran.
+#[derive(Debug, thiserror::Error)]
+pub enum GitError {
+    /// The path has to be absolute so the worktree does not depend on the current directory.
+    #[error("path {0:?} must be absolute")]
+    NotAbsolute(PathBuf),
+    /// The worktree root and the repo overlap, so a later delete could reach the repo.
+    #[error("worktree root {root:?} overlaps the repo {repo:?}")]
+    OverlapsRepo {
+        /// The worktree root.
+        root: PathBuf,
+        /// The repository.
+        repo: PathBuf,
+    },
+    /// A worktree folder is already there.
+    #[error("worktree {0:?} already exists")]
+    AlreadyExists(PathBuf),
+    /// The path is a symlink or junction. Swarm will not follow it.
+    #[error("refusing to touch {0:?}: it is a symlink or junction")]
+    RefusingLink(PathBuf),
+    /// `git` exited non-zero.
+    #[error("git {command} exited {code:?}\n{stderr}{stdout}")]
+    Command {
+        /// Arguments after `git -C <repo>`.
+        command: String,
+        /// Exit code, if the process produced one.
+        code: Option<i32>,
+        /// Standard output.
+        stdout: String,
+        /// Standard error.
+        stderr: String,
+    },
+    /// The process could not be started.
+    #[error("could not run git {command}: {source}")]
+    Process {
+        /// What we tried to run.
+        command: String,
+        /// Why it did not start.
+        #[source]
+        source: ProcessError,
+    },
+    /// A folder could not be created or inspected.
+    #[error("{path:?}: {source}")]
+    Io {
+        /// Path involved.
+        path: PathBuf,
+        /// Underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+fn absolute_dir(path: &Path) -> Result<PathBuf, GitError> {
+    if !path.is_absolute() {
+        return Err(GitError::NotAbsolute(path.to_path_buf()));
+    }
+    dunce::canonicalize(path).map_err(|source| GitError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    is_prefix(a, b) || is_prefix(b, a)
+}
+
+fn is_prefix(parent: &Path, child: &Path) -> bool {
+    let p = parts(parent);
+    let c = parts(child);
+    !p.is_empty() && c.len() >= p.len() && c.iter().zip(&p).all(|(x, y)| x == y)
+}
+
+fn parts(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().into_owned();
+            if cfg!(windows) { s.to_lowercase() } else { s }
+        })
+        .filter(|s| s != "/" && s != "\\")
+        .collect()
+}
+
+fn refuse_link(path: &Path) -> Result<(), GitError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(GitError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if is_link(&meta) {
+        Err(GitError::RefusingLink(path.to_path_buf()))
+    } else {
+        Ok(())
+    }
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect(lines: &[OutputLine], stream: Stream) -> String {
+    lines
+        .iter()
+        .filter(|line| line.stream == stream)
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn porcelain_locked(text: &str, path: &Path) -> bool {
+    let mut current = false;
+    let mut locked = false;
+    for line in text.lines() {
+        if line.is_empty() {
+            current = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            current = same_path(Path::new(rest.trim()), path);
+            continue;
+        }
+        if current && (line == "locked" || line.starts_with("locked ")) {
+            locked = true;
+        }
+    }
+    locked
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let fold = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    if fold(a) == fold(b) {
+        return true;
+    }
+    match (dunce::canonicalize(a), dunce::canonicalize(b)) {
+        (Ok(a), Ok(b)) => fold(&a) == fold(&b),
+        _ => false,
+    }
+}

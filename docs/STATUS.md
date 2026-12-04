@@ -16,15 +16,21 @@ _Last updated: 2026-12-04_
   `agent status` and after login. The M1 stack is not merged to `main`.
 - **M2.1** Tasks table and task states (`queued` / `running` / `reviewing` / `merged` / `failed` /
   `held`). Transitions go through the state machine; a refused change is not written.
+- **M2.2** `swarm-cli task submit` queues a task and returns without starting an agent. `task list`
+  shows the inbox.
+- **M2.3** Worktree manager: short path outside the repo, `core.longpaths`, lock while the agent
+  runs, unlock, remove with retries, refuse symlinks and junctions.
+- **M2.4** `dispatch_one` gives the oldest queued task to one idle agent (prompt on stdin) and
+  writes the event log. `swarm-cli task run` is the command. The worktree stays until merge.
 
 ## In progress
 - **M1.15** still open: prove two real Claude logins side by side and record it in `providers.md`.
   Needs two signed-in accounts, so it was not done here.
-- M2 in progress. Next: **M2.2** `swarm-cli task submit` — returns instantly; an inbox you can spam.
+- M2 in progress. Next: **M2.5** ownership check on the real diff (stray files hold the task); Swarm makes the commit.
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
 
 ## Known gaps
-- Inter-crate dependency edges are not declared yet (only the engine's layering test uses them as
-  dev-dependencies); each crate adds its real dependencies when it gets code.
+- `git` is layer 2 (above `platform`, which it uses for every git command). Crates that are still
+  stubs add their real dependencies when they get code.
 - CI has not run on GitHub yet; branches M0.7 → M0.8 → M0.9 are stacked and unmerged.
 - Gemini profile isolation and login check unverified (see `providers.md`).

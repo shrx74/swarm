@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const LAYERS: &[(&str, Option<u8>)] = &[
     ("swarm-core", Some(0)),
     ("swarm-platform", Some(1)),
-    ("swarm-git", Some(1)),
+    ("swarm-git", Some(2)),
     ("swarm-providers", Some(2)),
     ("swarm-locks", Some(2)),
     ("swarm-store", Some(2)),

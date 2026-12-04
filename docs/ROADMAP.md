@@ -35,10 +35,10 @@ Legend: [x] done · [ ] open
 
 ## M2 — One task end to end
 - [x] M2.1 Tasks table + task states (queued / running / reviewing / merged / failed / held)
-- [ ] M2.2 `swarm-cli task submit` — returns instantly; inbox you can spam
-- [ ] M2.3 Worktree manager: create on a short path outside the repo, `core.longpaths`, lock while
+- [x] M2.2 `swarm-cli task submit` — returns instantly; inbox you can spam
+- [x] M2.3 Worktree manager: create on a short path outside the repo, `core.longpaths`, lock while
   running, unlock + remove after, retry deletes on Windows file locks, never junctions
-- [ ] M2.4 Dispatch one task to one idle agent; prompt on stdin; stream events to the event log
+- [x] M2.4 Dispatch one task to one idle agent; prompt on stdin; stream events to the event log
 - [ ] M2.5 Ownership check on the real diff (stray files → hold the task); Swarm makes the commit
 - [ ] M2.6 Project checks from the profile (exit code gate)
 - [ ] M2.7 Merge queue: one merge at a time, rebase on latest `main`, re-run checks if `main` moved

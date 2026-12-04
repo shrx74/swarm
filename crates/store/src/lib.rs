@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod agents;
+pub mod events;
 pub mod migrate;
+pub mod runs;
 pub mod tasks;
 
 use std::path::{Path, PathBuf};
@@ -18,6 +20,8 @@ use rusqlite::Connection;
 use swarm_core::{TaskId, Timestamp};
 
 pub use agents::{AgentRecord, NewAgent};
+pub use events::{EventRecord, MAX_EVENT_MESSAGE_CHARS};
+pub use runs::TaskRun;
 pub use tasks::{MAX_TASK_PROMPT_CHARS, MAX_TASK_REASON_CHARS, TaskRecord};
 
 /// Architectural layer of this crate (used by layering tests).

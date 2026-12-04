@@ -3,6 +3,10 @@
 //! Layer: L3. May depend only on lower layers (see `CLAUDE.md`).
 #![forbid(unsafe_code)]
 
+pub mod dispatch;
+
+pub use dispatch::{Dispatched, EngineError, IdleAgent, dispatch_one};
+
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;
 

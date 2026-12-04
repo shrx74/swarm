@@ -10,3 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+dunce.workspace = true
+swarm-core.workspace = true
+swarm-platform.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
