@@ -96,7 +96,7 @@ Legend: [x] done · [ ] open
   events are written as they arrive)
 - [ ] M5.4b Keep the runner alive while the app is open: it stops when the inbox is empty, so
   tasks typed after that wait for the next Start
-- [ ] M5.5 Diff viewer
+- [x] M5.5 Diff viewer
 - [x] M5.6 Event log (every dispatch, lock, merge, retry)
 
 ## M6 — Roblox and polish

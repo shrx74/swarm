@@ -102,6 +102,9 @@ _Last updated: 2026-12-04_
   agent, overlapping globs and `studio` serialised, rate-limit failover, cancel stops all runs.
 - **M5.4** App run bar (start/stop the runner on its own thread) and a live output panel per
   agent.
+- **M5.5** Diff viewer: `Command::LoadDiff` → `Event::Diff` (`DiffBody::Text` /
+  `Unavailable`, capped at 2 MB); board selection / Diff button loads it; virtualised monospace
+  panel with coloured lines.
 - **M5.2** Agents panel: add / remove / make orchestrator / check login from the app (login
   itself still `swarm-cli agent login <id>`).
 - **M6.3** `engine::preview`: per-task Rojo port pool and `.swarm-preview.project.json`.

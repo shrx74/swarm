@@ -7,6 +7,7 @@
 
 mod agents;
 mod board;
+mod diff;
 mod events;
 mod input;
 mod output;
@@ -22,7 +23,10 @@ pub use agents::{
     ADD_CAP_MAX, ADD_CAP_MIN, AgentsPanelState, ValidAddAgent, format_agent_title, format_cost_usd,
     format_load_line, format_usage_line, login_command, validate_add_form,
 };
-pub use board::{BOARD_STATES, CARD_PROMPT_CHARS, group_tasks_by_state};
+pub use board::{BOARD_STATES, BoardAction, CARD_PROMPT_CHARS, group_tasks_by_state};
+pub use diff::{
+    DiffLineKind, DiffPanelState, classify_diff_line, diff_line_color, show_diff_panel,
+};
 pub use events::{EVENT_MESSAGE_CHARS, event_kinds, filter_events, format_event_line};
 pub use output::{
     OutputPanelState, format_output_line, output_line_color, selected_output_agent,
@@ -100,6 +104,7 @@ struct SwarmApp {
     agents_panel: AgentsPanelState,
     run_bar: RunBarState,
     output_panel: OutputPanelState,
+    diff_panel: DiffPanelState,
 }
 
 impl SwarmApp {
@@ -120,6 +125,7 @@ impl SwarmApp {
             agents_panel: AgentsPanelState::default(),
             run_bar: RunBarState::default(),
             output_panel: OutputPanelState::default(),
+            diff_panel: DiffPanelState::default(),
         }
     }
 
@@ -140,6 +146,7 @@ impl SwarmApp {
                         && !self.tasks.iter().any(|t| t.id == id)
                     {
                         self.selected_task = None;
+                        self.diff_panel.clear();
                     }
                 }
                 Event::TaskQueued(_) => {}
@@ -149,9 +156,28 @@ impl SwarmApp {
                 Event::RunnerState { running, message } => {
                     self.run_bar.set_runner_state(running, message);
                 }
+                Event::Diff { task, body } => {
+                    self.diff_panel.apply_event(task, body);
+                }
                 Event::Error(message) => {
                     self.last_error = Some(message);
                 }
+            }
+        }
+    }
+
+    fn request_diff(&mut self, task: TaskId) {
+        self.diff_panel.begin_load(task);
+        self.send_command(Command::LoadDiff { task: task.0 });
+    }
+
+    fn handle_board_action(&mut self, action: BoardAction) {
+        match action {
+            BoardAction::Select(None) => {
+                self.diff_panel.clear();
+            }
+            BoardAction::Select(Some(task)) | BoardAction::LoadDiff(task) => {
+                self.request_diff(task);
             }
         }
     }
@@ -233,6 +259,9 @@ impl eframe::App for SwarmApp {
             &mut self.event_follow_top,
         );
         board::show_detail_panel(ui, &self.tasks, &self.events, self.selected_task);
+        if let Some(command) = diff::show_diff_panel(ui, &mut self.diff_panel) {
+            self.send_command(command);
+        }
         output::show_output_panel(ui, &self.agents, &self.agent_output, &mut self.output_panel);
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -241,7 +270,9 @@ impl eframe::App for SwarmApp {
             }
             ui.separator();
             ui.heading("Board");
-            board::show_board(ui, &self.tasks, &mut self.selected_task);
+            if let Some(action) = board::show_board(ui, &self.tasks, &mut self.selected_task) {
+                self.handle_board_action(action);
+            }
         });
     }
 }
