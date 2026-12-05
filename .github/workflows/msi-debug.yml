@@ -1,0 +1,17 @@
+# Temporary: build only the Windows MSI with full WiX output. Delete after the fix.
+name: MSI debug
+on:
+  push:
+    branches: [debug/msi-build]
+jobs:
+  msi:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-wix --locked
+      - run: cargo wix -p swarm --nocapture --profile dist
+        env:
+          RUSTFLAGS: ""
+      - if: always()
+        run: Get-ChildItem -Recurse target\wix -ErrorAction SilentlyContinue | Select-Object FullName
