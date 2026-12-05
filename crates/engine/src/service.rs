@@ -14,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use swarm_core::{AgentId, ProviderKind, TaskId, TaskState, Timestamp};
+use swarm_platform::open_url;
 use swarm_platform::profiles::AppDirs;
 use swarm_providers::driver::{self, AgentContext};
 use swarm_providers::{LoginIsolation, LoginStatus, Provider};
@@ -21,12 +22,18 @@ use swarm_store::{BoardAgent, BoardSnapshot, BoardTask, DB_FILE, EventRecord, Ne
 use tokio_util::sync::CancellationToken;
 
 use crate::checks::ProjectProfile;
+use crate::doctor::{DoctorReport, run_doctor};
 use crate::preview::{
     DEFAULT_PROJECT_FILE, PortPool, PreviewServer, STALE_PREVIEW_REMOVED, previewable_state,
     profile_has_rojo, start_managed, stop_managed,
 };
 use crate::runner::{Runner, RunnerAgent, RunnerConfig};
+use crate::setup::{
+    WizardSettings, discover_profiles, inspect_repo, load_wizard_settings, resolve_profile_path,
+    save_wizard_settings,
+};
 use crate::timeline::TimelineView;
+use crate::update;
 use crate::usage::UsageDashboard;
 
 /// How long [`EngineHandle::shutdown`] waits for the background thread to finish.
@@ -170,6 +177,30 @@ pub enum Command {
         /// Inclusive window start (unix ms).
         since: Timestamp,
     },
+    /// Run installation checks for Git, Roblox tools, and agent CLIs off the UI thread.
+    RunDoctor {
+        /// Optional game repo path so Rokit can read `rokit.toml`.
+        repo: Option<PathBuf>,
+    },
+    /// Inspect a candidate game repository folder (Git + Rojo `default.project.json`).
+    InspectRepo {
+        /// Folder path to inspect.
+        path: PathBuf,
+    },
+    /// Persist first-run wizard settings (`wizard.json`) and emit [`Event::Setup`].
+    SaveSetup {
+        /// Game repo path, if chosen.
+        repo: Option<PathBuf>,
+        /// Profile name or path, if chosen.
+        profile: Option<String>,
+        /// Whether the user finished or skipped the first-run wizard.
+        first_run_done: bool,
+    },
+    /// Open an external URL through the platform opener.
+    OpenUrl {
+        /// URL to open.
+        url: String,
+    },
     /// Stop the background thread.
     Shutdown,
 }
@@ -208,6 +239,8 @@ pub struct AgentRow {
     pub cache_read_tokens: u64,
     /// Estimated cost in millionths of a US dollar.
     pub cost_usd_micros: u64,
+    /// When a recorded usage rate limit expires (Unix ms), if currently limited.
+    pub rate_limited_until_ms: Option<u64>,
 }
 
 impl From<&BoardAgent> for AgentRow {
@@ -224,6 +257,7 @@ impl From<&BoardAgent> for AgentRow {
             output_tokens: a.usage.output_tokens,
             cache_read_tokens: a.usage.cache_read_tokens,
             cost_usd_micros: a.usage.cost_usd_micros,
+            rate_limited_until_ms: None,
         }
     }
 }
@@ -245,6 +279,16 @@ pub struct TaskRow {
     pub branch: Option<String>,
     /// Whether the recorded worktree folder still exists on disk.
     pub has_worktree: bool,
+    /// Parent task id when this task is a planned subtask.
+    pub parent_id: Option<TaskId>,
+    /// Short subtask title from the plan, when this task is a planned subtask.
+    pub subtask_title: Option<String>,
+    /// Sibling subtask ids that must merge before this subtask starts.
+    pub depends_on: Vec<TaskId>,
+    /// Repo-relative paths or globs owned by this subtask.
+    pub owns: Vec<String>,
+    /// Named exclusive resources (for example `"studio"`) required by this subtask.
+    pub resources: Vec<String>,
 }
 
 impl From<&BoardTask> for TaskRow {
@@ -257,6 +301,11 @@ impl From<&BoardTask> for TaskRow {
             agent_id: t.agent_id.as_ref().map(|id| id.as_str().to_owned()),
             branch: t.branch.clone(),
             has_worktree: false,
+            parent_id: None,
+            subtask_title: None,
+            depends_on: Vec::new(),
+            owns: Vec::new(),
+            resources: Vec::new(),
         }
     }
 }
@@ -378,6 +427,37 @@ pub enum Event {
     Usage(UsageDashboard),
     /// Agent-lane timeline ([`Command::RefreshTimeline`]).
     Timeline(TimelineView),
+    /// Installation check results from [`Command::RunDoctor`].
+    Doctor(DoctorReport),
+    /// Folder check result from [`Command::InspectRepo`].
+    RepoInspected {
+        /// Inspected folder path.
+        path: PathBuf,
+        /// Whether `git` recognises this folder as a repository.
+        is_git_repo: bool,
+        /// Whether `default.project.json` exists directly in this folder.
+        has_rojo_project: bool,
+        /// Human-readable summary.
+        message: String,
+    },
+    /// Persisted first-run wizard settings loaded on startup or after [`Command::SaveSetup`].
+    Setup {
+        /// Game repo path, if saved.
+        repo: Option<PathBuf>,
+        /// Profile name or path, if saved.
+        profile: Option<String>,
+        /// Whether the first-run wizard has been completed or skipped.
+        first_run_done: bool,
+    },
+    /// Available project profile names discovered by the engine.
+    Profiles(Vec<String>),
+    /// New stable app version available.
+    UpdateAvailable {
+        /// Latest release version.
+        version: String,
+        /// Release page URL.
+        url: String,
+    },
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -398,6 +478,9 @@ pub struct EngineOptions {
     /// When `None`, the engine looks beside [`std::env::current_exe`] (Windows only). Tests may
     /// inject a stand-in binary; this is not a process-wide global.
     pub login_cli: Option<PathBuf>,
+    /// Ask GitHub Releases for a newer version on start (M7.5). Off by default so tests and
+    /// headless callers never touch the network; the desktop app turns it on.
+    pub check_updates: bool,
 }
 
 /// Entry point that spawns the background engine.
@@ -589,6 +672,26 @@ fn engine_thread(
     let mut login_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
+    }
+    emit(&event_tx, &waker, Event::Profiles(discover_profiles()));
+    let setup = match load_wizard_settings(&data_dir) {
+        Ok(settings) => settings,
+        Err(message) => {
+            emit(&event_tx, &waker, Event::Error(message));
+            WizardSettings::default()
+        }
+    };
+    emit(
+        &event_tx,
+        &waker,
+        Event::Setup {
+            repo: setup.repo,
+            profile: setup.profile,
+            first_run_done: setup.first_run_done,
+        },
+    );
+    if options.check_updates {
+        start_update_check(&runtime, &event_tx, &waker);
     }
 
     loop {
@@ -830,6 +933,14 @@ fn engine_thread(
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
+            Ok(Command::OpenUrl { url }) => match runtime.block_on(open_url::open_url(&url)) {
+                Ok(()) => {}
+                Err(error) => emit(
+                    &event_tx,
+                    &waker,
+                    Event::Error(format!("could not open URL: {error}")),
+                ),
+            },
             Ok(Command::LoadDiff { task }) => match store.as_ref() {
                 Some(store) => load_diff(
                     store,
@@ -914,6 +1025,56 @@ fn engine_thread(
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
+            Ok(Command::RunDoctor { repo }) => {
+                let cancel = login_cancel.child_token();
+                let event_tx = event_tx.clone();
+                let waker = Arc::clone(&waker);
+                login_tasks.push(runtime.spawn(async move {
+                    let report = run_doctor(repo.as_deref(), cancel).await;
+                    emit(&event_tx, &waker, Event::Doctor(report));
+                }));
+            }
+            Ok(Command::InspectRepo { path }) => {
+                let event_tx = event_tx.clone();
+                let waker = Arc::clone(&waker);
+                login_tasks.push(runtime.spawn(async move {
+                    let inspected = inspect_repo(path).await;
+                    emit(
+                        &event_tx,
+                        &waker,
+                        Event::RepoInspected {
+                            path: inspected.path,
+                            is_git_repo: inspected.is_git_repo,
+                            has_rojo_project: inspected.has_rojo_project,
+                            message: inspected.message,
+                        },
+                    );
+                }));
+            }
+            Ok(Command::SaveSetup {
+                repo,
+                profile,
+                first_run_done,
+            }) => {
+                let settings = WizardSettings {
+                    repo: repo.clone(),
+                    profile: profile.clone(),
+                    first_run_done,
+                    ..WizardSettings::default()
+                };
+                match save_wizard_settings(&data_dir, &settings) {
+                    Ok(()) => emit(
+                        &event_tx,
+                        &waker,
+                        Event::Setup {
+                            repo,
+                            profile,
+                            first_run_done,
+                        },
+                    ),
+                    Err(message) => emit(&event_tx, &waker, Event::Error(message)),
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(store) = store.as_ref() {
                     push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
@@ -1067,25 +1228,28 @@ fn start_runner(
     }
 
     let profile = match args.profile.as_ref() {
-        Some(path) => match ProjectProfile::load(path) {
-            Ok(profile) => profile,
-            Err(err) => {
-                emit(
-                    ctx.event_tx,
-                    ctx.waker,
-                    Event::PreviewAvailable { rojo: false },
-                );
-                emit(
-                    ctx.event_tx,
-                    ctx.waker,
-                    Event::RunnerState {
-                        running: false,
-                        message: format!("could not load profile: {err}"),
-                    },
-                );
-                return false;
+        Some(path) => {
+            let resolved = resolve_profile_path(path);
+            match ProjectProfile::load(&resolved) {
+                Ok(profile) => profile,
+                Err(err) => {
+                    emit(
+                        ctx.event_tx,
+                        ctx.waker,
+                        Event::PreviewAvailable { rojo: false },
+                    );
+                    emit(
+                        ctx.event_tx,
+                        ctx.waker,
+                        Event::RunnerState {
+                            running: false,
+                            message: format!("could not load profile: {err}"),
+                        },
+                    );
+                    return false;
+                }
             }
-        },
+        }
         None => ProjectProfile::without_checks("none"),
     };
     emit(
@@ -2466,12 +2630,32 @@ fn build_snapshot(store: &Store) -> Result<Snapshot, String> {
         .board_snapshot(SNAPSHOT_EVENT_LIMIT)
         .map_err(|e| e.to_string())?;
     let mut snapshot = Snapshot::from(&board);
+    let now = Timestamp::now();
+    for agent in &mut snapshot.agents {
+        if let Ok(id) = AgentId::new(agent.id.clone()) {
+            agent.rate_limited_until_ms = match store.rate_limit(&id, now) {
+                Ok(limit) => limit.map(|r| r.until.0),
+                Err(err) => return Err(err.to_string()),
+            };
+        }
+    }
     for task in &mut snapshot.tasks {
         task.has_worktree = match store.task_run(task.id) {
             Ok(Some(run)) => run.worktree.is_dir(),
             Ok(None) => false,
             Err(err) => return Err(err.to_string()),
         };
+        match store.subtask_spec(task.id) {
+            Ok(Some(spec)) => {
+                task.parent_id = Some(spec.parent);
+                task.subtask_title = Some(spec.title);
+                task.depends_on = spec.depends_on;
+                task.owns = spec.owns;
+                task.resources = spec.resources;
+            }
+            Ok(None) => {}
+            Err(err) => return Err(err.to_string()),
+        }
     }
     snapshot.agent_output = agent_output_from_store(store)?;
     Ok(snapshot)
@@ -2516,6 +2700,29 @@ fn agent_output_from_store(store: &Store) -> Result<BTreeMap<String, Vec<EventRo
         }
     }
     Ok(by_agent)
+}
+
+fn start_update_check(
+    runtime: &tokio::runtime::Runtime,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let event_tx = event_tx.clone();
+    let waker = Arc::clone(waker);
+    let current_version = env!("CARGO_PKG_VERSION").to_owned();
+    let repository = env!("CARGO_PKG_REPOSITORY").to_owned();
+    runtime.spawn(async move {
+        if let Some(update) = update::check_for_update(&current_version, &repository).await
+            && event_tx
+                .send(Event::UpdateAvailable {
+                    version: update.version,
+                    url: update.url,
+                })
+                .is_ok()
+        {
+            (waker.as_ref())();
+        }
+    });
 }
 
 fn emit(event_tx: &Sender<Event>, waker: &Arc<dyn Fn() + Send + Sync>, event: Event) {
@@ -3328,6 +3535,7 @@ mod tests {
             fake_providers(),
             EngineOptions {
                 login_cli: Some(fake),
+                check_updates: false,
             },
         )
         .unwrap();
@@ -4666,5 +4874,218 @@ args = ["src"]
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_doctor_emits_doctor_report() {
+        let dir = temp_data_dir("doctor");
+        std::fs::create_dir_all(&dir).unwrap();
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::RunDoctor {
+                repo: Some(dir.clone()),
+            })
+            .unwrap();
+        let Event::Doctor(report) = wait_for_timeout(&handle, Duration::from_secs(30), |e| {
+            matches!(e, Event::Doctor(_))
+        }) else {
+            panic!("expected Doctor event");
+        };
+        assert!(!report.items.is_empty());
+        assert_eq!(report.items[0].name, "git");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_repo_distinguishes_non_repo_and_rojo_git_repo() {
+        let dir = temp_data_dir("inspect-repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("not-a-repo");
+        std::fs::create_dir_all(&plain).unwrap();
+
+        let repo = init_git_repo(&dir);
+        std::fs::write(
+            repo.join(crate::preview::DEFAULT_PROJECT_FILE),
+            r#"{"name":"demo","tree":{"$className":"DataModel"}}"#,
+        )
+        .unwrap();
+
+        let handle = start(dir.clone(), unused_providers());
+        let _ = wait_for(&handle, |e| matches!(e, Event::Snapshot(_)));
+
+        handle
+            .send(Command::InspectRepo {
+                path: plain.clone(),
+            })
+            .unwrap();
+        let Event::RepoInspected {
+            path,
+            is_git_repo,
+            has_rojo_project,
+            message,
+        } = wait_for(&handle, |e| matches!(e, Event::RepoInspected { .. }))
+        else {
+            panic!("expected RepoInspected for non-repo");
+        };
+        assert_eq!(path, plain);
+        assert!(!is_git_repo);
+        assert!(!has_rojo_project);
+        assert!(!message.is_empty());
+
+        handle
+            .send(Command::InspectRepo { path: repo.clone() })
+            .unwrap();
+        let Event::RepoInspected {
+            path,
+            is_git_repo,
+            has_rojo_project,
+            message,
+        } = wait_for(&handle, |e| matches!(e, Event::RepoInspected { .. }))
+        else {
+            panic!("expected RepoInspected for git+rojo repo");
+        };
+        assert_eq!(path, repo);
+        assert!(is_git_repo);
+        assert!(has_rojo_project);
+        assert!(message.contains("Git"), "{message}");
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_setup_persists_wizard_json_across_restart() {
+        let dir = temp_data_dir("wizard-setup");
+        let handle = start(dir.clone(), unused_providers());
+        let Event::Setup {
+            repo,
+            profile,
+            first_run_done,
+        } = wait_for(&handle, |e| matches!(e, Event::Setup { .. }))
+        else {
+            panic!("expected initial Setup event");
+        };
+        assert!(repo.is_none());
+        assert!(profile.is_none());
+        assert!(!first_run_done);
+
+        let chosen_repo = PathBuf::from(r"C:\my-roblox-game");
+        handle
+            .send(Command::SaveSetup {
+                repo: Some(chosen_repo.clone()),
+                profile: Some("roblox".into()),
+                first_run_done: true,
+            })
+            .unwrap();
+        let Event::Setup {
+            repo,
+            profile,
+            first_run_done,
+        } = wait_for(&handle, |e| matches!(e, Event::Setup { .. }))
+        else {
+            panic!("expected saved Setup event");
+        };
+        assert_eq!(repo.as_ref(), Some(&chosen_repo));
+        assert_eq!(profile.as_deref(), Some("roblox"));
+        assert!(first_run_done);
+        assert!(dir.join(crate::setup::WIZARD_FILE).is_file());
+
+        handle.shutdown();
+
+        // Start a fresh engine on the same data_dir and confirm setup persisted.
+        let handle = start(dir.clone(), unused_providers());
+        let Event::Setup {
+            repo,
+            profile,
+            first_run_done,
+        } = wait_for(&handle, |e| matches!(e, Event::Setup { .. }))
+        else {
+            panic!("expected persisted Setup event on restart");
+        };
+        assert_eq!(repo.as_ref(), Some(&chosen_repo));
+        assert_eq!(profile.as_deref(), Some("roblox"));
+        assert!(first_run_done);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_snapshot_includes_rate_limit_and_subtask_metadata() {
+        let mut store = Store::open_in_memory().unwrap();
+        let agent_id = AgentId::new("claude-1").unwrap();
+        store
+            .add_agent(NewAgent::new(agent_id.clone(), ProviderKind::Claude))
+            .unwrap();
+        let now = Timestamp::now();
+        let future = Timestamp(now.0.saturating_add(600_000));
+        store
+            .record_rate_limit(
+                &agent_id,
+                Some(future),
+                now,
+                swarm_store::Backoff::default(),
+            )
+            .unwrap();
+
+        let parent = store.add_task("build shop").unwrap().id;
+        let plan = swarm_core::Plan {
+            kind: swarm_core::PlanKind::Multi,
+            subtasks: vec![
+                swarm_core::Subtask {
+                    id: "s1".into(),
+                    title: "Shared types".into(),
+                    prompt: "Add shared types".into(),
+                    owns: vec!["src/shared/Types.luau".into()],
+                    reads: vec![],
+                    resources: vec![],
+                    depends_on: vec![],
+                    preferred_agent: None,
+                    acceptance: vec!["types compile".into()],
+                },
+                swarm_core::Subtask {
+                    id: "s2".into(),
+                    title: "Shop server".into(),
+                    prompt: "Implement server shop".into(),
+                    owns: vec!["src/server/Shop/**".into()],
+                    reads: vec!["src/shared/Types.luau".into()],
+                    resources: vec!["studio".into()],
+                    depends_on: vec!["s1".into()],
+                    preferred_agent: None,
+                    acceptance: vec!["validated".into()],
+                },
+            ],
+        };
+        let child_ids = store.add_subtasks(parent, &plan).unwrap();
+
+        let snapshot = build_snapshot(&store).unwrap();
+        let agent_row = snapshot.agents.iter().find(|a| a.id == "claude-1").unwrap();
+        assert_eq!(agent_row.rate_limited_until_ms, Some(future.0));
+
+        let s1 = snapshot
+            .tasks
+            .iter()
+            .find(|t| t.id == child_ids[0])
+            .unwrap();
+        assert_eq!(s1.parent_id, Some(parent));
+        assert_eq!(s1.subtask_title.as_deref(), Some("Shared types"));
+        assert!(s1.depends_on.is_empty());
+        assert_eq!(s1.owns, vec!["src/shared/Types.luau"]);
+        assert!(s1.resources.is_empty());
+
+        let s2 = snapshot
+            .tasks
+            .iter()
+            .find(|t| t.id == child_ids[1])
+            .unwrap();
+        assert_eq!(s2.parent_id, Some(parent));
+        assert_eq!(s2.subtask_title.as_deref(), Some("Shop server"));
+        assert_eq!(s2.depends_on, vec![child_ids[0]]);
+        assert_eq!(s2.owns, vec!["src/server/Shop/**"]);
+        assert_eq!(s2.resources, vec!["studio"]);
     }
 }

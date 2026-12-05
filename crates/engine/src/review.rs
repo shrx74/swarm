@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use swarm_core::{EffortTier, SessionId};
 use swarm_providers::RunStatus;
+use swarm_store::RunRole;
 
 use crate::orchestrator::{Answer, Orchestrator, OrchestratorError, strip_fence};
 use crate::prompts::{ReviewInput, render_review};
@@ -86,7 +87,7 @@ pub async fn review(
     let schema = review_json_schema();
     let first = ask(orchestrator, prompt.clone(), schema.clone(), resume.clone()).await?;
     let session_id = first.session_id.clone().or(resume);
-    let reason = match review_from(first) {
+    let reason = match review_from(&first) {
         Ok(review) => {
             return Ok(ReviewOutcome {
                 review,
@@ -109,7 +110,7 @@ pub async fn review(
     };
     let second = ask(orchestrator, reask, schema, session_id.clone()).await?;
     let session_id = second.session_id.clone().or(session_id);
-    let review = review_from(second).map_err(|reason| ReviewError::InvalidReview { reason })?;
+    let review = review_from(&second).map_err(|reason| ReviewError::InvalidReview { reason })?;
 
     Ok(ReviewOutcome {
         review,
@@ -125,7 +126,13 @@ async fn ask(
     resume: Option<SessionId>,
 ) -> Result<Answer, OrchestratorError> {
     let answer = orchestrator
-        .ask(prompt, Some(schema), resume, EffortTier::Heavy)
+        .ask_for_role(
+            RunRole::Review,
+            prompt,
+            Some(schema),
+            resume,
+            EffortTier::Heavy,
+        )
         .await?;
     match answer.status {
         RunStatus::Success => Ok(answer),
@@ -141,9 +148,9 @@ async fn ask(
     }
 }
 
-fn review_from(answer: Answer) -> Result<Review, String> {
-    let parsed = match answer.structured {
-        Some(value) if value.is_object() => serde_json::from_value(value),
+pub(crate) fn review_from(answer: &Answer) -> Result<Review, String> {
+    let parsed = match &answer.structured {
+        Some(value) if value.is_object() => serde_json::from_value(value.clone()),
         Some(_) => return Err("structured review must be a JSON object".into()),
         None => match answer.text.as_deref().map(strip_fence) {
             Some(text) if text.starts_with('{') => serde_json::from_str(text),

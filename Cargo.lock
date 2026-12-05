@@ -3718,6 +3718,7 @@ dependencies = [
  "dunce",
  "globset",
  "insta",
+ "semver",
  "serde",
  "serde_json",
  "swarm-core",

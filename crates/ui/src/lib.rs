@@ -10,10 +10,12 @@ mod board;
 mod diff;
 mod events;
 mod input;
+mod live_map;
 mod output;
 mod run_bar;
 mod timeline;
 mod usage;
+mod wizard;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -35,6 +37,14 @@ pub use diff::{
     DiffLineKind, DiffPanelState, classify_diff_line, diff_line_color, show_diff_panel,
 };
 pub use events::{EVENT_MESSAGE_CHARS, event_kinds, filter_events, format_event_line};
+pub use live_map::{
+    AGENT_HEIGHT, AGENT_WIDTH, AgentNode, AgentNodeState, CANVAS_PADDING, COL_GAP, COL_WIDTH,
+    ColumnHeader, ConnectorEdge, DependencyEdge, LOCK_TAG_MAX_CHARS, LiveMapAction, LiveMapLayout,
+    MAX_VISIBLE_LOCK_TAGS, Point, Rect, TASK_GAP, TASK_HEIGHT, TASK_HEIGHT_WITH_TAGS, TIER_GAP,
+    TaskNode, TaskNodeState, UNASSIGNED_HEADER_HEIGHT, agent_state_color, agent_state_label,
+    compute_layout, derive_agent_state, format_lock_tags, parse_task_state, shorten_glob,
+    show_live_map_panel, task_state_color, task_state_label,
+};
 pub use output::{
     OutputPanelState, format_output_line, output_line_color, selected_output_agent,
     should_follow_bottom, visible_output_lines,
@@ -48,6 +58,10 @@ pub use timeline::{
 pub use usage::{
     BUCKET_CHART_HEIGHT, COST_TITLE_CHARS, CentralTab, USAGE_REFRESH, UsagePanelState, format_tier,
     format_window_tokens, remaining_line, show_usage_panel,
+};
+pub use wizard::{
+    RepoInspectionView, WizardState, WizardStep, doctor_status_color, doctor_status_label,
+    logged_in_agents,
 };
 
 /// Architectural layer of this crate (used by layering tests).
@@ -66,7 +80,11 @@ pub enum UiError {
 
 /// Open the Swarm window. Engine work runs on a background thread; this returns when the window
 /// closes (after a bounded engine shutdown).
-pub fn run(data_dir: PathBuf, providers: ProviderFactory) -> Result<(), UiError> {
+pub fn run(
+    data_dir: PathBuf,
+    providers: ProviderFactory,
+    startup_notices: Vec<String>,
+) -> Result<(), UiError> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -80,8 +98,17 @@ pub fn run(data_dir: PathBuf, providers: ProviderFactory) -> Result<(), UiError>
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let waker = Box::new(move || ctx.request_repaint());
-            match EngineService::start(data_dir, waker, providers) {
-                Ok(engine) => Ok(Box::new(SwarmApp::new(engine)) as Box<dyn eframe::App>),
+            match EngineService::start_with(
+                data_dir,
+                waker,
+                providers,
+                swarm_engine::EngineOptions {
+                    check_updates: true,
+                    ..Default::default()
+                },
+            ) {
+                Ok(engine) => Ok(Box::new(SwarmApp::new(engine, startup_notices.clone()))
+                    as Box<dyn eframe::App>),
                 Err(e) => Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
             }
         }),
@@ -111,6 +138,8 @@ struct SwarmApp {
     agent_output: BTreeMap<String, Vec<EventRow>>,
     task_input: String,
     last_error: Option<String>,
+    startup_notices: Vec<String>,
+    update_offer: Option<(String, String)>,
     focus_task_input: bool,
     selected_task: Option<TaskId>,
     event_kind_filter: Option<String>,
@@ -125,10 +154,11 @@ struct SwarmApp {
     central_tab: CentralTab,
     usage_panel: UsagePanelState,
     timeline_panel: TimelinePanelState,
+    wizard: WizardState,
 }
 
 impl SwarmApp {
-    fn new(engine: EngineHandle) -> Self {
+    fn new(engine: EngineHandle, startup_notices: Vec<String>) -> Self {
         Self {
             engine: Some(engine),
             agents: Vec::new(),
@@ -137,6 +167,8 @@ impl SwarmApp {
             agent_output: BTreeMap::new(),
             task_input: String::new(),
             last_error: None,
+            startup_notices,
+            update_offer: None,
             focus_task_input: true,
             selected_task: None,
             event_kind_filter: None,
@@ -151,7 +183,16 @@ impl SwarmApp {
             central_tab: CentralTab::Board,
             usage_panel: UsagePanelState::default(),
             timeline_panel: TimelinePanelState::default(),
+            wizard: WizardState::default(),
         }
+    }
+
+    fn sync_wizard_to_run_bar(&mut self) {
+        let repo = self.wizard.repo.trim();
+        if !repo.is_empty() {
+            self.run_bar.repo = repo.to_owned();
+        }
+        self.run_bar.profile = self.wizard.selected_profile.clone().unwrap_or_default();
     }
 
     fn drain_events(&mut self) {
@@ -212,6 +253,47 @@ impl SwarmApp {
                 Event::Timeline(view) => {
                     self.timeline_panel.apply(view);
                 }
+                Event::Doctor(report) => {
+                    self.wizard.apply_doctor(report);
+                }
+                Event::RepoInspected {
+                    path,
+                    is_git_repo,
+                    has_rojo_project,
+                    message,
+                } => {
+                    self.wizard
+                        .apply_repo_inspected(path, is_git_repo, has_rojo_project, message);
+                }
+                Event::Setup {
+                    repo,
+                    profile,
+                    first_run_done,
+                } => {
+                    if self.run_bar.repo.trim().is_empty()
+                        && let Some(ref path) = repo
+                    {
+                        self.run_bar.repo = path.to_string_lossy().into_owned();
+                    }
+                    if self.run_bar.profile.trim().is_empty()
+                        && let Some(ref name) = profile
+                    {
+                        self.run_bar.profile = name.clone();
+                    }
+                    let cmds = self.wizard.apply_setup(
+                        repo,
+                        profile,
+                        first_run_done,
+                        self.agents.is_empty(),
+                    );
+                    self.send_commands(cmds);
+                }
+                Event::Profiles(profiles) => {
+                    self.wizard.apply_profiles(profiles);
+                }
+                Event::UpdateAvailable { version, url } => {
+                    self.update_offer = Some((version, url));
+                }
                 Event::Error(message) => {
                     self.last_error = Some(message);
                 }
@@ -245,7 +327,7 @@ impl SwarmApp {
     fn refresh_open_dashboard_tab(&mut self) {
         let now = Instant::now();
         match self.central_tab {
-            CentralTab::Board => {}
+            CentralTab::Board | CentralTab::LiveMap => {}
             CentralTab::Usage => {
                 if self.usage_panel.should_refresh(now, false) {
                     self.usage_panel.mark_requested(now);
@@ -270,7 +352,7 @@ impl SwarmApp {
         self.central_tab = tab;
         let now = Instant::now();
         match tab {
-            CentralTab::Board => {}
+            CentralTab::Board | CentralTab::LiveMap => {}
             CentralTab::Usage => {
                 self.usage_panel.mark_requested(now);
                 self.send_command(Command::RefreshUsage);
@@ -375,6 +457,46 @@ impl SwarmApp {
             });
         });
     }
+
+    fn show_notice_banner(&mut self, ui: &mut egui::Ui) {
+        if self.startup_notices.is_empty() {
+            return;
+        }
+        egui::Panel::top("notice_banner").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for notice in &self.startup_notices {
+                    ui.colored_label(egui::Color32::from_rgb(220, 190, 90), notice);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Dismiss").clicked() {
+                        self.startup_notices.clear();
+                    }
+                });
+            });
+        });
+    }
+
+    fn show_update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some((version, url)) = self.update_offer.clone() else {
+            return;
+        };
+        egui::Panel::top("update_banner").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(90, 170, 220),
+                    format!("New version available: {version}"),
+                );
+                if ui.button("Open release page").clicked() {
+                    self.send_command(Command::OpenUrl { url: url.clone() });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Dismiss").clicked() {
+                        self.update_offer = None;
+                    }
+                });
+            });
+        });
+    }
 }
 
 impl eframe::App for SwarmApp {
@@ -387,8 +509,27 @@ impl eframe::App for SwarmApp {
         self.refresh_open_dashboard_tab();
 
         self.show_error_banner(ui);
-        if let Some(command) = run_bar::show_run_bar(ui, &mut self.run_bar) {
-            self.send_command(command);
+        self.show_notice_banner(ui);
+        self.show_update_banner(ui);
+
+        if self.wizard.open {
+            let commands =
+                wizard::show_wizard(ui, &mut self.wizard, &self.agents, &mut self.agents_panel);
+            if !self.wizard.open {
+                self.sync_wizard_to_run_bar();
+            }
+            self.send_commands(commands);
+            return;
+        }
+
+        if let Some(action) = run_bar::show_run_bar(ui, &mut self.run_bar) {
+            match action {
+                run_bar::RunBarAction::Command(command) => self.send_command(command),
+                run_bar::RunBarAction::OpenWizard => {
+                    let commands = self.wizard.reopen();
+                    self.send_commands(commands);
+                }
+            }
         }
         let agent_commands = agents::show_agents(ui, &self.agents, &mut self.agents_panel);
         self.send_commands(agent_commands);
@@ -428,6 +569,12 @@ impl eframe::App for SwarmApp {
                     self.select_central_tab(CentralTab::Board);
                 }
                 if ui
+                    .selectable_label(self.central_tab == CentralTab::LiveMap, "Live Map")
+                    .clicked()
+                {
+                    self.select_central_tab(CentralTab::LiveMap);
+                }
+                if ui
                     .selectable_label(self.central_tab == CentralTab::Usage, "Usage")
                     .clicked()
                 {
@@ -447,6 +594,31 @@ impl eframe::App for SwarmApp {
                         board::show_board(ui, &self.tasks, &mut self.selected_task)
                     {
                         self.handle_board_action(action);
+                    }
+                }
+                CentralTab::LiveMap => {
+                    if let Some(action) = show_live_map_panel(
+                        ui,
+                        &self.agents,
+                        &self.tasks,
+                        &self.events,
+                        &self.agents_panel.login_status,
+                        self.selected_task,
+                    ) {
+                        match action {
+                            LiveMapAction::SelectTask { task, agent_id } => {
+                                self.selected_task = Some(task);
+                                self.handle_board_action(BoardAction::Select(Some(task)));
+                                if let Some(agent_id) = agent_id {
+                                    self.output_panel.selected_agent = Some(agent_id);
+                                    self.output_panel.follow_bottom = true;
+                                }
+                            }
+                            LiveMapAction::SelectAgent(agent_id) => {
+                                self.output_panel.selected_agent = Some(agent_id);
+                                self.output_panel.follow_bottom = true;
+                            }
+                        }
                     }
                 }
                 CentralTab::Usage => {
@@ -487,6 +659,11 @@ mod tests {
             agent_id: None,
             branch: None,
             has_worktree: false,
+            parent_id: None,
+            subtask_title: None,
+            depends_on: Vec::new(),
+            owns: Vec::new(),
+            resources: Vec::new(),
         }
     }
 

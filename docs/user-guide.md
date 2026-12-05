@@ -8,7 +8,7 @@ This guide covers using Swarm on Windows with a Rojo game repository and any mix
 
 1. Download the Windows zip (`swarm-<version>[-<sha>]-windows-x86_64.zip`) and unpack it somewhere permanent (not under `%TEMP%`).
 2. Keep the folder layout as unpacked: `swarm.exe`, `swarm-cli.exe`, `profiles\`, `docs\user-guide.md`, and `README.md` stay together.
-3. Run `swarm.exe` for the desktop app, or `swarm-cli.exe --help` for the headless CLI. Data still defaults to `%LOCALAPPDATA%\Project Swarm` (override with `SWARM_HOME` or `--data-dir`).
+3. Run `swarm.exe` for the desktop app, or `swarm-cli.exe --help` for the headless CLI. Data defaults to `%LOCALAPPDATA%\Swarm` (override with `SWARM_HOME` or `--data-dir`).
 4. You still need the provider CLIs (Claude Code, Codex, Cursor Agent, and/or `agy`) installed and on `PATH`, plus `git`. For Roblox projects, install the tools listed in the Roblox profile (`selene`, `stylua`, `rojo`).
 
 To build a zip yourself from a checkout, run `.\scripts\package.ps1` (or `./scripts/package.sh` on Linux/macOS).
@@ -17,6 +17,26 @@ Run `swarm-cli doctor` to check Git (2.38 or newer), the Roblox tools, and the a
 Use `--repo <path>` to check Roblox tools from your game checkout so Rokit can find its
 `rokit.toml`. Use `--json` for a machine-readable report. Missing tools and warnings appear
 in the report. The command exits with code 1 if Git is missing, too old, or fails to run.
+
+## First run
+
+The first time you open the desktop app (`swarm.exe`), or when no agents and no game repository
+are configured yet, Swarm shows a 5-step **Setup wizard**:
+
+1. **Check tools** — runs the same tool checks as `swarm-cli doctor` and shows status, detected
+   versions, and copyable install hints. Click **Run again** after installing a tool.
+2. **Game repo** — enter the path to your game checkout and click **Check** to confirm Git and
+   `default.project.json`, then pick a project profile (such as `roblox`) or none.
+3. **Add agents** — add one or more agents (provider, id, optional display name, concurrency cap,
+   and model override).
+4. **Log in** — open each agent's interactive login window (**Log in**) and watch its live login
+   status update.
+5. **Orchestrator** — pick one logged-in agent as the orchestrator, then click **Finish** to open
+   the task board.
+
+Every step can be skipped, and you can reopen the wizard at any time from the **Setup wizard**
+button in the top run bar. Your repo, profile, and completion state are saved in `wizard.json`
+inside Swarm's data folder.
 
 ## 1. Build and run
 
@@ -31,7 +51,7 @@ This produces two executables:
 - `target\release\swarm.exe` — the desktop app (`egui`).
 - `target\release\swarm-cli.exe` — the headless CLI.
 
-Both share the same SQLite database and profile folders, stored in `%LOCALAPPDATA%\Project Swarm` by default. You can override that location with `SWARM_HOME` or `--data-dir <PATH>` (accepted by both `swarm` and `swarm-cli`). Do not put the data folder under `%TEMP%`.
+Both share the same SQLite database and profile folders, stored in `%LOCALAPPDATA%\Swarm` by default. You can override that location with `SWARM_HOME` or `--data-dir <PATH>` (accepted by both `swarm` and `swarm-cli`). Do not put the data folder under `%TEMP%`.
 
 ```powershell
 .\target\release\swarm.exe
@@ -99,6 +119,13 @@ swarm-cli usage --json
 swarm-cli agent budget codex-1 --5h 200000 --7d 2000000
 swarm-cli agent budget codex-1 --clear
 ```
+
+Run `swarm-cli usage --by-tier` for attempts and reported tokens across all provider roles,
+plus the worker pass rate for Light, Standard, and Heavy. Add `--json` for a machine-readable report.
+Pass rates use completed worker attempts with a scored outcome. Running, rate-limited, and
+cancelled attempts are excluded from the rate. The report starts with attempts recorded after
+the run history upgrade.
+
 
 **Antigravity (`agy`) note:** on Windows, `agy` stores its credentials in Windows Credential Manager (`gemini:antigravity`), not in a folder. That means only one Antigravity account is supported per Windows user, and Swarm refuses to add a second `agy` agent. `agy` also has no login subcommand: `swarm-cli agent login agy-1` launches `agy` interactively — sign in, then exit it.
 
@@ -169,6 +196,22 @@ Other flags on `swarm-cli run`:
 - `--worktree-root <PATH>` — folder for task worktrees (default `C:\swarm-wt`).
 - `--timeout-mins <N>` — per-worker run deadline (default `30`).
 - `--orchestrator-timeout-mins <N>` — per-orchestrator question deadline (default `10`).
+
+Planned subtasks use cross-model review by default. Swarm picks an available signed-in agent
+from a different provider, preferring the one with the most known quota headroom. If none is
+eligible, Swarm logs the reason and uses the configured orchestrator if it is a different
+agent from the worker. When no eligible reviewer remains, the subtask is held.
+
+Use the optional profile settings below to change the default and override it for a task type.
+Swarm derives the task type from the first two literal path segments of the first owned glob.
+
+```toml
+[review]
+cross_model = false
+
+[review.by_type]
+"src/server" = true
+```
 
 Without `--profile`, Swarm merges without running project checks. `swarm-cli run` exits when nothing is queued, running, or waiting to merge; `Ctrl+C` cancels all active runs and kills their process trees.
 
@@ -257,7 +300,7 @@ swarm-cli task discard t7 --repo C:\path\to\my-game --yes
 Other task actions:
 
 - Cancel a `queued` or `running` task: `swarm-cli task cancel t7`
-- Merge a task in `reviewing` (for example after `swarm-cli task run`):
+- Merge a simple task in `reviewing` (for example after `swarm-cli task run`). Use the runner to review and merge planned subtasks.
   ```powershell
   swarm-cli task merge t7 --repo C:\path\to\my-game --profile profiles\roblox.toml
   ```
@@ -286,6 +329,7 @@ Pass `--json` for machine-readable output.
 ### From the desktop app
 
 - **Board:** six columns by state (`queued`, `running`, `reviewing`, `held`, `failed`, `merged`). Click a card to open the **Task** detail panel and load its diff.
+- **Live Map tab:** visual graph with the orchestrator at the top, worker agents in a row below it, and tasks/planned subtasks stacked under the agent running them (with unassigned queued tasks in their own column). Nodes are coloured by agent or task state with a legend at the top, cyan arrows show `depends_on` relationships between subtasks, and running nodes display shortened lock tags for their `owns` globs and exclusive `resources`. Click a task node to select it in the Task detail, Diff, and Output panels (or click an agent node to jump straight to its live output).
 - **Usage tab:** one card per agent (tokens over 5h / 24h / 7d, cost estimate, remaining / budget line, tokens-per-hour chart). Shows a "near limit → routing elsewhere" warning when an agent is rate-limited, Antigravity remaining is under 10%, or a Codex/Cursor budget is at least 90% used. Below the cards, a table lists recent tasks with tokens, cost, and tier (`-` until runs record a tier). Refreshes about every 10 seconds while the tab is open, and again when a run finishes.
 - **Timeline tab:** one lane per agent for the last 6 hours. Bars are runs (blue), retries (purple), and rate-limit pauses (orange); idle time is empty space. Hover a bar for the task title and times; click a bar to select that task on the board. Same refresh cadence as Usage.
 - **Diff panel:** shows the unified diff of the selected task's branch against the merge target (capped at 2 MB). Click **Diff** on a card or **Refresh** in the panel to reload.
@@ -317,3 +361,9 @@ Connect the Rojo plugin in a separate Studio place to the printed `localhost` po
   - Conflict previews (`task conflicts`) are one-shot rather than running periodically in the background.
   - Project checks that fail only after the merge-queue rebase are not automatically retried (the task ends `failed`).
   - Task previews are CLI-only (`swarm-cli task preview`); an app button is not wired yet.
+
+## Updates
+
+- The desktop app checks GitHub Releases for this repository and shows a "new version available" banner when a newer stable release exists.
+- Update checks are best-effort: failures are silent in the UI.
+- Self-update is intentionally off for now (`install-updater = false`): download and install releases manually.

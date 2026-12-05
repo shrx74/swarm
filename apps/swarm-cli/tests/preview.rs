@@ -172,8 +172,25 @@ async fn serves_a_custom_project_and_cleans_up_when_cancelled() {
         cancel.cancel();
     };
     let serving = preview::run(&fixture.cli, fixture.id, &opts, cancel.clone(), &mut out);
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(serving, inspect)
+    // If the preview ends before the server is seen (for example the fake Rojo could not bind
+    // the port), fail with its error and output instead of waiting for the timeout.
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::pin!(serving);
+        tokio::pin!(inspect);
+        let mut inspected = false;
+        loop {
+            tokio::select! {
+                result = &mut serving => {
+                    assert!(
+                        inspected,
+                        "preview ended before the server was seen: {result:?}; events: {:?}",
+                        fixture.preview_events()
+                    );
+                    break result;
+                }
+                () = &mut inspect, if !inspected => inspected = true,
+            }
+        }
     })
     .await
     .expect("fake Rojo did not start or stop in time");
