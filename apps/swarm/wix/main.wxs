@@ -35,7 +35,12 @@
             SummaryCodepage='1252'
             />
 
+        <!--
+          AllowSameVersionUpgrades: MSI versions ignore pre-release tags, so v0.2.0-rc.1 and
+          v0.2.0 both build as 0.2.0; without this the final release would install side by side.
+        -->
         <MajorUpgrade
+            AllowSameVersionUpgrades='yes'
             Schedule='afterInstallInitialize'
             DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
 

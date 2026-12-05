@@ -88,6 +88,35 @@ fn fake_rojo() -> String {
         .unwrap()
 }
 
+/// Bind a loopback port below 32768, outside the OS ephemeral range (Linux 32768–60999,
+/// Windows 49152–65535). Ports from `bind(0)` come from that range, and the connect-polling
+/// loops of tests running in parallel use it for their source ports, which can briefly
+/// occupy "our" port and make the preview report it busy.
+fn bind_low_port() -> TcpListener {
+    // Spread parallel tests (and test binaries) over the range by process id and a counter.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let salt = std::process::id().wrapping_mul(7919);
+    // Falls back to an ephemeral port only if the whole low range is taken.
+    for _ in 0..2000 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (salt.wrapping_add(n.wrapping_mul(97)) % 12_000) as u16;
+        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            return listener;
+        }
+    }
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("no free loopback port at all")
+}
+
+/// Wait (up to 10 s) until `port` can be bound on loopback again.
+async fn wait_until_port_free(port: u16) {
+    for _ in 0..500 {
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn refuses_a_task_without_a_worktree() {
     let mut fixture = Fixture::new("missing");
@@ -136,7 +165,7 @@ async fn serves_a_custom_project_and_cleans_up_when_cancelled() {
     let original = r#"{"name":"demo","tree":{"$path":"src"},"fakeAgentSleepMs":60000}"#;
     std::fs::write(fixture.worktree.join(project), original).unwrap();
     let generated = dir.join(PREVIEW_PROJECT_FILE);
-    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let occupied = bind_low_port();
     let port = occupied.local_addr().unwrap().port();
     let opts = preview::PreviewOptions {
         rojo: fake_rojo(),
@@ -154,6 +183,9 @@ async fn serves_a_custom_project_and_cleans_up_when_cancelled() {
     );
     assert!(!generated.exists());
     drop(occupied);
+    // On Linux a process another test is spawning right now can briefly hold a copy of the
+    // listener (fork before exec closes it), so the port is not free the instant we drop it.
+    wait_until_port_free(port).await;
 
     let inspect = async {
         // A connect alone is not proof the server is up: on Linux a connect to a free
@@ -266,9 +298,10 @@ async fn removes_a_leftover_preview_file_and_continues() {
     let leftover = fixture.worktree.join(PREVIEW_PROJECT_FILE);
     std::fs::write(&leftover, r#"{"name":"old","servePort":9,"tree":{}}"#).unwrap();
 
-    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let occupied = bind_low_port();
     let port = occupied.local_addr().unwrap().port();
     drop(occupied);
+    wait_until_port_free(port).await;
     let opts = preview::PreviewOptions {
         rojo: fake_rojo(),
         project: DEFAULT_PROJECT_FILE.into(),
