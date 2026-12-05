@@ -264,6 +264,14 @@ pub enum ProcessError {
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+/// Windows `DETACHED_PROCESS`: child runs without inheriting the parent's console.
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+/// Windows `CREATE_NEW_PROCESS_GROUP`: child is not killed when the parent console closes.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
 /// A child started with [`spawn_console`]. Wait on a tokio worker — never the engine or UI thread.
 #[derive(Debug)]
 pub struct ConsoleChild {
@@ -325,6 +333,33 @@ pub fn spawn_console(
         source,
     })?;
     Ok(ConsoleChild { child, program })
+}
+
+/// Start `program` detached so it keeps running after Swarm exits (no job object, no wait).
+///
+/// Used to launch `msiexec` for in-place upgrades. Stdin/stdout/stderr are discarded. Dropping
+/// the child handle does not kill the process (`std::process::Child` does not kill-on-drop).
+pub fn spawn_detached(
+    program: impl Into<PathBuf>,
+    args: impl IntoIterator<Item = impl Into<std::ffi::OsString>>,
+) -> Result<(), ProcessError> {
+    let program = program.into();
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    let _child = cmd.spawn().map_err(|source| ProcessError::Spawn {
+        program: program.clone(),
+        source,
+    })?;
+    Ok(())
 }
 
 /// Run `spec`, sending each output line to `lines` as it arrives, until the process tree ends,

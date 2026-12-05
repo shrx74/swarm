@@ -3,6 +3,7 @@
 //! Layer: L3. May depend only on lower layers (see `CLAUDE.md`).
 #![forbid(unsafe_code)]
 
+mod best_of;
 pub mod cancel;
 pub mod checks;
 pub mod conflicts;
@@ -23,11 +24,13 @@ pub mod timeline;
 pub mod update;
 pub mod usage;
 
+pub use best_of::pick_candidate;
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
     CheckCommand, CheckError, CheckReport, CheckResult, FailedPrepare, GateStatus, JestCounts,
-    JestSummary, JestTestSuite, LuneTestSuite, PrepareStep, ProjectProfile, parse_jest_summary,
-    run_checks,
+    JestSummary, JestTestSuite, LuneTestSuite, PrepareStep, ProjectProfile, VerifyStep,
+    parse_jest_summary, run_check_commands, run_checks, run_jest_suites, run_lune_suites,
+    run_test_files,
 };
 pub use conflicts::{ConflictScanError, ConflictWarning, ConflictWatch, scan};
 pub use dispatch::{
@@ -36,15 +39,15 @@ pub use dispatch::{
 pub use doctor::{DoctorItem, DoctorReport, DoctorStatus};
 pub use merge::{DEFAULT_MAX_REBASES, MergeError, MergeQueue, MergeResult};
 pub use orchestrator::{
-    Answer, CliOrchestrator, HEAVY_PREFIX, LIGHT_PREFIX, Orchestrator, OrchestratorError,
-    Overrides, PLAN_PREFIX, PlanOutcome, QUICK_PREFIX, Triage, TriageDecision, TriageSource,
-    override_of, overrides_of, parse_triage_word,
+    Answer, BUG_PREFIX, CliOrchestrator, HEAVY_PREFIX, LIGHT_PREFIX, Orchestrator,
+    OrchestratorError, Overrides, PLAN_PREFIX, PlanOutcome, QUICK_PREFIX, Triage, TriageDecision,
+    TriageSource, override_of, overrides_of, parse_triage_word,
 };
 pub use ownership::{OwnershipError, StrayPath, StrayReason, hold_reason, stray_paths};
 pub use prompts::{
-    DEFAULT_DIFF_MAX_BYTES, PlanInput, PromptError, RetryInput, ReviewInput, TriageInput,
-    WorkerInput, neutralize_closing_tag, render_plan, render_retry, render_review,
-    render_review_with_diff_budget, render_triage, render_worker, truncate_diff,
+    BugWorkerInput, DEFAULT_DIFF_MAX_BYTES, PlanInput, PromptError, RetryInput, ReviewInput,
+    TriageInput, WorkerInput, neutralize_closing_tag, render_plan, render_retry, render_review,
+    render_review_with_diff_budget, render_triage, render_worker, render_worker_bug, truncate_diff,
 };
 pub use recover::{RecoverError, Recovered, accept, discard, requeue};
 pub use review::{Review, ReviewError, ReviewOutcome, Verdict, review, review_json_schema};
@@ -76,7 +79,11 @@ pub use usage::{
 // Re-export store usage shapes the dashboard views carry so UI/tests need not depend on store.
 pub use setup::{WIZARD_FILE, WIZARD_SETTINGS_VERSION, WizardSettings};
 pub use swarm_store::{UsageBucket, WindowUsage};
-pub use update::{AvailableUpdate, check_for_update, is_newer_stable};
+pub use update::{
+    AvailableUpdate, InstallLaunched, ReleaseAsset, UpdateError, check_for_update,
+    install_windows_update, is_allowed_asset_url, is_newer_stable, parse_sha256_file,
+    select_windows_msi_assets, verify_sha256,
+};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;

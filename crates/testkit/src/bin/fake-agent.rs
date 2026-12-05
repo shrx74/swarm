@@ -43,7 +43,8 @@
 //!   serve <PROJECT>       accept Rojo arguments. A JSON project with `fakeAgentSleepMs`
 //!                         binds `servePort` on localhost and stays up for that many ms.
 //!   run <FILE>            accept Lune arguments (`lune run <file>`). Emits `run <file>` and
-//!                         exits 1 (with stderr) if the file contains `FAIL`.
+//!                         exits 1 (with stderr) if the file contains `FAIL`, or if a
+//!                         `-- FAIL_IF <path> contains <needle>` directive matches.
 //!   jest [FLAGS]          fake Jest runner: `--stdout <LINE>`, `--stderr <LINE>`,
 //!                         `--exit-code <N>`, `--write <PATH>=<TEXT>` (prints raw lines, no JSON).
 //!   mcp [FLAGS]           run a fake Roblox Studio MCP server over stdio (JSON-RPC 2.0).
@@ -197,7 +198,29 @@ fn main() -> ExitCode {
                 if let Some(path) = args.next() {
                     let contents = std::fs::read_to_string(&path).unwrap_or_default();
                     say.push(format!("run {path}"));
-                    if contents.contains("FAIL") {
+                    // `-- FAIL_IF <path> contains <needle>` fails when that file's body
+                    // contains the needle (for !bug proof tests). Plain `FAIL` still fails
+                    // when no FAIL_IF directives are present.
+                    let mut saw_directive = false;
+                    for line in contents.lines() {
+                        let Some(rest) = line.trim().strip_prefix("-- FAIL_IF ") else {
+                            continue;
+                        };
+                        saw_directive = true;
+                        let Some((dep, needle)) = rest.split_once(" contains ") else {
+                            continue;
+                        };
+                        let body = std::fs::read_to_string(dep.trim()).unwrap_or_default();
+                        if body.contains(needle.trim()) {
+                            stderr_lines.push(format!(
+                                "failed {path}: {} contains {}",
+                                dep.trim(),
+                                needle.trim()
+                            ));
+                            exit_code = 1;
+                        }
+                    }
+                    if !saw_directive && contents.contains("FAIL") {
                         stderr_lines.push(format!("failed {path}"));
                         exit_code = 1;
                     }

@@ -1,6 +1,6 @@
 # Status
 
-_Last updated: 2026-12-04_
+_Last updated: 2026-12-05_
 
 ## Overnight report (2026-12-04)
 
@@ -168,11 +168,15 @@ provider, Rojo or Studio run.
     wizard in the app (M7.4); release workflow with `dist` on version tags: MSI, PowerShell and
     shell installers (M7.1); data folder is now `%LOCALAPPDATA%\Swarm` — an existing
     `Project Swarm` folder is **renamed** on first start (never copied or deleted; if the rename
-    fails Swarm keeps using the old folder and says so), Start Menu shortcut (M7.2); update
-    check against GitHub Releases, app only, no self-update (M7.5).
+    fails Swarm keeps using the old folder and says so), Start Menu shortcut (M7.2); uninstall
+    keeps data by default — MSI checkbox / `PURGEDATA=1`, and `swarm-cli data remove --yes` for
+    non-MSI installs (M7.2b); update check against GitHub Releases (M7.5); **M7.8** one Swarm
+    MSI (app + CLI + profiles, per-user flat layout) and in-app / `swarm-cli update` (download,
+    SHA-256, msiexec; refuses while tasks run; URL allow-list hardened).
   - **M6.7** log in from the app; stale preview file detected and removed.
   - **M8** `rojo sourcemap` prepare step for `luau-lsp analyze`, Lune spec runner, Jest Lua
-    runner, Roblox check docs (M8.1–M8.3, M8.6).
+    runner, Roblox check docs (M8.1–M8.3, M8.6); pluggable `[verify]` pipeline per task type
+    (M8.4); `!bug` test-first mode with base-fail / task-pass proof (M8.5).
   - **M9** effort tier from the single triage call, `!light` / `!heavy`, always-Heavy rules,
     per-provider tier table, Light → Standard → Heavy escalation, tier recorded per run with
     pass rate and tokens by tier (M9.1–M9.6).
@@ -183,6 +187,19 @@ provider, Rojo or Studio run.
     the timeline; cross-model review by a different provider, falling back to the orchestrator
     with a logged event (M12.1). A planned subtask with no eligible reviewer is held.
   - Gate for round 17: fmt, clippy (Windows + Linux target) clean, 631 passed, 0 failed.
+
+- **M12.2** `!best2`, `!best3`, and `!best4` run verified candidates in separate worktrees.
+  Use `!plan` to apply best-of-N to each planned subtask. The orchestrator selects a candidate
+  with JSON. For manual selection, set `best_of = false` under `[review.by_type]` or run without
+  an orchestrator. The hold lists the candidate IDs. Run `swarm-cli task pick <task> <candidate>`,
+  then resume the inbox runner with the same repository and profile if it has stopped.
+- **M12.4** Recent task usage reports the latest recorded effort tier.
+- **Round 18** merges M8.4/M8.5, M12.2, M7.2b and M7.8; best-of candidates run the verify
+  pipeline without its review step (the orchestrator compares them instead). Licence metadata
+  removed (personal use). The new MSI has not been built or installed yet: it is built by the
+  release workflow on the next tag.
+- **M13.1** (game repo) CI runs selene, stylua, `rojo build` and an Open Cloud smoke test on a
+  test experience; merged 2026-12-05.
 
 ## In progress
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.

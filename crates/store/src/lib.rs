@@ -10,6 +10,7 @@
 
 pub mod agents;
 mod attempts;
+mod best_of;
 mod board;
 pub mod events;
 mod limits;
@@ -28,6 +29,7 @@ use swarm_core::{TaskId, Timestamp};
 
 pub use agents::{AgentBudget, AgentRecord, NewAgent};
 pub use attempts::{AttemptId, RunAttempt, RunOutcome, RunRole, TierUsage};
+pub use best_of::BestCandidate;
 pub use board::{BoardAgent, BoardSnapshot, BoardTask};
 pub use events::{EventRecord, MAX_EVENT_MESSAGE_CHARS};
 pub use limits::{Backoff, RateLimit};

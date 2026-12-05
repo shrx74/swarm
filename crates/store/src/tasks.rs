@@ -78,32 +78,40 @@ impl Store {
 
     /// Move `id` to `to` if the state machine allows it. On refusal the row is unchanged.
     pub fn transition_task(&mut self, id: TaskId, to: TaskState) -> Result<TaskRecord, StoreError> {
-        if let Some(reason) = to.reason() {
-            clean_reason(reason)?;
-        }
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current = read_one(&tx, id)?.ok_or(StoreError::TaskNotFound(id))?;
-        let from_name = current.state().name();
-        let mut task = current.to_task();
-        task.transition(to).map_err(|e| map_transition(id, e))?;
-        let (state, reason) = state_parts(task.state());
-        let now = ms_to_sql(Timestamp::now().0);
-        let n = tx.execute(
-            "UPDATE tasks SET state = ?1, reason = ?2, updated_at_ms = ?3
-             WHERE id = ?4 AND state = ?5",
-            params![state, reason, now, id_to_sql(id)?, from_name],
-        )?;
-        if n != 1 {
-            return Err(StoreError::Corrupt(format!(
-                "task {id} changed while it was being updated"
-            )));
-        }
-        let updated = read_one(&tx, id)?.ok_or(StoreError::TaskNotFound(id))?;
+        let updated = transition(&tx, id, to)?;
         tx.commit()?;
         Ok(updated)
     }
+}
+
+pub(crate) fn transition(
+    conn: &Connection,
+    id: TaskId,
+    to: TaskState,
+) -> Result<TaskRecord, StoreError> {
+    if let Some(reason) = to.reason() {
+        clean_reason(reason)?;
+    }
+    let current = read_one(conn, id)?.ok_or(StoreError::TaskNotFound(id))?;
+    let from_name = current.state().name();
+    let mut task = current.to_task();
+    task.transition(to).map_err(|e| map_transition(id, e))?;
+    let (state, reason) = state_parts(task.state());
+    let now = ms_to_sql(Timestamp::now().0);
+    let n = conn.execute(
+        "UPDATE tasks SET state = ?1, reason = ?2, updated_at_ms = ?3
+         WHERE id = ?4 AND state = ?5",
+        params![state, reason, now, id_to_sql(id)?, from_name],
+    )?;
+    if n != 1 {
+        return Err(StoreError::Corrupt(format!(
+            "task {id} changed while it was being updated"
+        )));
+    }
+    read_one(conn, id)?.ok_or(StoreError::TaskNotFound(id))
 }
 
 fn read_one(conn: &Connection, id: TaskId) -> Result<Option<TaskRecord>, StoreError> {
@@ -179,7 +187,7 @@ fn state_parts(state: &TaskState) -> (&'static str, Option<&str>) {
     (state.name(), state.reason())
 }
 
-fn task_id(id: i64) -> Result<TaskId, StoreError> {
+pub(crate) fn task_id(id: i64) -> Result<TaskId, StoreError> {
     u64::try_from(id)
         .map(TaskId)
         .map_err(|_| StoreError::Corrupt(format!("task id {id} is out of range")))

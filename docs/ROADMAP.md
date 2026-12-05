@@ -162,15 +162,22 @@ M6.6. Provider and tool flags below are unverified until checked with `--help` a
 - [x] M7.6 Upgrade safety: store migrations run on start with a backup of the database first;
   test upgrading from the previous release
 - [ ] M7.7 (optional) Code signing so Windows SmartScreen stops warning
+- [x] M7.8 One installer (app + CLI in one folder) and in-app update: one Windows MSI named
+  Swarm installs `swarm.exe` + `swarm-cli.exe` + `profiles\` per-user; **Update now** /
+  `swarm-cli update` download, SHA-256-verify, and launch the MSI
+- [ ] M7.9 First-run wizard: one-click "Set up from open Studio place" (detect the place open
+  in Studio, create or pick the Rojo repo and profile from it)
+- [ ] M7.10 Verify the MSI on a real machine: v0.1.0 zip → v0.2.0 MSI, then "Update now" to the
+  next release; uninstall with and without the delete-data box
 
 ## M8 — Stronger verification
 - [x] M8.1 `luau-lsp analyze` as a profile check, with `rojo sourcemap` generated first (scratch
   file, never committed)
 - [x] M8.2 Lune runner for pure-logic tests (`*.spec.luau` under a configured folder)
 - [x] M8.3 Jest Lua tests through a CLI runner (Studio backend first; Open Cloud later in M13)
-- [ ] M8.4 Pluggable verify pipeline: ordered steps per task type (fast checks → Lune → Jest →
+- [x] M8.4 Pluggable verify pipeline: ordered steps per task type (fast checks → Lune → Jest →
   review), configured in the profile
-- [ ] M8.5 Test-first mode for bugs (`!bug`): worker writes a failing test, then the fix; verify
+- [x] M8.5 Test-first mode for bugs (`!bug`): worker writes a failing test, then the fix; verify
   proves the test now passes
 - [x] M8.6 Update `docs/roblox.md` and the Roblox profile with the new checks
 
@@ -207,21 +214,23 @@ M6.6. Provider and tool flags below are unverified until checked with `--help` a
 ## M12 — Quality multipliers
 - [x] M12.1 Cross-model review: a different provider than the worker reviews the diff
   (configurable per task type)
-- [ ] M12.2 `!best3` best-of-N: same task on N agents in separate worktrees; only candidates that
+- [x] M12.2 `!best3` best-of-N: same task on N agents in separate worktrees; only candidates that
   pass verify compete; orchestrator or user picks; losers discarded
 - [x] M12.3 Routing by results: prefer the agent with the best check pass rate for that task type
 - [ ] M12.4 Follow-ups found in rounds 15–17 (added 2026-12-04):
-  `recent_task_usage` fills `tier` from the run's effort tier (still `None`); the MSI never
-  deletes data or profiles on uninstall (M7.2 asked for "ask first" — decide whether to add a
-  prompt); M7.5 has no self-update (dist's updater is off); timing flakes under load:
+  effort tier in `recent_task_usage` is implemented (M12.2); the uninstall data prompt is M7.2b
+  and self-update is M7.8; timing flakes under load:
   `orchestrator_worktree_*` runner tests, `checks::cancels_a_running_check_and_keeps_its_output`
   and `preview::serves_a_custom_project_and_cleans_up_when_cancelled` (fixed start-up timeouts on
-  slow CI runners)
+  slow CI runners); Linux `checks::tests::failing_prepare_fails_check_and_skips_main_command`
+  hit ETXTBSY ("Text file busy") spawning a freshly written fake check while other tests fork;
+  the preview test also saw "no free preview port" on CI (round 18)
 
 ## M13 — Cloud CI and assets (experimental)
-- [ ] M13.1 Open Cloud Luau Execution tests in GitHub Actions for the game repo (test place, API
+- [x] M13.1 Open Cloud Luau Execution tests in GitHub Actions for the game repo (test place, API
   key with the right scope; verify results by re-reading — a missing scope can report success)
 - [ ] M13.2 Turn on "Require status checks" in the game repo's ruleset once M13.1 is green
+  (note: rulesets / required checks on a private repo need GitHub Pro — the user's call)
 - [ ] M13.3 Asphalt for assets: assets referenced by name from generated Luau, lockfile in Git
 - [ ] M13.4 Asset agent: Blender MCP and Studio mesh/material generation as a separate agent
   role working on models while code agents work on scripts

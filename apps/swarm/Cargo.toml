@@ -1,9 +1,8 @@
 [package]
 name = "swarm"
-description = "Project Swarm desktop app (egui)."
+description = "Project Swarm desktop app and CLI (one install)."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 publish.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -12,18 +11,28 @@ repository.workspace = true
 workspace = true
 
 # Opt into dist despite publish = false (workspace default).
+# Both `swarm` and `swarm-cli` binaries ship in one archive / MSI / installer.
 [package.metadata.dist]
 dist = true
 
 [package.metadata.wix]
 upgrade-guid = "01903E2E-F47A-4CC0-8B0F-17B080C92F38"
-path-guid = "5117EE8B-70E6-4F12-A620-F2F9EA647ECF"
+path-guid = "D4A8F2C1-6E3B-4A9D-B7C5-8F1E0A2D3B46"
 license = false
 eula = false
+
+[[bin]]
+name = "swarm"
+path = "src/main.rs"
+
+[[bin]]
+name = "swarm-cli"
+path = "src/bin/swarm-cli.rs"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+swarm-cli = { path = "../swarm-cli" }
 swarm-core.workspace = true
 swarm-platform.workspace = true
 swarm-providers.workspace = true

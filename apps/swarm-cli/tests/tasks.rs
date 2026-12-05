@@ -244,3 +244,50 @@ async fn conflicts_prints_warnings_and_records_events() {
     assert_eq!(events.len(), 2);
     assert!(events.iter().all(|event| event.kind == "conflict_warning"));
 }
+
+#[tokio::test]
+async fn pick_queues_one_verified_candidate_for_merge() {
+    use swarm_core::TaskState;
+    use swarm_store::{DB_FILE, Store};
+
+    let data = DataDir::new("pick");
+    let result = swarm(&data, &["task", "submit", "!best2", "choose"]).await;
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let mut store = Store::open(&data.0.join(DB_FILE)).unwrap();
+    let task = store.tasks().unwrap()[0].id;
+    let candidates = store.start_best_group(task, 2).unwrap();
+    for id in &candidates {
+        store.transition_task(*id, TaskState::Running).unwrap();
+        store.transition_task(*id, TaskState::Reviewing).unwrap();
+    }
+    store
+        .pass_best_candidate(candidates[1], "1 check passed", None)
+        .unwrap();
+    store
+        .transition_task(
+            task,
+            TaskState::Held {
+                reason: "pick".into(),
+            },
+        )
+        .unwrap();
+
+    let task_arg = task.to_string();
+    let invalid_arg = candidates[0].to_string();
+    let out = swarm(&data, &["task", "pick", &task_arg, &invalid_arg]).await;
+    assert_ne!(out.code, Some(0));
+    let winner_arg = candidates[1].to_string();
+    let out = swarm(&data, &["task", "pick", &task_arg, &winner_arg]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(
+        store.task(task).unwrap().unwrap().state(),
+        &TaskState::Reviewing
+    );
+    assert!(
+        store
+            .best_candidate(candidates[1])
+            .unwrap()
+            .unwrap()
+            .selected
+    );
+}

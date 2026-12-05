@@ -3,7 +3,6 @@ name = "swarm-cli"
 description = "Project Swarm headless CLI."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 publish.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -11,15 +10,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
-# Opt into dist despite publish = false (workspace default).
+# Distributed as a second binary of the `swarm` package (one archive / MSI / installer).
 [package.metadata.dist]
-dist = true
-
-[package.metadata.wix]
-upgrade-guid = "A8E6C4D1-E4B7-4C45-B653-C28DBA2E8C4D"
-path-guid = "05CE9FE2-43A6-4900-855A-1087183CA200"
-license = false
-eula = false
+dist = false
 
 [dependencies]
 anyhow.workspace = true

@@ -3,7 +3,6 @@ name = "swarm-engine"
 description = "Scheduler, triage, planner, dispatcher, reviewer, merge queue, event bus."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 publish.workspace = true
 
 [lints]
@@ -14,7 +13,9 @@ dunce.workspace = true
 globset.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+schemars.workspace = true
 semver.workspace = true
+sha2.workspace = true
 swarm-core.workspace = true
 swarm-git.workspace = true
 swarm-locks.workspace = true

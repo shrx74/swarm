@@ -2005,3 +2005,406 @@ async fn recovery_never_touches_a_task_branch_in_another_repository() {
             .any(|(k, m)| k == "warning" && m.contains("left for you to delete"))
     );
 }
+
+fn bug_lune_profile(s: &Setup) -> ProjectProfile {
+    let exe = swarm_testkit::fake_agent_exe().expect("fake-agent is not built");
+    let program = exe.to_string_lossy().replace('\\', "/");
+    let path = s._tmp.0.join("bug-profile.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"version = 1
+name = "bug"
+checks = []
+[[lune_tests]]
+dir = "tests"
+pattern = "*.spec.luau"
+program = "{program}"
+"#
+        ),
+    )
+    .unwrap();
+    ProjectProfile::load(&path).unwrap()
+}
+
+async fn seed_buggy_repo(s: &Setup, code: &str) {
+    std::fs::create_dir_all(s.repo.join("src")).unwrap();
+    std::fs::create_dir_all(s.repo.join("tests")).unwrap();
+    std::fs::write(s.repo.join("src/code.txt"), code).unwrap();
+    std::fs::write(s.repo.join("tests/.keep"), "").unwrap();
+    git(&s.repo, &["add", "src/code.txt", "tests/.keep"]).await;
+    git(&s.repo, &["commit", "-m", "seed"]).await;
+}
+
+#[tokio::test]
+async fn bug_mode_merges_when_new_test_fails_on_base_and_passes_on_task() {
+    let s = setup("bug-ok").await;
+    seed_buggy_repo(&s, "BUG\n").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick !bug fix the code bug").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--write",
+            "tests/repro.spec.luau=-- FAIL_IF src/code.txt contains BUG",
+            "--write",
+            "src/code.txt=ok",
+        ],
+    )];
+    let mut cfg = config(&s);
+    cfg.profile = bug_lune_profile(&s);
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("src/code.txt")).unwrap(),
+        "ok"
+    );
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "verify" && m.contains("bug-proof") && m.contains("passed")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_mode_holds_when_new_test_already_passes_on_base() {
+    let s = setup("bug-pass-base").await;
+    seed_buggy_repo(&s, "ok\n").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick !bug fix nothing").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--write",
+            "tests/repro.spec.luau=-- FAIL_IF src/code.txt contains BUG",
+            "--write",
+            "src/code.txt=still-ok",
+        ],
+    )];
+    let mut cfg = config(&s);
+    cfg.profile = bug_lune_profile(&s);
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason } if reason.contains("passed on base")),
+        "{state:?} {log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "verify" && m.contains("bug-proof") && m.contains("passed on base")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_mode_holds_when_no_test_file_changed() {
+    let s = setup("bug-no-test").await;
+    seed_buggy_repo(&s, "BUG\n").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick !bug fix without a test").unwrap().id;
+    let agents = vec![agent(&s.app, "w1", &["--write", "src/code.txt=ok"])];
+    let mut cfg = config(&s);
+    cfg.profile = bug_lune_profile(&s);
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason } if reason.contains("test file")),
+        "{state:?} {log:?}"
+    );
+    assert!(
+        log.iter().any(|(k, m)| k == "verify"
+            && m.contains("bug-proof")
+            && m.contains("no changed test")),
+        "{log:?}"
+    );
+}
+
+fn best_profile(setup: &Setup) -> ProjectProfile {
+    let path = setup._tmp.0.join("best-of.toml");
+    let exe = swarm_testkit::fake_agent_exe().unwrap();
+    let program = serde_json::to_string(exe.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        format!("version = 1\nname = \"best-of\"\n[[checks]]\nprogram = {program}\nargs = [\"run\", \"result.txt\"]\n"),
+    ).unwrap();
+    ProjectProfile::load(path).unwrap()
+}
+
+fn best_workers(setup: &Setup, results: [&str; 3]) -> Vec<RunnerAgent> {
+    [
+        ("worker-a", ProviderKind::Claude),
+        ("worker-b", ProviderKind::Codex),
+        ("worker-c", ProviderKind::Cursor),
+    ]
+    .into_iter()
+    .zip(results)
+    .map(|((id, kind), result)| {
+        agent_with_provider(
+            &setup.app,
+            id,
+            &["--write", &format!("result.txt={result}")],
+            kind,
+        )
+    })
+    .collect()
+}
+
+async fn assert_best_cleaned(setup: &Setup, store: &Store, group: TaskId) {
+    assert!(
+        git(&setup.repo, &["branch", "--list", "swarm/*"])
+            .await
+            .is_empty()
+    );
+    for candidate in store.best_candidates(group).unwrap() {
+        assert!(!setup.worktrees.join(candidate.task.to_string()).exists());
+        assert!(
+            store
+                .events_for_task(candidate.task)
+                .unwrap()
+                .iter()
+                .any(|event| {
+                    event.kind == "branch" && event.message.starts_with("deleted swarm/")
+                })
+        );
+    }
+}
+
+#[tokio::test]
+async fn best_of_selects_only_verified_candidates_and_reasks_once() {
+    let s = setup("best_of_select").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let group = store.add_task("!best3 !light write result.txt").unwrap().id;
+    let mut cfg = config(&s);
+    cfg.profile = best_profile(&s);
+    let mut agents = best_workers(&s, ["first", "FAIL", "winner"]);
+    // Three different worker providers win the slots. Match the second prompt before the
+    // original template because a provider without a session may receive both in one prompt.
+    let id = TaskId(group.0 + 3);
+    let correction = format!(r#"Your selection was rejected={{"candidate":"{id}"}}"#);
+    let invalid = format!(
+        r#"selecting one candidate={{"candidate":"{}"}}"#,
+        TaskId(group.0 + 2)
+    );
+    agents.push(agent(
+        &s.app,
+        "worker-aa",
+        &["--structured-if", &correction, "--structured-if", &invalid],
+    ));
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("worker-aa").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    assert_eq!(
+        store.task(group).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("result.txt")).unwrap(),
+        "winner"
+    );
+    let attempts = store.attempts_for_task(group).unwrap();
+    let workers: Vec<_> = attempts
+        .iter()
+        .filter(|attempt| attempt.role == RunRole::Worker)
+        .collect();
+    assert_eq!(workers.len(), 3);
+    assert!(
+        workers
+            .iter()
+            .all(|attempt| attempt.tier == EffortTier::Light)
+    );
+    assert_eq!(
+        workers
+            .iter()
+            .filter(|attempt| attempt.outcome == RunOutcome::FailedChecks)
+            .count(),
+        1
+    );
+    let reviews: Vec<_> = attempts
+        .iter()
+        .filter(|attempt| attempt.role == RunRole::Review)
+        .map(|a| a.outcome)
+        .collect();
+    assert_eq!(reviews, [RunOutcome::Rejected, RunOutcome::Passed]);
+    assert_best_cleaned(&s, &store, group).await;
+}
+
+#[tokio::test]
+async fn best_of_all_failed_checks_reports_every_candidate() {
+    let s = setup("best_of_fail").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let group = store.add_task("!quick !best3 write result.txt").unwrap().id;
+    let mut cfg = config(&s);
+    cfg.profile = best_profile(&s);
+    let mut runner = Runner::new(
+        cfg,
+        best_workers(&s, ["FAIL"; 3]),
+        None,
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let task = store.task(group).unwrap().unwrap();
+    assert!(matches!(task.state(), TaskState::Failed { .. }));
+    let reason = task.state().reason().unwrap();
+    let candidates = store.best_candidates(group).unwrap();
+    assert_eq!(candidates.len(), 3);
+    for candidate in candidates {
+        assert!(reason.contains(&format!("{}:", candidate.task)), "{reason}");
+        assert_eq!(
+            store.worker_outcome(candidate.task).unwrap(),
+            Some(RunOutcome::FailedChecks)
+        );
+    }
+    assert_best_cleaned(&s, &store, group).await;
+}
+
+#[tokio::test]
+async fn best_of_manual_pick_merges_after_runner_restart() {
+    let s = setup("best_of_manual").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let group = store.add_task("!best3 write result.txt").unwrap().id;
+    let mut cfg = config(&s);
+    cfg.profile = best_profile(&s);
+    let agents = best_workers(&s, ["first", "FAIL", "picked"]);
+    let mut runner =
+        Runner::new(cfg.clone(), agents.clone(), None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    drop(runner);
+
+    let task = store.task(group).unwrap().unwrap();
+    assert!(matches!(task.state(), TaskState::Held { .. }));
+    let candidates = store.best_candidates(group).unwrap();
+    let invalid = candidates
+        .iter()
+        .find(|candidate| candidate.checks.is_none())
+        .unwrap();
+    let winner = candidates.last().unwrap().task;
+    assert!(swarm_engine::pick_candidate(&mut store, group, invalid.task).is_err());
+    swarm_engine::pick_candidate(&mut store, group, winner).unwrap();
+    assert!(swarm_engine::pick_candidate(&mut store, group, winner).is_err());
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    assert_eq!(
+        store.task(group).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("result.txt")).unwrap(),
+        "picked"
+    );
+    assert_best_cleaned(&s, &store, group).await;
+}
+
+#[tokio::test]
+async fn best_of_plan_keeps_ownership_and_honors_manual_profile() {
+    let s = setup("best_of_plan").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let parent = store.add_task("!heavy !best2 !plan add a.txt").unwrap().id;
+    let plan = one_subtask_plan();
+    let agents = vec![
+        agent(&s.app, "z-orch", &["--structured", &plan]),
+        agent_with_provider(
+            &s.app,
+            "w1",
+            &["--write", "a.txt=right"],
+            ProviderKind::Codex,
+        ),
+        agent_with_provider(
+            &s.app,
+            "w2",
+            &["--write", "outside.txt=stray"],
+            ProviderKind::Cursor,
+        ),
+    ];
+    let mut cfg = config(&s);
+    let profile = s._tmp.0.join("manual profile.toml");
+    std::fs::write(
+        &profile,
+        "version = 1\nname = \"manual\"\n[review.by_type]\nbest_of = false\n",
+    )
+    .unwrap();
+    cfg.profile = ProjectProfile::load(profile).unwrap();
+    let mut runner = Runner::new(
+        cfg,
+        agents,
+        Some(AgentId::new("z-orch").unwrap()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+
+    let group = store.children(parent).unwrap()[0];
+    assert!(matches!(
+        store.task(group).unwrap().unwrap().state(),
+        TaskState::Held { .. }
+    ));
+    let candidates = store.best_candidates(group).unwrap();
+    let winner = candidates
+        .iter()
+        .find(|candidate| candidate.checks.is_some())
+        .unwrap()
+        .task;
+    let loser = candidates
+        .iter()
+        .find(|candidate| candidate.checks.is_none())
+        .unwrap()
+        .task;
+    assert!(
+        store
+            .task(loser)
+            .unwrap()
+            .unwrap()
+            .state()
+            .reason()
+            .unwrap()
+            .contains("outside.txt")
+    );
+
+    let overlap = store.add_task("!quick also edit a.txt").unwrap().id;
+    runner.step(&mut store).await.unwrap();
+    assert_eq!(
+        store.task(overlap).unwrap().unwrap().state(),
+        &TaskState::Queued
+    );
+    store
+        .transition_task(
+            overlap,
+            TaskState::Failed {
+                reason: "test finished".into(),
+            },
+        )
+        .unwrap();
+
+    swarm_engine::pick_candidate(&mut store, group, winner).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    assert_eq!(
+        store.task(parent).unwrap().unwrap().state(),
+        &TaskState::Merged
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("a.txt")).unwrap(),
+        "right"
+    );
+    assert!(!s.repo.join("outside.txt").exists());
+    assert_best_cleaned(&s, &store, group).await;
+}

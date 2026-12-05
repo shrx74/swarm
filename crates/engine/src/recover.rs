@@ -67,6 +67,9 @@ pub enum RecoverError {
     /// The held task has no recorded worktree, so there is no result to accept.
     #[error("task {0} has no recorded worktree; there is no result to accept")]
     NoResult(TaskId),
+    /// Candidate worktrees are managed by their selection group.
+    #[error("candidate {task} is managed by best-of task {group}")]
+    BestCandidate { task: TaskId, group: TaskId },
     /// The worktree or branch could not be removed.
     #[error("could not remove the attempt of {task}: {reason}")]
     Cleanup {
@@ -84,12 +87,24 @@ pub async fn requeue(
     repo: &Path,
     task: TaskId,
 ) -> Result<Recovered, RecoverError> {
+    if let Some(candidate) = store.best_candidate(task)? {
+        return Err(RecoverError::BestCandidate {
+            task,
+            group: candidate.group,
+        });
+    }
     let record = store.task(task)?.ok_or(RecoverError::NotFound(task))?;
     if !store.children(task)?.is_empty() {
         return Err(RecoverError::HasSubtasks(task));
     }
     match record.state() {
         TaskState::Held { .. } => {
+            if store.is_best_group(task)? {
+                return Err(StoreError::InvalidValue(format!(
+                    "{task} has results awaiting a best-of pick"
+                ))
+                .into());
+            }
             remove_attempt(store, worktrees, repo, task).await?;
             store.transition_task(task, TaskState::Queued)?;
             store.add_event("requeue", Some(task), None, "requeued by you")?;
@@ -122,6 +137,7 @@ pub async fn requeue(
 
 /// Send a held result on to verification and merge as it is.
 pub fn accept(store: &mut Store, task: TaskId) -> Result<Recovered, RecoverError> {
+    ensure_selected(store, task)?;
     let record = store.task(task)?.ok_or(RecoverError::NotFound(task))?;
     if !store.children(task)?.is_empty() {
         return Err(RecoverError::HasSubtasks(task));
@@ -150,6 +166,7 @@ pub async fn discard(
     repo: &Path,
     task: TaskId,
 ) -> Result<Recovered, RecoverError> {
+    ensure_selected(store, task)?;
     let record = store.task(task)?.ok_or(RecoverError::NotFound(task))?;
     if !store.children(task)?.is_empty() {
         return Err(RecoverError::HasSubtasks(task));
@@ -165,6 +182,20 @@ pub async fn discard(
             "held or failed",
         ));
     }
+    for candidate in store.best_candidates(task)? {
+        remove_attempt(store, worktrees, repo, candidate.task).await?;
+        let candidate_task = store
+            .task(candidate.task)?
+            .ok_or(RecoverError::NotFound(candidate.task))?;
+        if !candidate_task.state().is_finished() {
+            store.transition_task(
+                candidate.task,
+                TaskState::Failed {
+                    reason: "best-of task discarded by you".into(),
+                },
+            )?;
+        }
+    }
     remove_attempt(store, worktrees, repo, task).await?;
     store.transition_task(
         task,
@@ -176,15 +207,27 @@ pub async fn discard(
     Ok(Recovered::Discarded(task))
 }
 
+fn ensure_selected(store: &Store, task: TaskId) -> Result<(), RecoverError> {
+    if let Some(candidate) = store.best_candidate(task)?
+        && !candidate.selected
+    {
+        return Err(RecoverError::BestCandidate {
+            task,
+            group: candidate.group,
+        });
+    }
+    Ok(())
+}
+
 /// Remove the task's worktree and branch (if any) and forget its run.
-async fn remove_attempt(
+pub(crate) async fn remove_attempt(
     store: &mut Store,
     worktrees: &Worktrees,
     repo: &Path,
     task: TaskId,
-) -> Result<(), RecoverError> {
+) -> Result<bool, RecoverError> {
     let Some(run) = store.task_run(task)? else {
-        return Ok(());
+        return Ok(false);
     };
     let wt = Worktree {
         repo: repo.to_path_buf(),
@@ -210,7 +253,7 @@ async fn remove_attempt(
                 run.branch
             ),
         )?;
-        return Ok(());
+        return Ok(false);
     }
     let wt_git = common_git_dir(&run.worktree)
         .await
@@ -245,7 +288,7 @@ async fn remove_attempt(
         Err(err) => return Err(cleanup(err.to_string())),
     }
     store.clear_task_run(task)?;
-    Ok(())
+    Ok(true)
 }
 
 fn branch_missing(err: &swarm_git::GitError) -> bool {
@@ -253,7 +296,7 @@ fn branch_missing(err: &swarm_git::GitError) -> bool {
 }
 
 /// A subtask coming back to life puts its held planned task back to `running`.
-fn reopen_parent(store: &mut Store, task: TaskId) -> Result<(), StoreError> {
+pub(crate) fn reopen_parent(store: &mut Store, task: TaskId) -> Result<(), StoreError> {
     let Some(parent) = store.task_parent(task)? else {
         return Ok(());
     };

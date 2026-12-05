@@ -1,0 +1,39 @@
+---
+source: crates/engine/src/prompts.rs
+expression: rendered
+---
+You are a Swarm worker agent executing subtask `shop-server` (attempt 1).
+
+Title: Shop server purchase validation
+
+<instructions>
+Fix duplicate currency deduction on retry
+</instructions>
+
+Owned paths (you may create, edit, or delete only files matching these globs):
+- src/server/Shop/**
+
+Reference paths (read-only context):
+- src/shared/ShopTypes.luau
+
+Exclusive resources:
+- studio
+
+Acceptance criteria:
+- Bug reproduces with a failing test first
+- New test fails on base and passes with the fix
+
+Test-first bug workflow (required):
+- First add or update a regression test that reproduces the bug in the profile's test folders and patterns:
+- lune: tests/**/*.spec.luau
+- jest: tests/**/*.spec.luau
+- The regression test must fail before the fix, then pass after the fix.
+- Keep the test focused on the bug and deterministic.
+
+Hard rules:
+- Change only files matching the owned paths above. Any edit outside owned paths will hold the task.
+- Never touch `.git` files or lock files.
+- Do not commit, merge, rebase, or switch branches (Swarm makes the commit and handles merging).
+- Do not start long-running servers or background daemons.
+- Short commands such as builds and tests are fine; Swarm runs the project checks itself.
+- Finish with a short summary of the bug, the added/changed test, and the fix.

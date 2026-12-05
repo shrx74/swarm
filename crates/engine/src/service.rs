@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -146,6 +146,13 @@ pub enum Command {
         /// Held task to accept.
         task: TaskId,
     },
+    /// Select one verified candidate for a held best-of task.
+    PickTask {
+        /// The held best-of task.
+        task: TaskId,
+        /// The candidate task ID shown in the hold reason.
+        candidate: TaskId,
+    },
     /// Throw away the attempt and leave the task failed.
     DiscardTask {
         /// Held or failed task to discard.
@@ -200,6 +207,18 @@ pub enum Command {
     OpenUrl {
         /// URL to open.
         url: String,
+    },
+    /// Download the Windows MSI for a known update, verify SHA-256, launch msiexec, then ask the
+    /// app to close. On non-Windows the engine opens the release page instead.
+    InstallUpdate {
+        /// Version string from [`Event::UpdateAvailable`].
+        version: String,
+        /// Release page URL.
+        url: String,
+        /// Windows MSI asset URL, when present.
+        msi_url: Option<String>,
+        /// Matching `.sha256` asset URL.
+        sha256_url: Option<String>,
     },
     /// Stop the background thread.
     Shutdown,
@@ -457,7 +476,15 @@ pub enum Event {
         version: String,
         /// Release page URL.
         url: String,
+        /// Windows MSI asset URL, when the release publishes one.
+        msi_url: Option<String>,
+        /// Matching `.sha256` asset URL.
+        sha256_url: Option<String>,
     },
+    /// Progress text for an in-flight Windows update install (banner / status line).
+    UpdateStatus(String),
+    /// The MSI installer was launched; the UI should close so files can be replaced.
+    UpdateInstallStarted,
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -523,7 +550,9 @@ impl EngineService {
 
 /// Clear message when the app cannot open an interactive login window.
 pub fn login_cli_missing_message(agent_id: &str) -> String {
-    format!("swarm-cli was not found next to the app; run: swarm-cli agent login {agent_id}")
+    format!(
+        "swarm-cli was not found next to the app; reinstall with the Swarm installer (one MSI that includes swarm.exe and swarm-cli.exe), or run: swarm-cli agent login {agent_id}"
+    )
 }
 
 /// Resolve `swarm-cli` beside the running executable, or `None` when missing / not Windows.
@@ -670,6 +699,8 @@ fn engine_thread(
     let login_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let login_windows: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut login_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Blocks a second InstallUpdate while download/verify/msiexec launch is still running.
+    let update_inflight = Arc::new(AtomicBool::new(false));
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
     }
@@ -941,6 +972,45 @@ fn engine_thread(
                     Event::Error(format!("could not open URL: {error}")),
                 ),
             },
+            Ok(Command::InstallUpdate {
+                version,
+                url,
+                msi_url,
+                sha256_url,
+            }) => {
+                if tasks_blocking_update(store.as_ref()) {
+                    emit(
+                        &event_tx,
+                        &waker,
+                        Event::Error(
+                            "cannot install update while tasks are running or reviewing — finish or cancel them first"
+                                .into(),
+                        ),
+                    );
+                } else if update_inflight
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    emit(
+                        &event_tx,
+                        &waker,
+                        Event::UpdateStatus("Downloading update…".into()),
+                    );
+                } else {
+                    handle_install_update(
+                        &runtime,
+                        &event_tx,
+                        &waker,
+                        Arc::clone(&update_inflight),
+                        update::AvailableUpdate {
+                            version,
+                            url,
+                            msi_url,
+                            sha256_url,
+                        },
+                    );
+                }
+            }
             Ok(Command::LoadDiff { task }) => match store.as_ref() {
                 Some(store) => load_diff(
                     store,
@@ -983,6 +1053,17 @@ fn engine_thread(
                         &event_tx,
                         &waker,
                     );
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::PickTask { task, candidate }) => match store.as_mut() {
+                Some(store) => {
+                    let message = match crate::pick_candidate(store, task, candidate) {
+                        Ok(()) => format!("{task}: selected {candidate} for merge"),
+                        Err(err) => err.to_string(),
+                    };
+                    emit_task_action(&event_tx, &waker, task, message);
+                    push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },
@@ -2717,10 +2798,70 @@ fn start_update_check(
                 .send(Event::UpdateAvailable {
                     version: update.version,
                     url: update.url,
+                    msi_url: update.msi_url,
+                    sha256_url: update.sha256_url,
                 })
                 .is_ok()
         {
             (waker.as_ref())();
+        }
+    });
+}
+
+/// True when any task is [`TaskState::Running`] or [`TaskState::Reviewing`] (blocks in-app update).
+fn tasks_blocking_update(store: Option<&Store>) -> bool {
+    let Some(store) = store else {
+        return false;
+    };
+    match store.tasks() {
+        Ok(tasks) => tasks
+            .iter()
+            .any(|t| matches!(t.state(), TaskState::Running | TaskState::Reviewing)),
+        Err(_) => false,
+    }
+}
+
+fn handle_install_update(
+    runtime: &tokio::runtime::Runtime,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+    update_inflight: Arc<AtomicBool>,
+    update: update::AvailableUpdate,
+) {
+    let event_tx = event_tx.clone();
+    let waker = Arc::clone(waker);
+    let repository = env!("CARGO_PKG_REPOSITORY").to_owned();
+    emit(
+        &event_tx,
+        &waker,
+        Event::UpdateStatus("Downloading update…".into()),
+    );
+    runtime.spawn(async move {
+        let clear_inflight = || {
+            update_inflight.store(false, Ordering::SeqCst);
+        };
+        if !cfg!(windows) {
+            match open_url::open_url(&update.url).await {
+                Ok(()) => {}
+                Err(e) => emit(&event_tx, &waker, Event::Error(e.to_string())),
+            }
+            clear_inflight();
+            return;
+        }
+        let temp_root = std::env::temp_dir();
+        match update::install_windows_update(&update, &repository, &temp_root).await {
+            Ok(_launched) => {
+                // Keep inflight true until the process exits for the installer.
+                emit(&event_tx, &waker, Event::UpdateInstallStarted);
+            }
+            Err(e) => {
+                clear_inflight();
+                emit(
+                    &event_tx,
+                    &waker,
+                    Event::Error(format!("update failed: {e}")),
+                );
+            }
         }
     });
 }
