@@ -222,7 +222,9 @@ M6.6. Provider and tool flags below are unverified until checked with `--help` a
   and self-update is M7.8; timing flakes under load:
   `orchestrator_worktree_*` runner tests, `checks::cancels_a_running_check_and_keeps_its_output`
   and `preview::serves_a_custom_project_and_cleans_up_when_cancelled` (fixed start-up timeouts on
-  slow CI runners)
+  slow CI runners); Linux `checks::tests::failing_prepare_fails_check_and_skips_main_command`
+  hit ETXTBSY ("Text file busy") spawning a freshly written fake check while other tests fork;
+  the preview test also saw "no free preview port" on CI (round 18)
 
 ## M13 — Cloud CI and assets (experimental)
 - [x] M13.1 Open Cloud Luau Execution tests in GitHub Actions for the game repo (test place, API

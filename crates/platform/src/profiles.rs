@@ -581,7 +581,9 @@ fn remove_tree_no_follow(path: &Path, failures: &mut Vec<(PathBuf, String)>) {
 
     if is_link(path, &meta) {
         // Remove the link/junction itself; never descend into the target.
-        let result = if meta.is_dir() {
+        // A Windows directory symlink reports `is_dir() == false` from symlink_metadata, yet
+        // must be removed with `remove_dir`; check the directory attribute instead.
+        let result = if link_is_dir(&meta) {
             std::fs::remove_dir(path)
         } else {
             std::fs::remove_file(path)
@@ -740,6 +742,20 @@ fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
 
 #[cfg(not(windows))]
 fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Whether a link (from `symlink_metadata`) is a directory link (junction or dir symlink).
+#[cfg(windows)]
+fn link_is_dir(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+/// On Unix a symlink is always removed with `remove_file`.
+#[cfg(not(windows))]
+fn link_is_dir(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -1037,6 +1053,34 @@ mod tests {
         remove_data_folder(&root).unwrap();
         assert!(!root.exists());
         assert!(keep.is_file(), "delete must not follow the symlink target");
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    /// Junctions need no privilege, so this runs on every Windows machine (the symlink test
+    /// above skips without Developer Mode). Regression: a directory link was removed with
+    /// `remove_file` and failed with "Access is denied".
+    #[cfg(windows)]
+    #[test]
+    fn remove_data_folder_does_not_follow_junction_child() {
+        let root = data_remove_temp("junction");
+        std::fs::write(root.join(DATA_DB_FILE), b"sqlite").unwrap();
+        let outside = data_remove_temp("junction-target");
+        let keep = outside.join("keep.txt");
+        std::fs::write(&keep, b"safe").unwrap();
+        let link = root.join("linked");
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+
+        remove_data_folder(&root).unwrap();
+        assert!(!root.exists());
+        assert!(keep.is_file(), "delete must not follow the junction target");
         let _ = std::fs::remove_dir_all(&outside);
     }
 }
