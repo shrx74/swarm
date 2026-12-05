@@ -207,11 +207,11 @@ M6.6. Provider and tool flags below are unverified until checked with `--help` a
 ## M12 — Quality multipliers
 - [x] M12.1 Cross-model review: a different provider than the worker reviews the diff
   (configurable per task type)
-- [ ] M12.2 `!best3` best-of-N: same task on N agents in separate worktrees; only candidates that
+- [x] M12.2 `!best3` best-of-N: same task on N agents in separate worktrees; only candidates that
   pass verify compete; orchestrator or user picks; losers discarded
 - [x] M12.3 Routing by results: prefer the agent with the best check pass rate for that task type
 - [ ] M12.4 Follow-ups found in rounds 15–17 (added 2026-12-04):
-  `recent_task_usage` fills `tier` from the run's effort tier (still `None`); the MSI never
+  effort tier in `recent_task_usage` is implemented. The MSI never
   deletes data or profiles on uninstall (M7.2 asked for "ask first" — decide whether to add a
   prompt); M7.5 has no self-update (dist's updater is off); `orchestrator_worktree_*` runner
   tests can time out under full parallel load

@@ -3718,6 +3718,7 @@ dependencies = [
  "dunce",
  "globset",
  "insta",
+ "schemars",
  "semver",
  "serde",
  "serde_json",

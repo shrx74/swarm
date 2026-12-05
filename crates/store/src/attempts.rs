@@ -179,7 +179,11 @@ impl Store {
 
     pub fn attempts_for_task(&self, task: TaskId) -> Result<Vec<RunAttempt>, StoreError> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM run_attempts WHERE task_id = ?1 ORDER BY id"
+            "SELECT {COLUMNS} FROM run_attempts
+             WHERE task_id = ?1 OR task_id IN (
+                 SELECT task_id FROM best_of_candidates WHERE group_id = ?1
+             )
+             ORDER BY id"
         ))?;
         let mut rows = stmt.query([id_to_sql(task)?])?;
         let mut attempts = Vec::new();

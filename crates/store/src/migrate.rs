@@ -72,6 +72,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "run_attempts",
         sql: include_str!("../migrations/0010_run_attempts.sql"),
     },
+    Migration {
+        version: 11,
+        name: "best_of",
+        sql: include_str!("../migrations/0011_best_of.sql"),
+    },
 ];
 
 /// Schema version this build writes.
@@ -240,8 +245,8 @@ mod tests {
     #[test]
     fn shipped_list_is_well_formed() {
         check_sequence(MIGRATIONS).unwrap();
-        assert_eq!(latest_version(), 10);
-        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("run_attempts"));
+        assert_eq!(latest_version(), 11);
+        assert_eq!(MIGRATIONS.last().map(|m| m.name), Some("best_of"));
     }
 
     #[test]
@@ -269,7 +274,10 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9, 10]);
+        assert_eq!(
+            migrate(&mut store.conn, MIGRATIONS, 2).unwrap(),
+            [8, 9, 10, 11]
+        );
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         assert_eq!(
             store.task_triage(task.id).unwrap(),
@@ -277,6 +285,7 @@ mod tests {
         );
         assert_eq!(store.selected_task_tier(task.id).unwrap(), None);
         assert_eq!(store.task_tier(task.id).unwrap(), EffortTier::Standard);
+        assert_eq!(store.recent_task_usage(1).unwrap()[0].tier, None);
         store
             .record_run(task.id, &agent, EffortTier::Heavy, &UsageRecord::default())
             .unwrap();
@@ -328,9 +337,9 @@ mod tests {
 
         assert_eq!(
             migrate(&mut store.conn, MIGRATIONS, 2).unwrap(),
-            [5, 6, 7, 8, 9, 10]
+            [5, 6, 7, 8, 9, 10, 11]
         );
-        assert_eq!(store.schema_version().unwrap(), 10);
+        assert_eq!(store.schema_version().unwrap(), 11);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         let worker = store.agent(&agent).unwrap().unwrap();
         assert_eq!(worker.provider, ProviderKind::Codex);
@@ -375,7 +384,7 @@ mod tests {
             "UPDATE agents SET updated_at_ms = 11, rate_limited_until_ms = 20, rate_limit_streak = 1",
             [],
         ).unwrap();
-        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [10]);
+        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [10, 11]);
         assert_eq!(store.task(task.id).unwrap(), Some(task.clone()));
         assert_eq!(store.usage_for_task(task.id).unwrap(), [usage]);
         assert_eq!(
@@ -438,8 +447,11 @@ mod tests {
             .unwrap();
         assert_eq!(store.schema_version().unwrap(), 7);
 
-        assert_eq!(migrate(&mut store.conn, MIGRATIONS, 2).unwrap(), [8, 9, 10]);
-        assert_eq!(store.schema_version().unwrap(), 10);
+        assert_eq!(
+            migrate(&mut store.conn, MIGRATIONS, 2).unwrap(),
+            [8, 9, 10, 11]
+        );
+        assert_eq!(store.schema_version().unwrap(), 11);
         let worker = store.agent(&agent).unwrap().unwrap();
         assert_eq!(worker.provider, ProviderKind::Claude);
         assert_eq!(store.usage_for_task(task.id).unwrap(), [usage]);

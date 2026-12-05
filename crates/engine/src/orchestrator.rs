@@ -40,6 +40,8 @@ pub struct Overrides<'a> {
     pub tier: Option<EffortTier>,
     /// The remaining task text after the parsed prefixes (trimmed).
     pub rest: &'a str,
+    /// Number of independently verified candidates requested.
+    pub best_of: Option<usize>,
 }
 
 /// How a task will be handled.
@@ -177,6 +179,7 @@ fn strip_prefix_word<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
 pub fn overrides_of(task: &str) -> Overrides<'_> {
     let mut triage = None;
     let mut tier = None;
+    let mut best_of = None;
     let mut rest = task.trim();
 
     loop {
@@ -204,12 +207,24 @@ pub fn overrides_of(task: &str) -> Overrides<'_> {
             }
             tier = Some(EffortTier::Heavy);
             rest = after;
+        } else if best_of.is_none()
+            && let Some((count, after)) = [(2, "!best2"), (3, "!best3"), (4, "!best4")]
+                .into_iter()
+                .find_map(|(count, word)| strip_prefix_word(rest, word).map(|after| (count, after)))
+        {
+            best_of = Some(count);
+            rest = after;
         } else {
             break;
         }
     }
 
-    Overrides { triage, tier, rest }
+    Overrides {
+        triage,
+        tier,
+        rest,
+        best_of,
+    }
 }
 
 /// `!quick` / `!plan` at the very start (case-insensitive, then whitespace or the end),
@@ -402,15 +417,22 @@ pub(crate) fn strip_fence(text: &str) -> &str {
     }
 }
 
-fn answer_outcome(role: RunRole, answer: &Answer) -> RunOutcome {
+fn answer_outcome(
+    role: RunRole,
+    answer: &Answer,
+    selection: Option<&serde_json::Value>,
+) -> RunOutcome {
     if answer.status != RunStatus::Success {
         return crate::dispatch::run_outcome(&answer.status);
     }
     let passed = match role {
         RunRole::Triage => answer.text.as_deref().and_then(parse_triage).is_some(),
         RunRole::Plan => plan_from(answer).is_ok(),
-        RunRole::Review => crate::review::review_from(answer)
-            .is_ok_and(|review| review.verdict == crate::review::Verdict::Pass),
+        RunRole::Review => match selection {
+            Some(allowed) => crate::best_of::selection_from(answer, allowed).is_ok(),
+            None => crate::review::review_from(answer)
+                .is_ok_and(|review| review.verdict == crate::review::Verdict::Pass),
+        },
         RunRole::Worker => true,
     };
     if passed {
@@ -420,7 +442,7 @@ fn answer_outcome(role: RunRole, answer: &Answer) -> RunOutcome {
     }
 }
 
-fn succeeded(answer: Answer) -> Result<Answer, OrchestratorError> {
+pub(crate) fn succeeded(answer: Answer) -> Result<Answer, OrchestratorError> {
     match &answer.status {
         RunStatus::Success => Ok(answer),
         RunStatus::RateLimited { reset_at } => Err(OrchestratorError::RateLimited {
@@ -843,6 +865,10 @@ impl CliOrchestrator<'_> {
             .checkout
             .as_mut()
             .ok_or_else(|| worktree_error("missing checkout"))?;
+        let selection = schema
+            .as_ref()
+            .and_then(crate::best_of::allowed_candidates)
+            .cloned();
         let request = RunRequest {
             tier,
             prompt,
@@ -889,9 +915,9 @@ impl CliOrchestrator<'_> {
         });
         let recorded = match (attempt, role) {
             (Some(id), Some(role)) => {
-                let outcome = answer
-                    .as_ref()
-                    .map_or(RunOutcome::RunFailed, |answer| answer_outcome(role, answer));
+                let outcome = answer.as_ref().map_or(RunOutcome::RunFailed, |answer| {
+                    answer_outcome(role, answer, selection.as_ref())
+                });
                 store.finish_attempt(id, outcome, swarm_core::Timestamp::now())
             }
             _ => Ok(()),
@@ -953,6 +979,7 @@ mod tests {
         assert_eq!(
             overrides_of("!light fix x"),
             Overrides {
+                best_of: None,
                 triage: None,
                 tier: Some(EffortTier::Light),
                 rest: "fix x",
@@ -961,6 +988,7 @@ mod tests {
         assert_eq!(
             overrides_of("!heavy !plan add y"),
             Overrides {
+                best_of: None,
                 triage: Some(Triage::Multi),
                 tier: Some(EffortTier::Heavy),
                 rest: "add y",
@@ -969,6 +997,7 @@ mod tests {
         assert_eq!(
             overrides_of("!PLAN   !Heavy add y"),
             Overrides {
+                best_of: None,
                 triage: Some(Triage::Multi),
                 tier: Some(EffortTier::Heavy),
                 rest: "add y",
@@ -977,6 +1006,7 @@ mod tests {
         assert_eq!(
             overrides_of("!quick !plan x"),
             Overrides {
+                best_of: None,
                 triage: Some(Triage::Simple),
                 tier: None,
                 rest: "!plan x",
@@ -985,6 +1015,7 @@ mod tests {
         assert_eq!(
             overrides_of("!light !heavy x"),
             Overrides {
+                best_of: None,
                 triage: None,
                 tier: Some(EffortTier::Light),
                 rest: "!heavy x",
@@ -993,6 +1024,7 @@ mod tests {
         assert_eq!(
             overrides_of("!lightweight x"),
             Overrides {
+                best_of: None,
                 triage: None,
                 tier: None,
                 rest: "!lightweight x",
@@ -1001,6 +1033,7 @@ mod tests {
         assert_eq!(
             overrides_of(""),
             Overrides {
+                best_of: None,
                 triage: None,
                 tier: None,
                 rest: "",
@@ -1009,6 +1042,7 @@ mod tests {
         assert_eq!(
             overrides_of("!heavy"),
             Overrides {
+                best_of: None,
                 triage: None,
                 tier: Some(EffortTier::Heavy),
                 rest: "",

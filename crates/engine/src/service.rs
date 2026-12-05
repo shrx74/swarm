@@ -146,6 +146,13 @@ pub enum Command {
         /// Held task to accept.
         task: TaskId,
     },
+    /// Select one verified candidate for a held best-of task.
+    PickTask {
+        /// The held best-of task.
+        task: TaskId,
+        /// The candidate task ID shown in the hold reason.
+        candidate: TaskId,
+    },
     /// Throw away the attempt and leave the task failed.
     DiscardTask {
         /// Held or failed task to discard.
@@ -983,6 +990,17 @@ fn engine_thread(
                         &event_tx,
                         &waker,
                     );
+                }
+                None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
+            },
+            Ok(Command::PickTask { task, candidate }) => match store.as_mut() {
+                Some(store) => {
+                    let message = match crate::pick_candidate(store, task, candidate) {
+                        Ok(()) => format!("{task}: selected {candidate} for merge"),
+                        Err(err) => err.to_string(),
+                    };
+                    emit_task_action(&event_tx, &waker, task, message);
+                    push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
                 }
                 None => emit(&event_tx, &waker, Event::Error("store is not open".into())),
             },

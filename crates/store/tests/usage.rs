@@ -212,3 +212,34 @@ fn budget_and_quota_snapshot_round_trip() {
     store.set_quota_snapshot(&agent, &snapshot).unwrap();
     assert_eq!(store.quota_snapshot(&agent).unwrap(), Some(snapshot));
 }
+
+#[test]
+fn recent_task_usage_uses_latest_recorded_effort() {
+    use swarm_core::EffortTier;
+
+    let store = Store::open_in_memory().unwrap();
+    let agent = AgentId::new("worker").unwrap();
+    store
+        .add_agent(NewAgent::new(agent.clone(), ProviderKind::Codex))
+        .unwrap();
+    let standard = store.add_task("standard").unwrap().id;
+    let retried = store.add_task("retried").unwrap().id;
+    let usage = UsageRecord {
+        input_tokens: Some(4),
+        ..UsageRecord::default()
+    };
+    store.record_usage(standard, &agent, &usage).unwrap();
+    store
+        .record_run(retried, &agent, EffortTier::Light, &usage)
+        .unwrap();
+    store
+        .record_run(retried, &agent, EffortTier::Heavy, &usage)
+        .unwrap();
+
+    let rows = store.recent_task_usage(2).unwrap();
+    assert_eq!(rows[0].task, retried);
+    assert_eq!(rows[0].tier.as_deref(), Some("heavy"));
+    assert_eq!(rows[0].input_tokens, 8);
+    assert_eq!(rows[1].task, standard);
+    assert_eq!(rows[1].tier.as_deref(), Some("standard"));
+}

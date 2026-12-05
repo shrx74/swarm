@@ -150,6 +150,15 @@ impl MergeQueue {
                 state: record.state().clone(),
             });
         }
+        if store
+            .best_candidate(task)?
+            .is_some_and(|candidate| !candidate.selected)
+        {
+            return Err(StoreError::InvalidValue(format!(
+                "{task} has not won its best-of selection"
+            ))
+            .into());
+        }
         let run = store.task_run(task)?.ok_or(MergeError::NoWorktree(task))?;
         let agent = run.agent.clone();
         let wt = Worktree {

@@ -113,7 +113,7 @@ pub struct TaskUsageSummary {
     pub output_tokens: u64,
     /// Sum of estimated cost micros across runs.
     pub cost_usd_micros: u64,
-    /// Effort tier when the store records one (M9); `None` until then.
+    /// Latest recorded effort tier, absent for historical usage without a tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
 }
@@ -412,14 +412,18 @@ impl Store {
 
     /// Most recent tasks that have at least one usage row, newest task id first.
     ///
-    /// `tier` is always `None` until a later migration records effort tiers on runs.
+    /// The tier is the latest known effort tier from the task's recorded runs.
     pub fn recent_task_usage(&self, limit: usize) -> Result<Vec<TaskUsageSummary>, StoreError> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
             "SELECT t.id, t.prompt, t.state,
                     COALESCE(SUM(u.input_tokens), 0),
                     COALESCE(SUM(u.output_tokens), 0),
-                    COALESCE(SUM(u.cost_usd_micros), 0)
+                    COALESCE(SUM(u.cost_usd_micros), 0),
+                    (SELECT coalesce(r.effort_tier, a.tier)
+                     FROM run_usage r LEFT JOIN run_attempts a ON a.id = r.attempt_id
+                     WHERE r.task_id = t.id AND coalesce(r.effort_tier, a.tier) IS NOT NULL
+                     ORDER BY r.id DESC LIMIT 1)
              FROM tasks t
              INNER JOIN run_usage u ON u.task_id = t.id
              GROUP BY t.id
@@ -442,8 +446,7 @@ impl Store {
                 input_tokens: input,
                 output_tokens: output,
                 cost_usd_micros: cost,
-                // Effort tier lands with M9; keep the column shaped as Option for the UI.
-                tier: None,
+                tier: row.get(6)?,
             });
         }
         Ok(out)

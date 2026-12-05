@@ -154,7 +154,7 @@ pub struct TaskCostRow {
     pub tokens: u64,
     /// Estimated cost in millionths of a US dollar.
     pub cost_usd_micros: u64,
-    /// Effort tier when recorded; `None` until runs store a tier (shows as "-" in the UI).
+    /// Effort tier when recorded; `None` for historical usage without a tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
 }
@@ -733,6 +733,6 @@ mod tests {
         assert_eq!(dash.recent_tasks[0].task, task.id);
         assert_eq!(dash.recent_tasks[0].tokens, 15);
         assert_eq!(dash.recent_tasks[0].cost_usd_micros, 250);
-        assert!(dash.recent_tasks[0].tier.is_none());
+        assert_eq!(dash.recent_tasks[0].tier.as_deref(), Some("standard"));
     }
 }
