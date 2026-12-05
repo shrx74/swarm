@@ -173,6 +173,15 @@ enum TaskCommand {
         #[arg(value_parser = task::parse_task_id)]
         id: swarm_core::TaskId,
     },
+    /// Select a verified candidate for the inbox runner to merge.
+    Pick {
+        /// The held best-of task.
+        #[arg(value_parser = task::parse_task_id)]
+        id: swarm_core::TaskId,
+        /// The candidate task ID shown in the hold reason.
+        #[arg(value_parser = task::parse_task_id)]
+        candidate: swarm_core::TaskId,
+    },
     /// Delete the attempt's worktree and branch and leave the task failed.
     Discard(recover::DiscardArgs),
     /// Serve a task's worktree to the Rojo Studio plugin until Ctrl+C.
@@ -484,6 +493,13 @@ async fn task_command(
         }
         TaskCommand::Requeue(args) => recover::requeue(cli, &args, out).await?,
         TaskCommand::Accept { id } => recover::accept(cli, id, out)?,
+        TaskCommand::Pick { id, candidate } => {
+            swarm_engine::pick_candidate(&mut cli.store, id, candidate)?;
+            writeln!(
+                out,
+                "{id}: selected {candidate} for the inbox runner to merge."
+            )?;
+        }
         TaskCommand::Discard(args) => recover::discard(cli, &args, out).await?,
         TaskCommand::Preview { id, options } => {
             preview::run(cli, id, &options, cancel_on_ctrl_c(), out).await?;

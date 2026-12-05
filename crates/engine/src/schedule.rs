@@ -218,6 +218,57 @@ fn choose_agent<'a>(
         })
 }
 
+/// Select distinct idle agents, taking an unused provider before another account of a
+/// provider already selected. Reuse the usual routing tie-breakers within each pool.
+pub(crate) fn best_agents(
+    task: &ReadyTask,
+    agents: &[AgentSlot],
+    providers: &HashMap<AgentId, swarm_core::ProviderKind>,
+    count: usize,
+    now: Timestamp,
+) -> Vec<AgentId> {
+    let mut pool: Vec<_> = agents
+        .iter()
+        .filter(|agent| {
+            agent.running_count == 0
+                && assignable(agent, 0, now)
+                && !matches!(agent.state, AgentState::Busy { .. })
+        })
+        .cloned()
+        .collect();
+    let mut used = std::collections::HashSet::new();
+    let mut selected = Vec::new();
+    let mut task = task.clone();
+    // A best-of group needs N idle agents. Prefer the planned agent when it can take a
+    // candidate, and fill the group from the other eligible accounts when it cannot.
+    task.preferred_agent = task
+        .preferred_agent
+        .filter(|id| pool.iter().any(|agent| &agent.id == id));
+    let taken = HashMap::new();
+    for _ in 0..count {
+        let diverse: Vec<_> = pool
+            .iter()
+            .filter(|agent| {
+                providers
+                    .get(&agent.id)
+                    .is_some_and(|kind| !used.contains(kind))
+            })
+            .cloned()
+            .collect();
+        let available = if diverse.is_empty() { &pool } else { &diverse };
+        let agent = choose_agent(&task, available, &taken, now);
+        let Some(agent) = agent else { break };
+        let id = agent.id.clone();
+        if let Some(kind) = providers.get(&id) {
+            used.insert(*kind);
+        }
+        pool.retain(|agent| agent.id != id);
+        selected.push(id);
+        task.preferred_agent = None;
+    }
+    selected
+}
+
 fn compare_pass_rate(left: &AgentSlot, right: &AgentSlot, task_type: &str) -> Ordering {
     match (
         qualified_rate(left, task_type),

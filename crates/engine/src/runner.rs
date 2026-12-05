@@ -19,6 +19,8 @@
 //! Every decision is written to the event log. Agent runs and merges never block the loop: they
 //! run concurrently and report back through a [`JoinSet`].
 
+mod best_of;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,7 +55,7 @@ use crate::prompts::{
     render_worker, render_worker_bug,
 };
 use crate::review::{self, ReviewError, Verdict};
-use crate::schedule::{AgentSlot, PassRate, ReadyTask, pick, task_type_of};
+use crate::schedule::{AgentSlot, PassRate, ReadyTask, best_agents, pick, task_type_of};
 
 /// One logged-in agent the runner may use.
 #[derive(Clone)]
@@ -383,6 +385,7 @@ impl Runner {
         }
         store.expire_rate_limits(Timestamp::now())?;
         self.release_locks(store)?;
+        self.advance_best_groups(store, &mut report).await?;
         self.refresh_headroom();
         self.triage_new(store, &mut report).await?;
         self.plan_multi(store, &mut report).await?;
@@ -424,7 +427,9 @@ impl Runner {
                     store.finish_worker_attempt(task, RunOutcome::RunFailed)?;
                     fail_if_open(store, task, &format!("run could not be recorded: {err}"))?;
                 }
-                self.send_back_if_retryable(store, task)?;
+                if store.best_candidate(task)?.is_none() {
+                    self.send_back_if_retryable(store, task)?;
+                }
                 report.finished.push(task);
             }
             Done::Merge { task, result } => {
@@ -432,7 +437,12 @@ impl Runner {
                 self.approved.remove(&task);
                 match result {
                     Err(MergeError::RebasedChecksFailed { reason, output }) => {
-                        self.verified(store, task, rejected_check(reason, output), report)?;
+                        let result = rejected_check(reason, output);
+                        if store.best_candidate(task)?.is_some() {
+                            self.verified_candidate(store, task, result)?;
+                        } else {
+                            self.verified(store, task, result, report)?;
+                        }
                     }
                     Err(err) => {
                         fail_if_open(store, task, &format!("merge could not be recorded: {err}"))?;
@@ -486,7 +496,11 @@ impl Runner {
                 {
                     *n = n.saturating_sub(1);
                 }
-                self.verified(store, task, result, report)?;
+                if store.best_candidate(task)?.is_some() {
+                    self.verified_candidate(store, task, result)?;
+                } else {
+                    self.verified(store, task, result, report)?;
+                }
                 report.finished.push(task);
             }
         }
@@ -742,12 +756,18 @@ impl Runner {
                 continue;
             }
             let state = store.task(*id)?.map(|t| t.state().clone());
+            if matches!(state, Some(TaskState::Held { .. })) && store.is_best_group(*id)? {
+                continue;
+            }
             if !matches!(state, Some(TaskState::Running | TaskState::Reviewing)) {
                 done.push(*id);
             }
         }
         for id in done {
             self.held.remove(&id);
+            if store.is_best_group(id)? {
+                store.add_event("best_of", Some(id), None, "released candidate group locks")?;
+            }
             self.approved.remove(&id);
             self.retries.remove(&id);
         }
@@ -769,6 +789,7 @@ impl Runner {
     ) -> Result<(), RunnerError> {
         for task in store.tasks()? {
             if task.state() != &TaskState::Queued
+                || store.best_candidate(task.id)?.is_some()
                 || store.task_parent(task.id)?.is_some()
                 || store.task_triage(task.id)?.is_some()
             {
@@ -777,6 +798,11 @@ impl Runner {
             let overrides = overrides_of(&task.prompt);
             let (kind, tier, how) = match (overrides.triage, self.orchestrator_agent()) {
                 (Some(triage), _) => (triage, overrides.tier.unwrap_or_default(), "user override"),
+                (None, _) if overrides.best_of.is_some() => (
+                    Triage::Simple,
+                    overrides.tier.unwrap_or_default(),
+                    "best-of override",
+                ),
                 (None, None) => (
                     Triage::Simple,
                     overrides.tier.unwrap_or_default(),
@@ -993,7 +1019,10 @@ impl Runner {
         let mut ready = Vec::new();
         let mut specs: HashMap<TaskId, SubtaskSpec> = HashMap::new();
         for task in &tasks {
-            if task.state() != &TaskState::Queued || self.held.contains_key(&task.id) {
+            if task.state() != &TaskState::Queued
+                || self.held.contains_key(&task.id)
+                || store.best_candidate(task.id)?.is_some()
+            {
                 continue;
             }
             match store.subtask_spec(task.id)? {
@@ -1061,69 +1090,156 @@ impl Runner {
                 pass_rates: rates.remove(&agent.id).unwrap_or_default(),
             });
         }
-        let picked = pick(&ready, &slots, &mut self.locks, now);
-        for skipped in &picked.skipped {
-            tracing_skip(store, skipped.task, &skipped.reason.to_string())?;
-        }
-        for assignment in picked.assigned {
-            let Some(agent) = self.agent(&assignment.agent).cloned() else {
-                continue;
-            };
-            let Some(task) = tasks.iter().find(|t| t.id == assignment.task) else {
+        let providers = self
+            .agents
+            .iter()
+            .map(|agent| (agent.id.clone(), agent.provider.kind()))
+            .collect();
+        for mut ready in ready {
+            let Some(task) = tasks.iter().find(|task| task.id == ready.task) else {
                 continue;
             };
             let spec = specs.get(&task.id);
+            let parent = spec
+                .map(|spec| store.task(spec.parent))
+                .transpose()?
+                .flatten();
+            let overrides = overrides_of(parent.as_ref().unwrap_or(task).prompt.as_str());
+            let mut group_active = false;
+            let mut simple_active = false;
+            for id in self.held.keys() {
+                let best_group = store.is_best_group(*id)?;
+                group_active |= best_group;
+                simple_active |= !best_group && store.subtask_spec(*id)?.is_none();
+            }
+            if (spec.is_none() && group_active) || (overrides.best_of.is_some() && simple_active) {
+                tracing_skip(
+                    store,
+                    task.id,
+                    "best-of scheduling waits for tasks without explicit path ownership",
+                )?;
+                continue;
+            }
             if store.selected_task_tier(task.id)?.is_none() {
-                if let Some(spec) = spec {
-                    let parent = store
-                        .task(spec.parent)?
-                        .ok_or(StoreError::TaskNotFound(spec.parent))?;
-                    self.select_legacy_tier(
+                self.select_legacy_tier(store, task.id, overrides, &ready.owns)?;
+            }
+            if let Some(count) = overrides.best_of {
+                let selected = best_agents(&ready, &slots, &providers, count, now);
+                if selected.len() != count {
+                    tracing_skip(
                         store,
                         task.id,
-                        overrides_of(&parent.prompt),
-                        &spec.owns,
+                        &format!("best-of waits for {count} distinct idle agents"),
                     )?;
-                } else {
-                    self.select_legacy_tier(store, task.id, overrides_of(&task.prompt), &[])?;
-                }
-            }
-            let job = match job_for(task, spec, agent.provider.as_ref(), &self.cfg.profile) {
-                Ok(job) => job,
-                Err(err) => {
-                    store.transition_task(task.id, failed(&format!("prompt: {err}")))?;
                     continue;
                 }
-            };
-            self.held.insert(task.id, assignment.lock);
-            self.active.insert(task.id);
-            *self.running.entry(agent.id.clone()).or_insert(0) += 1;
-            report.started.push(task.id);
-            let db = self.cfg.db.clone();
-            let repo = self.cfg.repo.clone();
-            let settings = self.worker_settings();
-            let worktrees = Arc::clone(&self.worktrees);
-            let cancel = self.cancel.clone();
-            // A run holds its own database connection across awaits, which is not `Send`, so
-            // each run gets its own thread and single-threaded runtime.
-            self.work.spawn_blocking(move || {
-                let result = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt.block_on(run_job(
-                        &db, &agent, &worktrees, &repo, &job, settings, cancel,
-                    )),
-                    Err(err) => Err(format!("could not start a runtime for the run: {err}")),
+                let agents: Vec<_> = selected
+                    .iter()
+                    .filter_map(|id| self.agent(id).cloned())
+                    .collect();
+                let Some(prompt_agent) = agents
+                    .iter()
+                    .min_by_key(|agent| agent.provider.allows_shell_commands())
+                else {
+                    continue;
                 };
-                Done::Run {
-                    task: job.task,
-                    agent: agent.id.clone(),
-                    result,
+                let job = job_for(
+                    task,
+                    spec,
+                    prompt_agent.provider.as_ref(),
+                    &self.cfg.profile,
+                )
+                    .map_err(|err| StoreError::InvalidValue(err.to_string()))?;
+                if spec.is_none() {
+                    ready.owns.push("**".into());
+                } else {
+                    ready
+                        .resources
+                        .extend_from_slice(self.cfg.profile.resources());
                 }
-            });
+                let lock =
+                    match self
+                        .locks
+                        .try_acquire(task.id.to_string(), &ready.owns, &ready.resources)
+                    {
+                        Ok(lock) => lock,
+                        Err(err) => {
+                            tracing_skip(store, task.id, &err.to_string())?;
+                            continue;
+                        }
+                    };
+                let candidates = store.start_best_group(task.id, count)?;
+                self.held.insert(task.id, lock);
+                store.add_event(
+                    "best_of",
+                    Some(task.id),
+                    None,
+                    "acquired candidate group locks",
+                )?;
+                for (candidate, agent) in candidates.into_iter().zip(agents) {
+                    store.add_event(
+                        "best_of",
+                        Some(task.id),
+                        Some(&agent.id),
+                        &format!("assigned candidate {candidate}"),
+                    )?;
+                    let mut job = job.clone();
+                    job.task = candidate;
+                    reserve_slot(&mut slots, &agent.id);
+                    self.spawn_worker(agent, job, report);
+                }
+                continue;
+            }
+
+            let picked = pick(std::slice::from_ref(&ready), &slots, &mut self.locks, now);
+            for skipped in picked.skipped {
+                tracing_skip(store, skipped.task, &skipped.reason.to_string())?;
+            }
+            for assignment in picked.assigned {
+                let Some(agent) = self.agent(&assignment.agent).cloned() else {
+                    continue;
+                };
+                let job = match job_for(task, spec, agent.provider.as_ref(), &self.cfg.profile) {
+                    Ok(job) => job,
+                    Err(err) => {
+                        store.transition_task(task.id, failed(&format!("prompt: {err}")))?;
+                        continue;
+                    }
+                };
+                self.held.insert(task.id, assignment.lock);
+                reserve_slot(&mut slots, &agent.id);
+                self.spawn_worker(agent, job, report);
+            }
         }
         Ok(())
+    }
+
+    fn spawn_worker(&mut self, agent: RunnerAgent, job: Job, report: &mut StepReport) {
+        self.active.insert(job.task);
+        *self.running.entry(agent.id.clone()).or_insert(0) += 1;
+        report.started.push(job.task);
+        let db = self.cfg.db.clone();
+        let repo = self.cfg.repo.clone();
+        let settings = self.worker_settings();
+        let worktrees = Arc::clone(&self.worktrees);
+        let cancel = self.cancel.clone();
+        // Each run owns a database connection across awaits on its own blocking thread.
+        self.work.spawn_blocking(move || {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(run_job(
+                    &db, &agent, &worktrees, &repo, &job, settings, cancel,
+                )),
+                Err(err) => Err(format!("could not start a runtime for the run: {err}")),
+            };
+            Done::Run {
+                task: job.task,
+                agent: agent.id.clone(),
+                result,
+            }
+        });
     }
 
     /// Send rejected runs back to the agent that made them, when it is free.
@@ -1279,7 +1395,8 @@ impl Runner {
     ) -> Result<(), RunnerError> {
         let now = Timestamp::now();
         for task in store.tasks()? {
-            if task.state() != &TaskState::Reviewing
+            if store.best_candidate(task.id)?.is_some()
+                || task.state() != &TaskState::Reviewing
                 || self.active.contains(&task.id)
                 || self.approved.contains_key(&task.id)
                 || self.retries.contains_key(&task.id)
@@ -1599,6 +1716,12 @@ fn light_override_note(overrides: Overrides<'_>) -> &'static str {
 }
 
 /// The prompt and owned paths for one run.
+fn reserve_slot(slots: &mut [AgentSlot], agent: &AgentId) {
+    if let Some(slot) = slots.iter_mut().find(|slot| &slot.id == agent) {
+        slot.running_count = slot.running_count.saturating_add(1);
+    }
+}
+
 fn job_for(
     task: &TaskRecord,
     spec: Option<&SubtaskSpec>,

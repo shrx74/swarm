@@ -95,11 +95,20 @@ pub async fn dispatch_one(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<Option<Dispatched>, EngineError> {
-    let Some(queued) = store
-        .tasks()?
-        .into_iter()
-        .find(|task| task.state() == &TaskState::Queued)
-    else {
+    let mut next = None;
+    for task in store.tasks()? {
+        if task.state() == &TaskState::Queued && store.best_candidate(task.id)?.is_none() {
+            if crate::overrides_of(&task.prompt).best_of.is_some() {
+                return Err(StoreError::InvalidValue(
+                    "best-of tasks need the inbox runner (swarm-cli run)".into(),
+                )
+                .into());
+            }
+            next = Some(task);
+            break;
+        }
+    }
+    let Some(queued) = next else {
         return Ok(None);
     };
     let job = Job {
@@ -365,8 +374,10 @@ async fn run_in_worktree(
         tx,
         run_token.clone(),
     );
+    let group = store.best_candidate(id)?.map(|candidate| candidate.group);
     let run = cancel::watch(run, &run_token, cancel::CANCEL_POLL, || {
         store.cancel_requested(id).unwrap_or(false)
+            || group.is_some_and(|group| store.cancel_requested(group).unwrap_or(false))
     });
     // Each event is written as it arrives, so the board and the app see the agent work live.
     let record = async {

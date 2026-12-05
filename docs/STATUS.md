@@ -185,6 +185,13 @@ provider, Rojo or Studio run.
     with a logged event (M12.1). A planned subtask with no eligible reviewer is held.
   - Gate for round 17: fmt, clippy (Windows + Linux target) clean, 631 passed, 0 failed.
 
+- **M12.2** `!best2`, `!best3`, and `!best4` run verified candidates in separate worktrees.
+  Use `!plan` to apply best-of-N to each planned subtask. The orchestrator selects a candidate
+  with JSON. For manual selection, set `best_of = false` under `[review.by_type]` or run without
+  an orchestrator. The hold lists the candidate IDs. Run `swarm-cli task pick <task> <candidate>`,
+  then resume the inbox runner with the same repository and profile if it has stopped.
+- **M12.4** Recent task usage reports the latest recorded effort tier.
+
 ## In progress
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
 

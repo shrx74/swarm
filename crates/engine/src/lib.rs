@@ -3,6 +3,7 @@
 //! Layer: L3. May depend only on lower layers (see `CLAUDE.md`).
 #![forbid(unsafe_code)]
 
+mod best_of;
 pub mod cancel;
 pub mod checks;
 pub mod conflicts;
@@ -23,6 +24,7 @@ pub mod timeline;
 pub mod update;
 pub mod usage;
 
+pub use best_of::pick_candidate;
 pub use cancel::{CancelRegistry, RunHandle};
 pub use checks::{
     CheckCommand, CheckError, CheckReport, CheckResult, FailedPrepare, GateStatus, JestCounts,
