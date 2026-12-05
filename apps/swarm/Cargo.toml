@@ -18,7 +18,7 @@ dist = true
 
 [package.metadata.wix]
 upgrade-guid = "01903E2E-F47A-4CC0-8B0F-17B080C92F38"
-path-guid = "5117EE8B-70E6-4F12-A620-F2F9EA647ECF"
+path-guid = "D4A8F2C1-6E3B-4A9D-B7C5-8F1E0A2D3B46"
 license = false
 eula = false
 

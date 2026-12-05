@@ -140,6 +140,8 @@ struct SwarmApp {
     last_error: Option<String>,
     startup_notices: Vec<String>,
     update_offer: Option<UpdateOffer>,
+    /// Status line while an update download/install is in flight.
+    update_status: Option<String>,
     /// Close the window after the MSI installer was launched.
     close_for_update: bool,
     focus_task_input: bool,
@@ -171,6 +173,7 @@ impl SwarmApp {
             last_error: None,
             startup_notices,
             update_offer: None,
+            update_status: None,
             close_for_update: false,
             focus_task_input: true,
             selected_task: None,
@@ -307,10 +310,15 @@ impl SwarmApp {
                         sha256_url,
                     });
                 }
+                Event::UpdateStatus(message) => {
+                    self.update_status = Some(message);
+                }
                 Event::UpdateInstallStarted => {
                     self.close_for_update = true;
                 }
                 Event::Error(message) => {
+                    // Clear in-flight update status so the button re-enables after a failure.
+                    self.update_status = None;
                     self.last_error = Some(message);
                 }
             }
@@ -496,19 +504,38 @@ impl SwarmApp {
         let Some(offer) = self.update_offer.clone() else {
             return;
         };
+        let tasks_busy = self.tasks.iter().any(|t| {
+            let s = t.state.as_str();
+            s.eq_ignore_ascii_case("running") || s.eq_ignore_ascii_case("reviewing")
+        });
+        let update_busy = self.update_status.is_some();
         egui::Panel::top("update_banner").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.colored_label(
                     egui::Color32::from_rgb(90, 170, 220),
                     format!("New version available: {}", offer.version),
                 );
-                if cfg!(windows) && ui.button("Update now").clicked() {
-                    self.send_command(Command::InstallUpdate {
-                        version: offer.version.clone(),
-                        url: offer.url.clone(),
-                        msi_url: offer.msi_url.clone(),
-                        sha256_url: offer.sha256_url.clone(),
-                    });
+                if let Some(status) = self.update_status.as_deref() {
+                    ui.label(status);
+                }
+                if cfg!(windows) {
+                    let button = ui
+                        .add_enabled(!tasks_busy && !update_busy, egui::Button::new("Update now"));
+                    if tasks_busy {
+                        button.on_hover_text(
+                            "Finish or cancel running tasks before installing an update",
+                        );
+                    } else if update_busy {
+                        button.on_hover_text("Update download already in progress");
+                    } else if button.clicked() {
+                        self.update_status = Some("Downloading update…".into());
+                        self.send_command(Command::InstallUpdate {
+                            version: offer.version.clone(),
+                            url: offer.url.clone(),
+                            msi_url: offer.msi_url.clone(),
+                            sha256_url: offer.sha256_url.clone(),
+                        });
+                    }
                 }
                 if ui.button("Open release page").clicked() {
                     self.send_command(Command::OpenUrl {
@@ -518,6 +545,7 @@ impl SwarmApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Dismiss").clicked() {
                         self.update_offer = None;
+                        self.update_status = None;
                     }
                 });
             });

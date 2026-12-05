@@ -2,8 +2,9 @@
 <!--
   Hand-edited WiX template for Project Swarm (allow-dirty = ["msi"]).
   One per-user MSI named "Swarm" installs swarm.exe, swarm-cli.exe, and profiles\
-  into %LOCALAPPDATA%\Programs\Swarm, with a Start Menu shortcut, user PATH, and
-  the uninstall data prompt (PURGEDATA). UpgradeCode is stable for MajorUpgrade.
+  into %LOCALAPPDATA%\Programs\Swarm (flat: binaries beside profiles\, no bin\),
+  with a Start Menu shortcut, user PATH, and the uninstall data prompt (PURGEDATA).
+  UpgradeCode is stable for MajorUpgrade.
 -->
 <?if $(sys.BUILDARCH) = x64 or $(sys.BUILDARCH) = arm64 ?>
     <?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
@@ -63,41 +64,49 @@
             <Directory Id='LocalAppDataFolder' Name='AppData'>
                 <Directory Id='LocalProgramsFolder' Name='Programs'>
                     <Directory Id='APPLICATIONFOLDER' Name='Swarm'>
-                        <Directory Id='Bin' Name='bin'>
-                            <Component Id='Path' Guid='5117EE8B-70E6-4F12-A620-F2F9EA647ECF' KeyPath='yes'>
-                                <Environment
-                                    Id='PATH'
-                                    Name='PATH'
-                                    Value='[Bin]'
-                                    Permanent='no'
-                                    Part='last'
-                                    Action='set'
-                                    System='no'/>
-                            </Component>
-                            <Component Id='binary0' Guid='*'>
-                                <File
-                                    Id='exe0'
-                                    Name='swarm.exe'
-                                    DiskId='1'
-                                    Source='$(var.CargoTargetBinDir)\swarm.exe'
-                                    KeyPath='yes'/>
-                            </Component>
-                            <Component Id='binary1' Guid='*'>
-                                <File
-                                    Id='exe1'
-                                    Name='swarm-cli.exe'
-                                    DiskId='1'
-                                    Source='$(var.CargoTargetBinDir)\swarm-cli.exe'
-                                    KeyPath='yes'/>
-                            </Component>
-                        </Directory>
+                        <!--
+                          Flat layout: swarm.exe and swarm-cli.exe live in APPLICATIONFOLDER
+                          with profiles\ beside them. setup::profile_search_dirs looks in
+                          <exe dir>\profiles — a bin\ subfolder would break that.
+                        -->
+                        <Component Id='Path' Guid='D4A8F2C1-6E3B-4A9D-B7C5-8F1E0A2D3B46' KeyPath='yes'>
+                            <Environment
+                                Id='PATH'
+                                Name='PATH'
+                                Value='[APPLICATIONFOLDER]'
+                                Permanent='no'
+                                Part='last'
+                                Action='set'
+                                System='no'/>
+                        </Component>
+                        <Component Id='binary0' Guid='*'>
+                            <File
+                                Id='exe0'
+                                Name='swarm.exe'
+                                DiskId='1'
+                                Source='$(var.CargoTargetBinDir)\swarm.exe'
+                                KeyPath='yes'/>
+                        </Component>
+                        <Component Id='binary1' Guid='*'>
+                            <File
+                                Id='exe1'
+                                Name='swarm-cli.exe'
+                                DiskId='1'
+                                Source='$(var.CargoTargetBinDir)\swarm-cli.exe'
+                                KeyPath='yes'/>
+                        </Component>
                         <Directory Id='ProfilesDir' Name='profiles'>
                             <Component Id='profileRoblox' Guid='C1D2E3F4-A5B6-4789-8C0D-1E2F3A4B5C6D'>
+                                <!--
+                                  cargo-wix defines CargoTargetDir (the cargo target root).
+                                  Prefer that over a relative Source path so the binder does
+                                  not depend on the working directory when resolving profiles.
+                                -->
                                 <File
                                     Id='profileRobloxToml'
                                     Name='roblox.toml'
                                     DiskId='1'
-                                    Source='..\..\..\profiles\roblox.toml'
+                                    Source='$(var.CargoTargetDir)\..\profiles\roblox.toml'
                                     KeyPath='yes'/>
                             </Component>
                         </Directory>
@@ -113,7 +122,7 @@
                     Name='Swarm'
                     Description='Project Swarm desktop app'
                     Target='[#exe0]'
-                    WorkingDirectory='Bin'/>
+                    WorkingDirectory='APPLICATIONFOLDER'/>
                 <RemoveFolder Id='ApplicationProgramsFolder' On='uninstall'/>
                 <RegistryValue
                     Root='HKCU'
@@ -172,6 +181,14 @@
 
         <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
 
+        <!--
+          Clear SWARMDATAFOLDER so RemoveFolderEx does not delete data, unless the user
+          opted in with PURGEDATA=1. Also skip clearing when UPGRADINGPRODUCTCODE is set:
+          MajorUpgrade removes the old product first, and PURGEDATA must never fire then
+          (a leftover property or upgrade sequencing must not wipe logins).
+          Dialog condition (InstallUISequence) already hides PurgeDataDlg on upgrades;
+          this execute-sequence guard is the hard stop for silent / reduced-UI cases.
+        -->
         <CustomAction
             Id='ClearSwarmDataFolder'
             Property='SWARMDATAFOLDER'
@@ -179,7 +196,7 @@
             Execute='immediate'/>
         <InstallExecuteSequence>
             <Custom Action='ClearSwarmDataFolder' Before='WixRemoveFoldersEx'>
-                NOT PURGEDATA=&quot;1&quot;
+                <![CDATA[NOT (PURGEDATA="1") OR UPGRADINGPRODUCTCODE]]>
             </Custom>
         </InstallExecuteSequence>
 

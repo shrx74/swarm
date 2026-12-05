@@ -7,11 +7,13 @@ This guide covers using Swarm on Windows with a Rojo game repository and any mix
 ## Install (Windows)
 
 1. Download the **Swarm** Windows installer (`Swarm-…msi` / `swarm-…-pc-windows-msvc.msi`) from the [GitHub Releases](https://github.com/shrx74/swarm/releases) page.
-2. Run the MSI (per-user, no admin). It installs `swarm.exe`, `swarm-cli.exe`, and `profiles\` into the same folder under `%LOCALAPPDATA%\Programs\Swarm`, adds `swarm-cli` to your user `PATH`, and creates a Start Menu shortcut named **Swarm**.
+2. Run the MSI (per-user, no admin). It installs `swarm.exe`, `swarm-cli.exe`, and `profiles\` into the same folder under `%LOCALAPPDATA%\Programs\Swarm` (binaries and `profiles\` sit side by side — no `bin\` subfolder), adds that folder to your user `PATH`, and creates a Start Menu shortcut named **Swarm**.
 3. Open **Swarm** from the Start Menu. Data defaults to `%LOCALAPPDATA%\Swarm` (override with `SWARM_HOME` or `--data-dir`).
 4. You still need the provider CLIs (Claude Code, Codex, Cursor Agent, and/or `agy`) installed and on `PATH`, plus `git`. For Roblox projects, install the tools listed in the Roblox profile (`selene`, `stylua`, `rojo`).
 
 One MSI ships both the app and the CLI — do not install a separate swarm-cli package. Zip / PowerShell / shell installers also place both binaries in one folder.
+
+**Upgrading from the old v0.1.0 MSIs:** those installs were per-machine (under Program Files) and used separate "swarm" / "swarm-cli" packages. A per-user MSI cannot upgrade a per-machine one — uninstall **swarm** and **swarm-cli** from Settings → Apps first, then run the new Swarm MSI. If you only used a zip/portable layout, just run the new MSI (no uninstall step).
 
 To build a zip yourself from a checkout, run `.\scripts\package.ps1` (or `./scripts/package.sh` on Linux/macOS).
 
@@ -371,8 +373,8 @@ Swarm keeps its SQLite database and agent profile folders (provider logins) in `
 ### Windows MSI
 
 1. Uninstall **Swarm** from Apps & features, or run `msiexec /x path\to\Swarm.msi` with a UI (not quiet).
-2. A dialog appears with an **unchecked** checkbox: *Also delete Swarm's data and agent logins (%LOCALAPPDATA%\Swarm)*. Leave it unchecked to keep data; check it only if you want to erase logins on this PC.
-3. Quiet uninstall never deletes data unless you pass the public property `PURGEDATA=1`:
+2. In the full uninstall UI, a dialog appears with an **unchecked** checkbox: *Also delete Swarm's data and agent logins (%LOCALAPPDATA%\Swarm)*. Leave it unchecked to keep data; check it only if you want to erase logins on this PC.
+3. If that checkbox does not appear (for example a reduced-UI or quiet uninstall), data is kept. Delete it beforehand with `swarm-cli data remove --yes` if you want a clean wipe, or pass the public property `PURGEDATA=1` on a quiet uninstall:
 
 ```powershell
 msiexec /x path\to\Swarm.msi /qn PURGEDATA=1
@@ -394,7 +396,7 @@ Without `--yes`, the command prints the data folder path and the number of agent
 ## Updates
 
 - The desktop app checks GitHub Releases for this repository and shows a "new version available" banner when a newer stable release exists.
-- On Windows, click **Update now** in the banner: Swarm downloads the release MSI and its `.sha256`, verifies the hash, launches the installer, and asks you to close the app so files can be replaced. Any failure (missing asset, hash mismatch, download error) is shown in the app and nothing is installed.
-- From a terminal: `swarm-cli update` does the same download / verify / install flow; `swarm-cli update --check` only reports whether a newer release exists.
+- On Windows, click **Update now** in the banner: Swarm downloads the release MSI and its `.sha256`, verifies the hash, launches the installer, and asks you to close the app so files can be replaced. The button is disabled while any task is running or reviewing (hover text explains why) and while a download is already in progress. Any failure (missing asset, hash mismatch, download error) is shown in the app and nothing is installed.
+- From a terminal: `swarm-cli update` does the same download / verify / install flow, and refuses if tasks are running or reviewing (pass `--force` to override). `swarm-cli update --check` only reports whether a newer release exists.
 - On non-Windows, use **Open release page** (or open the URL `swarm-cli update` prints) and install manually.
 - Update checks are best-effort: a failed check is silent in the UI; a failed install is not.

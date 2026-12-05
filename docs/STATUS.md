@@ -171,8 +171,8 @@ provider, Rojo or Studio run.
     fails Swarm keeps using the old folder and says so), Start Menu shortcut (M7.2); uninstall
     keeps data by default — MSI checkbox / `PURGEDATA=1`, and `swarm-cli data remove --yes` for
     non-MSI installs (M7.2b); update check against GitHub Releases (M7.5); **M7.8** one Swarm
-    MSI (app + CLI + profiles, per-user) and in-app / `swarm-cli update` (download, SHA-256,
-    msiexec).
+    MSI (app + CLI + profiles, per-user flat layout) and in-app / `swarm-cli update` (download,
+    SHA-256, msiexec; refuses while tasks run; URL allow-list hardened).
   - **M6.7** log in from the app; stale preview file detected and removed.
   - **M8** `rojo sourcemap` prepare step for `luau-lsp analyze`, Lune spec runner, Jest Lua
     runner, Roblox check docs (M8.1–M8.3, M8.6).

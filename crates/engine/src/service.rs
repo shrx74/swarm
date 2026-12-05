@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -474,6 +474,8 @@ pub enum Event {
         /// Matching `.sha256` asset URL.
         sha256_url: Option<String>,
     },
+    /// Progress text for an in-flight Windows update install (banner / status line).
+    UpdateStatus(String),
     /// The MSI installer was launched; the UI should close so files can be replaced.
     UpdateInstallStarted,
     /// Something failed (open, query, submit, …). The thread keeps running.
@@ -690,6 +692,8 @@ fn engine_thread(
     let login_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let login_windows: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let mut login_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Blocks a second InstallUpdate while download/verify/msiexec launch is still running.
+    let update_inflight = Arc::new(AtomicBool::new(false));
     if let Some(store) = store.as_ref() {
         push_snapshot_if_changed(store, &mut last_snapshot, &event_tx, &waker);
     }
@@ -967,17 +971,38 @@ fn engine_thread(
                 msi_url,
                 sha256_url,
             }) => {
-                handle_install_update(
-                    &runtime,
-                    &event_tx,
-                    &waker,
-                    update::AvailableUpdate {
-                        version,
-                        url,
-                        msi_url,
-                        sha256_url,
-                    },
-                );
+                if tasks_blocking_update(store.as_ref()) {
+                    emit(
+                        &event_tx,
+                        &waker,
+                        Event::Error(
+                            "cannot install update while tasks are running or reviewing — finish or cancel them first"
+                                .into(),
+                        ),
+                    );
+                } else if update_inflight
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    emit(
+                        &event_tx,
+                        &waker,
+                        Event::UpdateStatus("Downloading update…".into()),
+                    );
+                } else {
+                    handle_install_update(
+                        &runtime,
+                        &event_tx,
+                        &waker,
+                        Arc::clone(&update_inflight),
+                        update::AvailableUpdate {
+                            version,
+                            url,
+                            msi_url,
+                            sha256_url,
+                        },
+                    );
+                }
             }
             Ok(Command::LoadDiff { task }) => match store.as_ref() {
                 Some(store) => load_diff(
@@ -2765,31 +2790,60 @@ fn start_update_check(
     });
 }
 
+/// True when any task is [`TaskState::Running`] or [`TaskState::Reviewing`] (blocks in-app update).
+fn tasks_blocking_update(store: Option<&Store>) -> bool {
+    let Some(store) = store else {
+        return false;
+    };
+    match store.tasks() {
+        Ok(tasks) => tasks
+            .iter()
+            .any(|t| matches!(t.state(), TaskState::Running | TaskState::Reviewing)),
+        Err(_) => false,
+    }
+}
+
 fn handle_install_update(
     runtime: &tokio::runtime::Runtime,
     event_tx: &Sender<Event>,
     waker: &Arc<dyn Fn() + Send + Sync>,
+    update_inflight: Arc<AtomicBool>,
     update: update::AvailableUpdate,
 ) {
     let event_tx = event_tx.clone();
     let waker = Arc::clone(waker);
     let repository = env!("CARGO_PKG_REPOSITORY").to_owned();
+    emit(
+        &event_tx,
+        &waker,
+        Event::UpdateStatus("Downloading update…".into()),
+    );
     runtime.spawn(async move {
+        let clear_inflight = || {
+            update_inflight.store(false, Ordering::SeqCst);
+        };
         if !cfg!(windows) {
             match open_url::open_url(&update.url).await {
                 Ok(()) => {}
                 Err(e) => emit(&event_tx, &waker, Event::Error(e.to_string())),
             }
+            clear_inflight();
             return;
         }
         let temp_root = std::env::temp_dir();
         match update::install_windows_update(&update, &repository, &temp_root).await {
-            Ok(_launched) => emit(&event_tx, &waker, Event::UpdateInstallStarted),
-            Err(e) => emit(
-                &event_tx,
-                &waker,
-                Event::Error(format!("update failed: {e}")),
-            ),
+            Ok(_launched) => {
+                // Keep inflight true until the process exits for the installer.
+                emit(&event_tx, &waker, Event::UpdateInstallStarted);
+            }
+            Err(e) => {
+                clear_inflight();
+                emit(
+                    &event_tx,
+                    &waker,
+                    Event::Error(format!("update failed: {e}")),
+                );
+            }
         }
     });
 }

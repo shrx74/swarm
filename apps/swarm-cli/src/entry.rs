@@ -77,10 +77,16 @@ enum Command {
         once: bool,
     },
     /// Check for a newer Swarm release, or download and install the Windows MSI.
+    ///
+    /// Refuses to install while any task is `running` or `reviewing` (closing the app for the
+    /// MSI would kill those agents). Pass `--force` to install anyway.
     Update {
         /// Only report whether an update is available; do not download or install.
         #[arg(long)]
         check: bool,
+        /// Install even if tasks are running or reviewing (may kill agents when the app closes).
+        #[arg(long)]
+        force: bool,
     },
     /// Work through the inbox with every logged-in agent: triage, plan, run in parallel, merge.
     /// Returns when nothing is left to do. Ctrl+C stops every run.
@@ -356,8 +362,13 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
                 ExitCode::SUCCESS
             });
         }
-        Command::Update { check } => {
-            return runtime()?.block_on(update_command(check, &mut out));
+        Command::Update { check, force } => {
+            let data_root = match &args.data_dir {
+                Some(dir) => std::path::absolute(dir)
+                    .with_context(|| format!("invalid data folder {dir:?}"))?,
+                None => resolve_app()?.root().to_path_buf(),
+            };
+            return runtime()?.block_on(update_command(check, force, &data_root, &mut out));
         }
         Command::Studio(StudioCommand::List { json, command }) => {
             let launch = studio::resolve_launch(&command)?;
@@ -567,7 +578,12 @@ async fn task_command(
     Ok(ExitCode::SUCCESS)
 }
 
-async fn update_command(check_only: bool, out: &mut std::io::Stdout) -> anyhow::Result<ExitCode> {
+async fn update_command(
+    check_only: bool,
+    force: bool,
+    data_root: &std::path::Path,
+    out: &mut std::io::Stdout,
+) -> anyhow::Result<ExitCode> {
     let current = env!("CARGO_PKG_VERSION");
     let repository = env!("CARGO_PKG_REPOSITORY");
     let Some(update) = swarm_engine::check_for_update(current, repository).await else {
@@ -589,6 +605,16 @@ async fn update_command(check_only: bool, out: &mut std::io::Stdout) -> anyhow::
         )?;
         return Ok(ExitCode::SUCCESS);
     }
+    if !force
+        && let Some(count) = busy_task_count(data_root)?
+        && count > 0
+    {
+        writeln!(
+            out,
+            "error: {count} task(s) are running or reviewing — finish or cancel them first, or pass --force"
+        )?;
+        return Ok(ExitCode::FAILURE);
+    }
     let temp_root = std::env::temp_dir();
     match swarm_engine::install_windows_update(&update, repository, &temp_root).await {
         Ok(launched) => {
@@ -604,6 +630,24 @@ async fn update_command(check_only: bool, out: &mut std::io::Stdout) -> anyhow::
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+/// Count tasks in `running` or `reviewing`. `None` if there is no database yet (nothing busy).
+fn busy_task_count(data_root: &std::path::Path) -> anyhow::Result<Option<usize>> {
+    use swarm_core::TaskState;
+    use swarm_store::{DB_FILE, Store};
+
+    let db = data_root.join(DB_FILE);
+    if !db.is_file() {
+        return Ok(None);
+    }
+    let store = Store::open(&db).with_context(|| format!("could not open the database {db:?}"))?;
+    let tasks = store.tasks()?;
+    let count = tasks
+        .iter()
+        .filter(|t| matches!(t.state(), TaskState::Running | TaskState::Reviewing))
+        .count();
+    Ok(Some(count))
 }
 
 fn cancel_on_ctrl_c() -> CancellationToken {

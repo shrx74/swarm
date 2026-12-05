@@ -141,16 +141,7 @@ pub async fn install_windows_update(
     ensure_allowed_asset_url(msi_url, &owner, &repo)?;
     ensure_allowed_asset_url(sha_url, &owner, &repo)?;
 
-    let work = temp_root.join(format!(
-        "swarm-update-{}",
-        sanitize_version(&update.version)
-    ));
-    std::fs::create_dir_all(&work).map_err(|e| {
-        UpdateError::Io(format!(
-            "could not create temp folder {}: {e}",
-            work.display()
-        ))
-    })?;
+    let work = prepare_update_work_dir(temp_root, &update.version)?;
 
     let msi_name = asset_file_name(msi_url).unwrap_or_else(|| "swarm-update.msi".into());
     let sha_name = asset_file_name(sha_url).unwrap_or_else(|| format!("{msi_name}.sha256"));
@@ -160,20 +151,7 @@ pub async fn install_windows_update(
     download_to_file(msi_url, &msi_path).await?;
     download_to_file(sha_url, &sha_path).await?;
 
-    let expected = std::fs::read_to_string(&sha_path).map_err(|e| {
-        UpdateError::Hash(format!(
-            "could not read checksum file {}: {e}",
-            sha_path.display()
-        ))
-    })?;
-    let expected_hex = parse_sha256_file(&expected).map_err(UpdateError::Hash)?;
-    let bytes = std::fs::read(&msi_path).map_err(|e| {
-        UpdateError::Io(format!(
-            "could not read downloaded MSI {}: {e}",
-            msi_path.display()
-        ))
-    })?;
-    verify_sha256(&bytes, &expected_hex).map_err(UpdateError::Hash)?;
+    verify_downloaded_msi(&msi_path, &sha_path)?;
 
     launch_msiexec(&msi_path)?;
     Ok(InstallLaunched { msi_path })
@@ -210,22 +188,109 @@ pub fn select_windows_msi_assets(
 }
 
 /// Whether `url` may be downloaded for release assets of `owner/repo`.
+///
+/// Rejects path traversal / userinfo / fragment encodings (`..`, `\`, `@`, `#`, `%2e`, `%2f`,
+/// whitespace, controls). Host must be exactly `github.com` or `objects.githubusercontent.com`
+/// (no suffix/prefix tricks). GitHub paths must start with
+/// `{owner}/{repo}/releases/download/`.
 pub fn is_allowed_asset_url(url: &str, owner: &str, repo: &str) -> bool {
-    let lower = url.trim();
-    if !lower.starts_with("https://") {
+    let trimmed = url.trim();
+    if trimmed != url {
+        // Leading/trailing whitespace is already suspicious; reject rather than normalize.
+        return false;
+    }
+    if !trimmed.starts_with("https://") {
         // Require HTTPS only (no http://, ftp://, file://, …).
         return false;
     }
-    let rest = lower.strip_prefix("https://").unwrap_or(lower);
-    if let Some(path) = rest.strip_prefix("github.com/") {
+    if url_has_disallowed_chars(trimmed) {
+        return false;
+    }
+    let rest = match trimmed.strip_prefix("https://") {
+        Some(r) => r,
+        None => return false,
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((host, path)) => (host, path),
+        None => return false,
+    };
+    // Exact host match only (case-sensitive as returned by GitHub).
+    if host == "github.com" {
         let prefix = format!("{owner}/{repo}/releases/download/");
         return path.starts_with(&prefix);
     }
-    if rest.starts_with("objects.githubusercontent.com/") {
+    if host == "objects.githubusercontent.com" {
         // GitHub release CDN; browser_download_url normally stays on github.com and redirects here.
-        return true;
+        return !path.is_empty();
     }
     false
+}
+
+fn url_has_disallowed_chars(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return true;
+    }
+    if url.contains("..") || url.contains('\\') || url.contains('@') || url.contains('#') {
+        return true;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.contains("%2e") || lower.contains("%2f")
+}
+
+/// Remove any leftover `swarm-update-<version>` folder, then create a fresh one.
+pub fn prepare_update_work_dir(temp_root: &Path, version: &str) -> Result<PathBuf, UpdateError> {
+    let work = temp_root.join(format!("swarm-update-{}", sanitize_version(version)));
+    if work.exists() {
+        std::fs::remove_dir_all(&work).map_err(|e| {
+            UpdateError::Io(format!(
+                "could not remove previous update folder {}: {e}",
+                work.display()
+            ))
+        })?;
+    }
+    std::fs::create_dir_all(&work).map_err(|e| {
+        UpdateError::Io(format!(
+            "could not create temp folder {}: {e}",
+            work.display()
+        ))
+    })?;
+    Ok(work)
+}
+
+/// Read the `.sha256` file next to a downloaded MSI, verify the digest, and delete the MSI on
+/// mismatch / unreadable checksum (so a bad download is not left for a later msiexec).
+pub fn verify_downloaded_msi(msi_path: &Path, sha_path: &Path) -> Result<(), UpdateError> {
+    let expected = match std::fs::read_to_string(sha_path) {
+        Ok(text) => text,
+        Err(e) => {
+            let _ = std::fs::remove_file(msi_path);
+            return Err(UpdateError::Hash(format!(
+                "could not read checksum file {}: {e}",
+                sha_path.display()
+            )));
+        }
+    };
+    let expected_hex = match parse_sha256_file(&expected) {
+        Ok(hex) => hex,
+        Err(e) => {
+            let _ = std::fs::remove_file(msi_path);
+            return Err(UpdateError::Hash(e));
+        }
+    };
+    let bytes = match std::fs::read(msi_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Err(UpdateError::Io(format!(
+                "could not read downloaded MSI {}: {e}",
+                msi_path.display()
+            )));
+        }
+    };
+    if let Err(e) = verify_sha256(&bytes, &expected_hex) {
+        let _ = std::fs::remove_file(msi_path);
+        return Err(UpdateError::Hash(e));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -284,7 +349,6 @@ fn is_preferred_windows_msi(name: &str) -> bool {
         && (lower.contains("windows") || lower.contains("pc-windows") || lower.contains("msvc"))
 }
 
-#[cfg(windows)]
 fn asset_file_name(url: &str) -> Option<String> {
     let path = url.split('?').next().unwrap_or(url);
     let name = path.rsplit('/').next().unwrap_or("");
@@ -295,7 +359,6 @@ fn asset_file_name(url: &str) -> Option<String> {
     }
 }
 
-#[cfg(windows)]
 fn sanitize_version(version: &str) -> String {
     version
         .chars()
@@ -655,6 +718,166 @@ mod tests {
             "shrx74",
             "swarm"
         ));
+    }
+
+    #[test]
+    fn url_allow_list_rejects_dot_dot() {
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74/swarm/releases/download/../evil/swarm.msi",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn url_allow_list_rejects_backslash() {
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74/swarm/releases/download/v0.2.0\\swarm.msi",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn url_allow_list_rejects_at_sign() {
+        assert!(!is_allowed_asset_url(
+            "https://evil@github.com/shrx74/swarm/releases/download/v0.2.0/swarm.msi",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn url_allow_list_rejects_hash_fragment() {
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74/swarm/releases/download/v0.2.0/swarm.msi#frag",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn url_allow_list_rejects_encoded_dot() {
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74/swarm/releases/download/%2e%2e/evil.msi",
+            "shrx74",
+            "swarm"
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74/swarm/releases/download/%2E%2E/evil.msi",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn url_allow_list_rejects_encoded_slash() {
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74%2fswarm/releases/download/v0.2.0/swarm.msi",
+            "shrx74",
+            "swarm"
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74%2Fswarm/releases/download/v0.2.0/swarm.msi",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn url_allow_list_rejects_whitespace() {
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74/swarm/releases/download/v0.2.0/swarm.msi ",
+            "shrx74",
+            "swarm"
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74/swarm/releases/download/v0.2.0/sw arm.msi",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn url_allow_list_rejects_control_characters() {
+        assert!(!is_allowed_asset_url(
+            "https://github.com/shrx74/swarm/releases/download/v0.2.0/swarm.msi\n",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn url_allow_list_requires_exact_host() {
+        assert!(!is_allowed_asset_url(
+            "https://github.com.evil/shrx74/swarm/releases/download/v0.2.0/swarm.msi",
+            "shrx74",
+            "swarm"
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://notgithub.com/shrx74/swarm/releases/download/v0.2.0/swarm.msi",
+            "shrx74",
+            "swarm"
+        ));
+        assert!(!is_allowed_asset_url(
+            "https://objects.githubusercontent.com.evil/asset",
+            "shrx74",
+            "swarm"
+        ));
+    }
+
+    #[test]
+    fn prepare_update_work_dir_removes_stale_folder() {
+        let root = std::env::temp_dir().join(format!("swarm-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stale = root.join("swarm-update-1.2.3");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("old.bin"), b"stale").unwrap();
+        let work = prepare_update_work_dir(&root, "1.2.3").unwrap();
+        assert_eq!(work, stale);
+        assert!(work.is_dir());
+        assert!(!work.join("old.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_downloaded_msi_deletes_file_on_hash_mismatch() {
+        let root = std::env::temp_dir().join(format!("swarm-hash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let msi = root.join("fixture.msi");
+        let sha = root.join("fixture.msi.sha256");
+        std::fs::write(&msi, b"not-the-right-bytes").unwrap();
+        // SHA-256 of empty string — will not match the MSI bytes.
+        std::fs::write(
+            &sha,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+        )
+        .unwrap();
+        let err = verify_downloaded_msi(&msi, &sha).unwrap_err();
+        assert!(matches!(err, UpdateError::Hash(_)));
+        assert!(
+            !msi.exists(),
+            "MSI must be deleted after a checksum mismatch"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_downloaded_msi_accepts_matching_fixture() {
+        let root = std::env::temp_dir().join(format!("swarm-hash-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let msi = root.join("fixture.msi");
+        let sha = root.join("fixture.msi.sha256");
+        let bytes = b"hello swarm fixture";
+        std::fs::write(&msi, bytes).unwrap();
+        let digest = hex_encode(&Sha256::digest(bytes));
+        std::fs::write(&sha, format!("{digest}\n")).unwrap();
+        verify_downloaded_msi(&msi, &sha).unwrap();
+        assert!(msi.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
