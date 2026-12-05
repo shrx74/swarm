@@ -20,6 +20,22 @@ Swarm runs checks in three stages and stops at the first failure:
 3. **`[[jest_tests]]`** (optional, commented out) — Jest Lua tests run inside Roblox Studio via
    `run-in-roblox` (with a `prepare` step that builds `.swarm-check.rbxl` first).
 
+## Optional: per-task verify pipeline
+
+Profiles may override the verify order with `[verify]`:
+
+```toml
+[verify]
+default = ["checks", "lune", "jest", "review"]
+[verify.by_type]
+"src/server/**" = ["checks", "lune", "review"]
+```
+
+- Supported step names are fixed: `checks`, `lune`, `jest`, `review`.
+- `verify.by_type` keys are task-type globs (derived from owned paths, for example `src/server`).
+- Unknown step names fail profile loading with a clear parse error.
+- If `[verify]` is omitted, Swarm keeps the legacy behavior.
+
 ## Tools to install
 
 Install the three default tools with [Rokit](https://github.com/rojo-rbx/rokit) (recommended) or
@@ -112,6 +128,7 @@ How it runs:
 
 - Runs its `prepare` steps first (in the example, `rojo build` into `.swarm-check.rbxl`); a failed
   prepare step skips the runner.
+- `dir` + `pattern` mark which changed files count as Jest tests for `!bug` test-first proof.
 - Parses Jest summary lines (`Test Suites:` and `Tests:`) from stdout and stderr. Any reported
   failure fails the gate even if the runner exits 0. Exit 0 with no summary line passes with a
   `"no Jest summary found"` note.

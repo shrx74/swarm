@@ -4,6 +4,14 @@ version = 1
 name = "roblox"
 resources = ["studio"]
 
+# Optional: per-task verification pipeline (M8.4).
+# Step names are fixed: checks, lune, jest, review.
+# Without this section, Swarm keeps the legacy verify flow.
+# [verify]
+# default = ["checks", "lune", "jest", "review"]
+# [verify.by_type]
+# "src/server/**" = ["checks", "lune", "review"]
+
 # Static analysis for Luau scripts in src/ — catches undefined globals, unused variables,
 # shadowed locals, and Roblox API misuse before review or merge.
 # Install with Rokit (`rokit add Kampfkarren/selene`) or Aftman (`aftman add Kampfkarren/selene`).
@@ -67,6 +75,8 @@ timeout_seconds = 120
 # here. `needs_studio = true` (the default) claims the `studio` resource lock so only one Studio
 # test run executes at a time. Open Cloud execution comes later (M13).
 # [[jest_tests]]
+# dir = "tests"
+# pattern = "*.spec.luau"
 # program = "run-in-roblox"
 # args = ["--place", ".swarm-check.rbxl", "--script", "tests/jest.server.luau"]
 # timeout_seconds = 300

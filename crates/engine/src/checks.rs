@@ -31,7 +31,7 @@
 //! runner's executable search and relative program paths are relative to the worktree. The default
 //! timeout is 120 seconds per check.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
@@ -53,6 +53,7 @@ const DEFAULT_JEST_PROGRAM: &str = "run-in-roblox";
 const DEFAULT_JEST_TIMEOUT_SECONDS: u64 = 300;
 const STUDIO_RESOURCE: &str = "studio";
 const NO_JEST_SUMMARY_NOTE: &str = "no Jest summary found";
+const DEFAULT_TEST_PATTERN: &str = "*.spec.luau";
 const OUTPUT_LIMIT: OutputLimit = OutputLimit {
     max_total_bytes: 64 * 1024,
     max_line_bytes: 4 * 1024,
@@ -66,6 +67,10 @@ fn default_lune_program() -> String {
 
 fn default_lune_pattern() -> String {
     DEFAULT_LUNE_PATTERN.to_owned()
+}
+
+fn default_lune_dir() -> String {
+    "tests".to_owned()
 }
 
 fn default_jest_program() -> String {
@@ -92,6 +97,29 @@ fn default_jest_needs_studio() -> bool {
     true
 }
 
+fn default_test_pattern() -> String {
+    DEFAULT_TEST_PATTERN.to_owned()
+}
+
+/// One named step in profile-driven verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifyStep {
+    Checks,
+    Lune,
+    Jest,
+    Review,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyConfig {
+    #[serde(default)]
+    default: Vec<VerifyStep>,
+    #[serde(default)]
+    by_type: BTreeMap<String, Vec<VerifyStep>>,
+}
+
 /// A project profile loaded from versioned TOML.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,6 +138,8 @@ pub struct ProjectProfile {
     effort: EffortRules,
     #[serde(default)]
     review: ReviewRules,
+    #[serde(default)]
+    verify: VerifyConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -185,6 +215,10 @@ pub struct LuneTestSuite {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JestTestSuite {
+    #[serde(default = "default_lune_dir")]
+    pub dir: String,
+    #[serde(default = "default_test_pattern")]
+    pub pattern: String,
     #[serde(default = "default_jest_program")]
     pub program: String,
     #[serde(default = "default_jest_args")]
@@ -303,6 +337,24 @@ pub enum CheckError {
     },
     #[error("jest_tests {suite} in project profile {path:?} needs a program")]
     EmptyJestProgram { path: PathBuf, suite: usize },
+    #[error("jest_tests {suite} in project profile {path:?} needs a dir")]
+    EmptyJestDir { path: PathBuf, suite: usize },
+    #[error("jest_tests {suite} in project profile {path:?} has invalid dir {dir:?}")]
+    InvalidJestDir {
+        path: PathBuf,
+        suite: usize,
+        dir: String,
+    },
+    #[error(
+        "jest_tests {suite} in project profile {path:?} has invalid pattern {pattern:?}: {source}"
+    )]
+    InvalidJestPattern {
+        path: PathBuf,
+        suite: usize,
+        pattern: String,
+        #[source]
+        source: globset::Error,
+    },
     #[error(
         "prepare step {step} of jest_tests {suite} in project profile {path:?} needs a program"
     )]
@@ -326,6 +378,41 @@ pub enum CheckError {
 }
 
 impl ProjectProfile {
+    pub fn has_verify_config(&self) -> bool {
+        !self.verify.default.is_empty() || !self.verify.by_type.is_empty()
+    }
+
+    pub fn verify_steps_for(&self, task_type: &str) -> Vec<VerifyStep> {
+        if let Some((_, steps)) = self
+            .verify
+            .by_type
+            .iter()
+            .find(|(pattern, _)| verify_type_matches(pattern, task_type))
+        {
+            return steps.clone();
+        }
+        if !self.verify.default.is_empty() {
+            return self.verify.default.clone();
+        }
+        vec![
+            VerifyStep::Checks,
+            VerifyStep::Lune,
+            VerifyStep::Jest,
+            VerifyStep::Review,
+        ]
+    }
+
+    pub fn bug_test_locations(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for suite in &self.lune_tests {
+            out.push(format!("lune: {}/{}", suite.dir, suite.pattern));
+        }
+        for suite in &self.jest_tests {
+            out.push(format!("jest: {}/{}", suite.dir, suite.pattern));
+        }
+        out
+    }
+
     /// Whether a planned task type prefers a reviewer from a different provider.
     pub fn cross_model_review(&self, task_type: &str) -> bool {
         self.review
@@ -407,6 +494,32 @@ impl ProjectProfile {
             })?;
         }
         for (suite_idx, suite) in profile.jest_tests.iter().enumerate() {
+            if suite.dir.trim().is_empty() {
+                return Err(CheckError::EmptyJestDir {
+                    path: path.to_path_buf(),
+                    suite: suite_idx + 1,
+                });
+            }
+            let dir_path = Path::new(&suite.dir);
+            if dir_path.is_absolute()
+                || dir_path
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(CheckError::InvalidJestDir {
+                    path: path.to_path_buf(),
+                    suite: suite_idx + 1,
+                    dir: suite.dir.clone(),
+                });
+            }
+            globset::Glob::new(&suite.pattern).map_err(|source| {
+                CheckError::InvalidJestPattern {
+                    path: path.to_path_buf(),
+                    suite: suite_idx + 1,
+                    pattern: suite.pattern.clone(),
+                    source,
+                }
+            })?;
             if suite.program.trim().is_empty() {
                 return Err(CheckError::EmptyJestProgram {
                     path: path.to_path_buf(),
@@ -444,6 +557,7 @@ impl ProjectProfile {
             resources: Vec::new(),
             effort: EffortRules::default(),
             review: ReviewRules::default(),
+            verify: VerifyConfig::default(),
         }
     }
 
@@ -461,6 +575,34 @@ impl ProjectProfile {
 
     pub fn jest_tests(&self) -> &[JestTestSuite] {
         &self.jest_tests
+    }
+
+    pub fn is_test_file(&self, rel_path: &str) -> bool {
+        self.matching_test_suites(rel_path).is_some()
+    }
+
+    pub fn matching_test_suites(&self, rel_path: &str) -> Option<TestSuitesForFile> {
+        let lune = self
+            .lune_tests
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, suite)| {
+                suite_matches_file(&suite.dir, &suite.pattern, rel_path).then_some(idx)
+            })
+            .collect::<Vec<_>>();
+        let jest = self
+            .jest_tests
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, suite)| {
+                suite_matches_file(&suite.dir, &suite.pattern, rel_path).then_some(idx)
+            })
+            .collect::<Vec<_>>();
+        if lune.is_empty() && jest.is_empty() {
+            None
+        } else {
+            Some(TestSuitesForFile { lune, jest })
+        }
     }
 
     pub fn resources(&self) -> &[String] {
@@ -498,6 +640,42 @@ impl ProjectProfile {
                     .map(CompiledGlob::pattern)
             })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSuitesForFile {
+    pub lune: Vec<usize>,
+    pub jest: Vec<usize>,
+}
+
+/// Whether a `[verify.by_type]` glob selects this task type.
+///
+/// `task_type_of` yields folder-ish keys like `src/server`, while profile examples often use
+/// ownership globs like `src/server/**`. Match the bare type and `type/_` so both forms work.
+fn verify_type_matches(pattern: &str, task_type: &str) -> bool {
+    let Ok(glob) = globset::Glob::new(pattern) else {
+        return false;
+    };
+    let matcher = glob.compile_matcher();
+    matcher.is_match(task_type) || matcher.is_match(format!("{task_type}/_"))
+}
+
+fn suite_matches_file(dir: &str, pattern: &str, rel_path: &str) -> bool {
+    let rel = rel_path.replace('\\', "/");
+    let dir = dir.trim().trim_matches('/').replace('\\', "/");
+    if dir.is_empty() {
+        return false;
+    }
+    if !rel.starts_with(&dir) {
+        return false;
+    }
+    let suffix = rel.strip_prefix(&dir).unwrap_or("").trim_start_matches('/');
+    if suffix.is_empty() {
+        return false;
+    }
+    globset::Glob::new(pattern)
+        .map(|glob| glob.compile_matcher().is_match(suffix))
+        .unwrap_or(false)
 }
 
 /// Whether project checks cleared the gate.
@@ -565,79 +743,212 @@ pub async fn run_checks(
         path: worktree.to_path_buf(),
         source,
     })?;
+    append_report(
+        &mut report,
+        run_check_commands(profile, &worktree, cancel.clone()).await,
+    );
+    if report.status == GateStatus::Passed {
+        append_report(
+            &mut report,
+            run_lune_suites(profile, &worktree, cancel.clone()).await?,
+        );
+    }
+    if report.status == GateStatus::Passed {
+        append_report(
+            &mut report,
+            run_jest_suites(profile, &worktree, cancel.clone()).await,
+        );
+    }
+    Ok(report)
+}
+
+fn append_report(report: &mut CheckReport, next: CheckReport) {
+    report.status = next.status;
+    report.checks.extend(next.checks);
+}
+
+pub async fn run_check_commands(
+    profile: &ProjectProfile,
+    worktree: &Path,
+    cancel: CancellationToken,
+) -> CheckReport {
+    let mut report = CheckReport {
+        status: GateStatus::Passed,
+        checks: Vec::new(),
+    };
     for command in &profile.checks {
         if cancel.is_cancelled() {
             report.status = GateStatus::Cancelled;
             break;
         }
-        let result = run_check(command, &worktree, cancel.clone()).await;
+        let result = run_check(command, worktree, cancel.clone()).await;
         report.status = status_of(&result.outcome);
         report.checks.push(result);
         if report.status != GateStatus::Passed {
             break;
         }
     }
-    if report.status == GateStatus::Passed {
-        for suite in &profile.lune_tests {
+    report
+}
+
+pub async fn run_lune_suites(
+    profile: &ProjectProfile,
+    worktree: &Path,
+    cancel: CancellationToken,
+) -> Result<CheckReport, CheckError> {
+    let mut report = CheckReport {
+        status: GateStatus::Passed,
+        checks: Vec::new(),
+    };
+    for suite in &profile.lune_tests {
+        if cancel.is_cancelled() {
+            report.status = GateStatus::Cancelled;
+            break;
+        }
+        let files = discover_lune_files(worktree, suite)?;
+        if files.is_empty() {
+            report.checks.push(empty_lune_result(suite));
+            continue;
+        }
+        let timeout = Duration::from_secs(
+            suite
+                .timeout_seconds
+                .map_or(DEFAULT_TIMEOUT_SECONDS, NonZeroU64::get),
+        );
+        for file in files {
             if cancel.is_cancelled() {
                 report.status = GateStatus::Cancelled;
                 break;
             }
-            let files = discover_lune_files(&worktree, suite)?;
-            if files.is_empty() {
-                report.checks.push(empty_lune_result(suite));
-                continue;
+            let args = vec!["run".to_owned(), file.clone()];
+            let run = run_process(&suite.program, &args, timeout, worktree, cancel.clone()).await;
+            let result = CheckResult {
+                name: format!("lune {file}"),
+                command: CheckCommand {
+                    program: suite.program.clone(),
+                    args,
+                    timeout_seconds: suite.timeout_seconds,
+                    prepare: Vec::new(),
+                },
+                outcome: run.outcome,
+                output: run.output,
+                output_capped: run.output_capped,
+                failed_prepare: None,
+                summary: None,
+            };
+            report.status = status_of(&result.outcome);
+            report.checks.push(result);
+            if report.status != GateStatus::Passed {
+                break;
             }
+        }
+        if report.status != GateStatus::Passed {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+pub async fn run_jest_suites(
+    profile: &ProjectProfile,
+    worktree: &Path,
+    cancel: CancellationToken,
+) -> CheckReport {
+    let mut report = CheckReport {
+        status: GateStatus::Passed,
+        checks: Vec::new(),
+    };
+    for suite in &profile.jest_tests {
+        if cancel.is_cancelled() {
+            report.status = GateStatus::Cancelled;
+            break;
+        }
+        let (status, result) = run_jest_suite(suite, worktree, cancel.clone()).await;
+        report.status = status;
+        report.checks.push(result);
+        if report.status != GateStatus::Passed {
+            break;
+        }
+    }
+    report
+}
+
+/// Run only the named test files (and any Jest suites they belong to). Used by `!bug` proof:
+/// the same test files must fail on the base commit and pass on the task branch.
+pub async fn run_test_files(
+    profile: &ProjectProfile,
+    worktree: &Path,
+    test_files: &[String],
+    cancel: CancellationToken,
+) -> Result<CheckReport, CheckError> {
+    let mut report = CheckReport {
+        status: GateStatus::Passed,
+        checks: Vec::new(),
+    };
+    if test_files.is_empty() {
+        return Ok(report);
+    }
+    let worktree = dunce::canonicalize(worktree).map_err(|source| CheckError::Worktree {
+        path: worktree.to_path_buf(),
+        source,
+    })?;
+
+    let mut jest_suites: BTreeSet<usize> = BTreeSet::new();
+    for rel in test_files {
+        if cancel.is_cancelled() {
+            report.status = GateStatus::Cancelled;
+            return Ok(report);
+        }
+        let Some(suites) = profile.matching_test_suites(rel) else {
+            continue;
+        };
+        for idx in suites.lune {
+            let Some(suite) = profile.lune_tests.get(idx) else {
+                continue;
+            };
             let timeout = Duration::from_secs(
                 suite
                     .timeout_seconds
                     .map_or(DEFAULT_TIMEOUT_SECONDS, NonZeroU64::get),
             );
-            for file in files {
-                if cancel.is_cancelled() {
-                    report.status = GateStatus::Cancelled;
-                    break;
-                }
-                let args = vec!["run".to_owned(), file.clone()];
-                let run =
-                    run_process(&suite.program, &args, timeout, &worktree, cancel.clone()).await;
-                let result = CheckResult {
-                    name: format!("lune {file}"),
-                    command: CheckCommand {
-                        program: suite.program.clone(),
-                        args,
-                        timeout_seconds: suite.timeout_seconds,
-                        prepare: Vec::new(),
-                    },
-                    outcome: run.outcome,
-                    output: run.output,
-                    output_capped: run.output_capped,
-                    failed_prepare: None,
-                    summary: None,
-                };
-                report.status = status_of(&result.outcome);
-                report.checks.push(result);
-                if report.status != GateStatus::Passed {
-                    break;
-                }
-            }
-            if report.status != GateStatus::Passed {
-                break;
-            }
-        }
-    }
-    if report.status == GateStatus::Passed {
-        for suite in &profile.jest_tests {
-            if cancel.is_cancelled() {
-                report.status = GateStatus::Cancelled;
-                break;
-            }
-            let (status, result) = run_jest_suite(suite, &worktree, cancel.clone()).await;
-            report.status = status;
+            let args = vec!["run".to_owned(), rel.clone()];
+            let run = run_process(&suite.program, &args, timeout, &worktree, cancel.clone()).await;
+            let result = CheckResult {
+                name: format!("lune {rel}"),
+                command: CheckCommand {
+                    program: suite.program.clone(),
+                    args,
+                    timeout_seconds: suite.timeout_seconds,
+                    prepare: Vec::new(),
+                },
+                outcome: run.outcome,
+                output: run.output,
+                output_capped: run.output_capped,
+                failed_prepare: None,
+                summary: None,
+            };
+            report.status = status_of(&result.outcome);
             report.checks.push(result);
             if report.status != GateStatus::Passed {
-                break;
+                return Ok(report);
             }
+        }
+        jest_suites.extend(suites.jest);
+    }
+
+    for idx in jest_suites {
+        if cancel.is_cancelled() {
+            report.status = GateStatus::Cancelled;
+            break;
+        }
+        let Some(suite) = profile.jest_tests.get(idx) else {
+            continue;
+        };
+        let (status, result) = run_jest_suite(suite, &worktree, cancel.clone()).await;
+        report.status = status;
+        report.checks.push(result);
+        if report.status != GateStatus::Passed {
+            break;
         }
     }
     Ok(report)
@@ -1611,6 +1922,8 @@ mod tests {
             .unwrap();
         assert_eq!(profile.jest_tests().len(), 1);
         let suite = &profile.jest_tests()[0];
+        assert_eq!(suite.dir, "tests");
+        assert_eq!(suite.pattern, "*.spec.luau");
         assert_eq!(suite.program, "run-in-roblox");
         assert_eq!(
             suite.args,
@@ -1647,6 +1960,77 @@ mod tests {
             ))
             .unwrap();
         assert!(without_studio.resources().is_empty());
+    }
+
+    #[test]
+    fn profile_matches_test_files_by_suite_dir_and_pattern() {
+        let dir = TestDir::new("test-file-match");
+        let profile = dir
+            .load(&format!(
+                "{PROFILE_HEADER}
+                [[lune_tests]]
+                dir = 'tests/lune'
+                pattern = '*.spec.luau'
+                [[jest_tests]]
+                dir = 'tests/jest'
+                pattern = '*.spec.luau'
+                "
+            ))
+            .unwrap();
+        assert!(profile.is_test_file("tests/lune/a.spec.luau"));
+        assert!(profile.is_test_file("tests/jest/b.spec.luau"));
+        assert!(!profile.is_test_file("tests/lune/a.helper.luau"));
+        assert!(!profile.is_test_file("src/server/main.luau"));
+    }
+
+    #[test]
+    fn verify_config_defaults_to_legacy_and_rejects_unknown_steps() {
+        let dir = TestDir::new("verify-config");
+        let legacy = dir.load(&format!("{PROFILE_HEADER}checks = []")).unwrap();
+        assert!(!legacy.has_verify_config());
+        assert_eq!(
+            legacy.verify_steps_for("src/server"),
+            [
+                VerifyStep::Checks,
+                VerifyStep::Lune,
+                VerifyStep::Jest,
+                VerifyStep::Review
+            ]
+        );
+
+        let configured = dir
+            .load(&format!(
+                "{PROFILE_HEADER}checks = []
+                [verify]
+                default = ['checks', 'review']
+                [verify.by_type]
+                'src/server/**' = ['checks', 'lune', 'review']
+                "
+            ))
+            .unwrap();
+        assert!(configured.has_verify_config());
+        assert_eq!(
+            configured.verify_steps_for("src/server"),
+            [VerifyStep::Checks, VerifyStep::Lune, VerifyStep::Review]
+        );
+        assert_eq!(
+            configured.verify_steps_for("src/client"),
+            [VerifyStep::Checks, VerifyStep::Review]
+        );
+
+        let err = dir
+            .load(&format!(
+                "{PROFILE_HEADER}checks = []
+                [verify]
+                default = ['checks', 'magic']
+                "
+            ))
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            matches!(err, CheckError::ParseProfile { .. }) && message.contains("magic"),
+            "{err}"
+        );
     }
 
     #[test]

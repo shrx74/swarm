@@ -11,6 +11,7 @@ pub const DEFAULT_DIFF_MAX_BYTES: usize = 32 * 1024;
 const TRIAGE_TEMPLATE: &str = include_str!("../prompts/triage.md");
 const PLAN_TEMPLATE: &str = include_str!("../prompts/plan.md");
 const WORKER_TEMPLATE: &str = include_str!("../prompts/worker.md");
+const WORKER_BUG_TEMPLATE: &str = include_str!("../prompts/worker_bug.md");
 const REVIEW_TEMPLATE: &str = include_str!("../prompts/review.md");
 const RETRY_TEMPLATE: &str = include_str!("../prompts/retry.md");
 
@@ -77,6 +78,15 @@ pub struct WorkerInput<'a> {
     /// Whether the worker's CLI may run shell commands headless
     /// (`Provider::allows_shell_commands`).
     pub shell_commands: bool,
+}
+
+/// Inputs for rendering `prompts/worker_bug.md`.
+#[derive(Debug, Clone, Copy)]
+pub struct BugWorkerInput<'a> {
+    /// Base worker input.
+    pub worker: WorkerInput<'a>,
+    /// Profile-defined test locations for this task (folders + patterns).
+    pub test_locations: &'a [String],
 }
 
 const SHELL_ALLOWED: &str =
@@ -170,6 +180,51 @@ pub fn render_worker(input: &WorkerInput<'_>) -> Result<String, PromptError> {
             ("resources", &resources),
             ("acceptance", &acceptance),
             ("shell_rule", shell_rule),
+        ],
+    )
+}
+
+/// Render the worker execution prompt for a bug-fix subtask.
+pub fn render_worker_bug(input: &BugWorkerInput<'_>) -> Result<String, PromptError> {
+    let attempt = input.worker.attempt.to_string();
+    let prompt = neutralize_closing_tag(&input.worker.subtask.prompt, "instructions");
+    let owns = format_list(&input.worker.subtask.owns);
+    let reads = format_list(&input.worker.subtask.reads);
+    let resources = format_list(&input.worker.subtask.resources);
+    let acceptance = format_list(&input.worker.subtask.acceptance);
+    let shell_rule = if input.worker.shell_commands {
+        SHELL_ALLOWED
+    } else {
+        SHELL_REFUSED
+    };
+    let test_locations = format_list(input.test_locations);
+
+    render_template(
+        "worker_bug.md",
+        WORKER_BUG_TEMPLATE,
+        &[
+            "subtask_id",
+            "attempt",
+            "title",
+            "prompt",
+            "owns",
+            "reads",
+            "resources",
+            "acceptance",
+            "shell_rule",
+            "test_locations",
+        ],
+        &[
+            ("subtask_id", &input.worker.subtask.id),
+            ("attempt", &attempt),
+            ("title", &input.worker.subtask.title),
+            ("prompt", &prompt),
+            ("owns", &owns),
+            ("reads", &reads),
+            ("resources", &resources),
+            ("acceptance", &acceptance),
+            ("shell_rule", shell_rule),
+            ("test_locations", &test_locations),
         ],
     )
 }
@@ -464,6 +519,37 @@ mod tests {
         );
         assert!(!refused.contains("builds and tests are fine"));
         assert!(render(true).contains("builds and tests are fine"));
+    }
+
+    #[test]
+    fn snapshot_worker_bug_roblox_subtask() {
+        let subtask = Subtask {
+            id: "shop-server".into(),
+            title: "Shop server purchase validation".into(),
+            prompt: "Fix duplicate currency deduction on retry".into(),
+            owns: vec!["src/server/Shop/**".into()],
+            reads: vec!["src/shared/ShopTypes.luau".into()],
+            resources: vec!["studio".into()],
+            depends_on: vec!["shop-types".into()],
+            preferred_agent: None,
+            acceptance: vec![
+                "Bug reproduces with a failing test first".into(),
+                "New test fails on base and passes with the fix".into(),
+            ],
+        };
+        let rendered = render_worker_bug(&BugWorkerInput {
+            worker: WorkerInput {
+                subtask: &subtask,
+                attempt: 1,
+                shell_commands: true,
+            },
+            test_locations: &[
+                "lune: tests/**/*.spec.luau".into(),
+                "jest: tests/**/*.spec.luau".into(),
+            ],
+        })
+        .unwrap();
+        insta::assert_snapshot!("worker_bug_roblox_subtask", rendered);
     }
 
     #[test]

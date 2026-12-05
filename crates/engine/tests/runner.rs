@@ -2005,3 +2005,128 @@ async fn recovery_never_touches_a_task_branch_in_another_repository() {
             .any(|(k, m)| k == "warning" && m.contains("left for you to delete"))
     );
 }
+
+fn bug_lune_profile(s: &Setup) -> ProjectProfile {
+    let exe = swarm_testkit::fake_agent_exe().expect("fake-agent is not built");
+    let program = exe.to_string_lossy().replace('\\', "/");
+    let path = s._tmp.0.join("bug-profile.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"version = 1
+name = "bug"
+checks = []
+[[lune_tests]]
+dir = "tests"
+pattern = "*.spec.luau"
+program = "{program}"
+"#
+        ),
+    )
+    .unwrap();
+    ProjectProfile::load(&path).unwrap()
+}
+
+async fn seed_buggy_repo(s: &Setup, code: &str) {
+    std::fs::create_dir_all(s.repo.join("src")).unwrap();
+    std::fs::create_dir_all(s.repo.join("tests")).unwrap();
+    std::fs::write(s.repo.join("src/code.txt"), code).unwrap();
+    std::fs::write(s.repo.join("tests/.keep"), "").unwrap();
+    git(&s.repo, &["add", "src/code.txt", "tests/.keep"]).await;
+    git(&s.repo, &["commit", "-m", "seed"]).await;
+}
+
+#[tokio::test]
+async fn bug_mode_merges_when_new_test_fails_on_base_and_passes_on_task() {
+    let s = setup("bug-ok").await;
+    seed_buggy_repo(&s, "BUG\n").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick !bug fix the code bug").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--write",
+            "tests/repro.spec.luau=-- FAIL_IF src/code.txt contains BUG",
+            "--write",
+            "src/code.txt=ok",
+        ],
+    )];
+    let mut cfg = config(&s);
+    cfg.profile = bug_lune_profile(&s);
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    assert_eq!(
+        store.task(t).unwrap().unwrap().state(),
+        &TaskState::Merged,
+        "{log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(s.repo.join("src/code.txt")).unwrap(),
+        "ok"
+    );
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "verify" && m.contains("bug-proof") && m.contains("passed")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_mode_holds_when_new_test_already_passes_on_base() {
+    let s = setup("bug-pass-base").await;
+    seed_buggy_repo(&s, "ok\n").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick !bug fix nothing").unwrap().id;
+    let agents = vec![agent(
+        &s.app,
+        "w1",
+        &[
+            "--write",
+            "tests/repro.spec.luau=-- FAIL_IF src/code.txt contains BUG",
+            "--write",
+            "src/code.txt=still-ok",
+        ],
+    )];
+    let mut cfg = config(&s);
+    cfg.profile = bug_lune_profile(&s);
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason } if reason.contains("passed on base")),
+        "{state:?} {log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|(k, m)| k == "verify" && m.contains("bug-proof") && m.contains("passed on base")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_mode_holds_when_no_test_file_changed() {
+    let s = setup("bug-no-test").await;
+    seed_buggy_repo(&s, "BUG\n").await;
+    let mut store = Store::open(&s.db).unwrap();
+    let t = store.add_task("!quick !bug fix without a test").unwrap().id;
+    let agents = vec![agent(&s.app, "w1", &["--write", "src/code.txt=ok"])];
+    let mut cfg = config(&s);
+    cfg.profile = bug_lune_profile(&s);
+    let mut runner = Runner::new(cfg, agents, None, CancellationToken::new()).unwrap();
+    runner.run_until_idle(&mut store).await.unwrap();
+    let log = kinds(&store, t);
+    let state = store.task(t).unwrap().unwrap().state().clone();
+    assert!(
+        matches!(&state, TaskState::Held { reason } if reason.contains("test file")),
+        "{state:?} {log:?}"
+    );
+    assert!(
+        log.iter().any(|(k, m)| k == "verify"
+            && m.contains("bug-proof")
+            && m.contains("no changed test")),
+        "{log:?}"
+    );
+}

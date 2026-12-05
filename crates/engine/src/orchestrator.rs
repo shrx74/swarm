@@ -30,6 +30,8 @@ pub const PLAN_PREFIX: &str = "!plan";
 pub const LIGHT_PREFIX: &str = "!light";
 /// Prefix that forces a task to run at the heavy effort tier.
 pub const HEAVY_PREFIX: &str = "!heavy";
+/// Prefix that marks a task as a bug fix requiring test-first verification.
+pub const BUG_PREFIX: &str = "!bug";
 
 /// User override prefixes parsed from the start of a task prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +40,8 @@ pub struct Overrides<'a> {
     pub triage: Option<Triage>,
     /// Forced effort tier (`!light` or `!heavy`), if present.
     pub tier: Option<EffortTier>,
+    /// Whether `!bug` was present at the start.
+    pub bug: bool,
     /// The remaining task text after the parsed prefixes (trimmed).
     pub rest: &'a str,
 }
@@ -177,6 +181,7 @@ fn strip_prefix_word<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
 pub fn overrides_of(task: &str) -> Overrides<'_> {
     let mut triage = None;
     let mut tier = None;
+    let mut bug = false;
     let mut rest = task.trim();
 
     loop {
@@ -204,12 +209,23 @@ pub fn overrides_of(task: &str) -> Overrides<'_> {
             }
             tier = Some(EffortTier::Heavy);
             rest = after;
+        } else if let Some(after) = strip_prefix_word(rest, BUG_PREFIX) {
+            if bug {
+                break;
+            }
+            bug = true;
+            rest = after;
         } else {
             break;
         }
     }
 
-    Overrides { triage, tier, rest }
+    Overrides {
+        triage,
+        tier,
+        bug,
+        rest,
+    }
 }
 
 /// `!quick` / `!plan` at the very start (case-insensitive, then whitespace or the end),
@@ -955,6 +971,7 @@ mod tests {
             Overrides {
                 triage: None,
                 tier: Some(EffortTier::Light),
+                bug: false,
                 rest: "fix x",
             }
         );
@@ -963,6 +980,7 @@ mod tests {
             Overrides {
                 triage: Some(Triage::Multi),
                 tier: Some(EffortTier::Heavy),
+                bug: false,
                 rest: "add y",
             }
         );
@@ -971,6 +989,7 @@ mod tests {
             Overrides {
                 triage: Some(Triage::Multi),
                 tier: Some(EffortTier::Heavy),
+                bug: false,
                 rest: "add y",
             }
         );
@@ -979,6 +998,7 @@ mod tests {
             Overrides {
                 triage: Some(Triage::Simple),
                 tier: None,
+                bug: false,
                 rest: "!plan x",
             }
         );
@@ -987,6 +1007,7 @@ mod tests {
             Overrides {
                 triage: None,
                 tier: Some(EffortTier::Light),
+                bug: false,
                 rest: "!heavy x",
             }
         );
@@ -995,7 +1016,17 @@ mod tests {
             Overrides {
                 triage: None,
                 tier: None,
+                bug: false,
                 rest: "!lightweight x",
+            }
+        );
+        assert_eq!(
+            overrides_of("!bug !quick fix crash"),
+            Overrides {
+                triage: Some(Triage::Simple),
+                tier: None,
+                bug: true,
+                rest: "fix crash",
             }
         );
         assert_eq!(
@@ -1003,6 +1034,7 @@ mod tests {
             Overrides {
                 triage: None,
                 tier: None,
+                bug: false,
                 rest: "",
             }
         );
@@ -1011,6 +1043,7 @@ mod tests {
             Overrides {
                 triage: None,
                 tier: Some(EffortTier::Heavy),
+                bug: false,
                 rest: "",
             }
         );

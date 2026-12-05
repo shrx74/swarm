@@ -172,7 +172,8 @@ provider, Rojo or Studio run.
     check against GitHub Releases, app only, no self-update (M7.5).
   - **M6.7** log in from the app; stale preview file detected and removed.
   - **M8** `rojo sourcemap` prepare step for `luau-lsp analyze`, Lune spec runner, Jest Lua
-    runner, Roblox check docs (M8.1–M8.3, M8.6).
+    runner, Roblox check docs (M8.1–M8.3, M8.6); pluggable `[verify]` pipeline per task type
+    (M8.4); `!bug` test-first mode with base-fail / task-pass proof (M8.5).
   - **M9** effort tier from the single triage call, `!light` / `!heavy`, always-Heavy rules,
     per-provider tier table, Light → Standard → Heavy escalation, tier recorded per run with
     pass rate and tokens by tier (M9.1–M9.6).
