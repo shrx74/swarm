@@ -3,7 +3,6 @@ name = "swarm-ui"
 description = "egui views; the only crate allowed to depend on egui/eframe."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 publish.workspace = true
 
 [lints]
