@@ -1,6 +1,6 @@
 # Status
 
-_Last updated: 2026-12-04_
+_Last updated: 2026-12-05_
 
 ## Overnight report (2026-12-04)
 
@@ -194,6 +194,12 @@ provider, Rojo or Studio run.
   an orchestrator. The hold lists the candidate IDs. Run `swarm-cli task pick <task> <candidate>`,
   then resume the inbox runner with the same repository and profile if it has stopped.
 - **M12.4** Recent task usage reports the latest recorded effort tier.
+- **Round 18** merges M8.4/M8.5, M12.2, M7.2b and M7.8; best-of candidates run the verify
+  pipeline without its review step (the orchestrator compares them instead). Licence metadata
+  removed (personal use). The new MSI has not been built or installed yet: it is built by the
+  release workflow on the next tag.
+- **M13.1** (game repo) CI runs selene, stylua, `rojo build` and an Open Cloud smoke test on a
+  test experience; merged 2026-12-05.
 
 ## In progress
 - Antigravity allows only one login per Windows user (Credential Manager); Swarm can run one agy agent per machine user.
