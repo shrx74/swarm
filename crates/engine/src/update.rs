@@ -349,6 +349,7 @@ fn is_preferred_windows_msi(name: &str) -> bool {
         && (lower.contains("windows") || lower.contains("pc-windows") || lower.contains("msvc"))
 }
 
+#[cfg(windows)]
 fn asset_file_name(url: &str) -> Option<String> {
     let path = url.split('?').next().unwrap_or(url);
     let name = path.rsplit('/').next().unwrap_or("");
