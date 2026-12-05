@@ -138,7 +138,14 @@
                                     Id='profileRobloxToml'
                                     Name='roblox.toml'
                                     DiskId='1'
-                                    Source='$(var.CargoTargetDir)\..\profiles\roblox.toml'
+                                    Source='$(var.CargoTargetDir)\..\profiles\roblox.toml'/>
+                                <RemoveFolder Id='RemoveProfilesDir' On='uninstall'/>
+                                <RegistryValue
+                                    Root='HKCU'
+                                    Key='Software\Project Swarm\swarm\components'
+                                    Name='profileRoblox'
+                                    Type='integer'
+                                    Value='1'
                                     KeyPath='yes'/>
                             </Component>
                         </Directory>
