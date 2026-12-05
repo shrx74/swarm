@@ -17,13 +17,13 @@ targets = [
     "x86_64-apple-darwin",
 ]
 # Extra files shipped next to the binaries in archives (and by fetching installers).
-# MSI currently only bundles the binaries; see docs/user-guide.md for layout notes.
+# The Windows MSI is hand-edited (allow-dirty) to also embed profiles\ and install per-user.
 include = ["profiles/", "docs/user-guide.md", "README.md"]
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
 # Where to host releases
 hosting = "github"
-# Whether to install an updater program (axoupdater). Left off; mention in user-guide.
+# In-app / CLI update downloads the GitHub MSI + .sha256 (not axoupdater).
 install-updater = false
-# swarm's main.wxs adds a Start Menu shortcut; do not regenerate over it.
+# swarm's main.wxs is hand-edited (Start Menu, per-user, both bins, profiles, PURGEDATA).
 allow-dirty = ["msi"]

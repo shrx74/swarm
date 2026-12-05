@@ -79,7 +79,11 @@ pub use usage::{
 // Re-export store usage shapes the dashboard views carry so UI/tests need not depend on store.
 pub use setup::{WIZARD_FILE, WIZARD_SETTINGS_VERSION, WizardSettings};
 pub use swarm_store::{UsageBucket, WindowUsage};
-pub use update::{AvailableUpdate, check_for_update, is_newer_stable};
+pub use update::{
+    AvailableUpdate, InstallLaunched, ReleaseAsset, UpdateError, check_for_update,
+    install_windows_update, is_allowed_asset_url, is_newer_stable, parse_sha256_file,
+    select_windows_msi_assets, verify_sha256,
+};
 
 /// Architectural layer of this crate (used by layering tests).
 pub const LAYER: u8 = 3;

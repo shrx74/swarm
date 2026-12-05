@@ -43,6 +43,9 @@ pub const MARKER_FILE: &str = ".swarm-profile.json";
 /// Current version of the marker file format.
 pub const MARKER_VERSION: u32 = 1;
 
+/// Well-known database file name inside the data folder (must match `swarm_store::DB_FILE`).
+pub const DATA_DB_FILE: &str = "swarm.db";
+
 /// One-time notice from resolving / migrating the data folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataDirNotice {
@@ -142,6 +145,49 @@ pub enum ProfileError {
         #[source]
         source: std::io::Error,
     },
+    /// The path is not a Swarm data folder (no database and no agent profiles).
+    #[error(
+        "{path:?} does not look like a Swarm data folder (no {DATA_DB_FILE} and no agent profiles); refusing to delete it"
+    )]
+    NotSwarmData {
+        /// The rejected path.
+        path: PathBuf,
+    },
+    /// The path is a drive root, the user's home, or otherwise too dangerous to delete.
+    #[error("refusing to delete {path:?}: {reason}")]
+    ForbiddenDataPath {
+        /// The rejected path.
+        path: PathBuf,
+        /// Why it was refused.
+        reason: &'static str,
+    },
+    /// The data folder itself is a symlink or junction; deleting through it is refused.
+    #[error("{path:?} is a symbolic link or junction; refusing to delete through it")]
+    DataPathIsLink {
+        /// The rejected path.
+        path: PathBuf,
+    },
+    /// One or more paths could not be removed (others may have been).
+    #[error("could not fully delete the data folder {path}: {summary}")]
+    DataRemoveFailed {
+        /// Root that was being deleted.
+        path: PathBuf,
+        /// Short summary of failures.
+        summary: String,
+        /// Every path that failed, with its error.
+        failures: Vec<(PathBuf, String)>,
+    },
+}
+
+/// What `swarm-cli data remove` would delete (or did delete).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataRemovalPlan {
+    /// Absolute data folder path.
+    pub root: PathBuf,
+    /// Number of agent profile folders with a valid marker.
+    pub profile_count: usize,
+    /// Whether `swarm.db` is present.
+    pub has_database: bool,
 }
 
 /// Contents of `.swarm-profile.json`.
@@ -364,6 +410,207 @@ impl AppDirs {
             source,
         })?;
         Ok(true)
+    }
+
+    /// Plan a full data-folder wipe for [`prepare_data_removal`].
+    pub fn prepare_data_removal(&self) -> Result<DataRemovalPlan, ProfileError> {
+        prepare_data_removal(self.root())
+    }
+
+    /// Delete this data folder without following junctions or symlinks. See
+    /// [`remove_data_folder`].
+    pub fn remove_data_folder(&self) -> Result<DataRemovalPlan, ProfileError> {
+        remove_data_folder(self.root())
+    }
+}
+
+/// Inspect `root` for `swarm-cli data remove`: refuse unsafe or non-Swarm paths, else return
+/// what would be deleted. Does not create or modify anything.
+pub fn prepare_data_removal(root: &Path) -> Result<DataRemovalPlan, ProfileError> {
+    let root = clean(root);
+    refuse_dangerous_data_path(&root)?;
+    let meta = match std::fs::symlink_metadata(&root) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ProfileError::Io {
+                action: "inspect",
+                path: root,
+                source: e,
+            });
+        }
+        Err(source) => {
+            return Err(ProfileError::Io {
+                action: "inspect",
+                path: root,
+                source,
+            });
+        }
+    };
+    if !meta.is_dir() {
+        return Err(ProfileError::ForbiddenDataPath {
+            path: root,
+            reason: "not a directory",
+        });
+    }
+    if is_link(&root, &meta) {
+        return Err(ProfileError::DataPathIsLink { path: root });
+    }
+    let has_database = root.join(DATA_DB_FILE).is_file();
+    let profile_count = count_profile_markers(&root)?;
+    if !has_database && profile_count == 0 {
+        return Err(ProfileError::NotSwarmData { path: root });
+    }
+    Ok(DataRemovalPlan {
+        root,
+        profile_count,
+        has_database,
+    })
+}
+
+/// Delete a Swarm data folder after [`prepare_data_removal`]. Never follows junctions or
+/// symlinks (a reparse point is removed as a link, not descended into). Reports every path
+/// that could not be removed.
+pub fn remove_data_folder(root: &Path) -> Result<DataRemovalPlan, ProfileError> {
+    let plan = prepare_data_removal(root)?;
+    let mut failures = Vec::new();
+    remove_tree_no_follow(&plan.root, &mut failures);
+    if !failures.is_empty() {
+        let summary = failures
+            .iter()
+            .map(|(path, err)| format!("{} ({err})", path.display()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ProfileError::DataRemoveFailed {
+            path: plan.root,
+            summary,
+            failures,
+        });
+    }
+    Ok(plan)
+}
+
+fn refuse_dangerous_data_path(root: &Path) -> Result<(), ProfileError> {
+    if is_fs_or_drive_root(root) {
+        return Err(ProfileError::ForbiddenDataPath {
+            path: root.to_path_buf(),
+            reason: "path is a drive or filesystem root",
+        });
+    }
+    if let Some(home) = dirs::home_dir() {
+        let home = clean(&home);
+        if paths_equal(root, &home) {
+            return Err(ProfileError::ForbiddenDataPath {
+                path: root.to_path_buf(),
+                reason: "path is the user home directory",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_fs_or_drive_root(path: &Path) -> bool {
+    use std::path::Component;
+    let mut saw_root = false;
+    for c in path.components() {
+        match c {
+            Component::Prefix(_) => {}
+            Component::RootDir => saw_root = true,
+            _ => return false,
+        }
+    }
+    saw_root
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().into_owned();
+                if cfg!(any(windows, target_os = "macos")) {
+                    s.to_lowercase()
+                } else {
+                    s
+                }
+            })
+            .collect()
+    };
+    norm(a) == norm(b)
+}
+
+fn count_profile_markers(root: &Path) -> Result<usize, ProfileError> {
+    let dir = root.join("profiles");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(ProfileError::Io {
+                action: "list",
+                path: dir,
+                source,
+            });
+        }
+    };
+    let mut count = 0;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if !meta.is_dir() || is_link(&path, &meta) {
+            continue;
+        }
+        if path.join(MARKER_FILE).is_file() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Recursively delete `path` without following reparse points. Failures are appended to
+/// `failures`; the function keeps going so every problem is reported.
+fn remove_tree_no_follow(path: &Path, failures: &mut Vec<(PathBuf, String)>) {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            failures.push((path.to_path_buf(), e.to_string()));
+            return;
+        }
+    };
+
+    if is_link(path, &meta) {
+        // Remove the link/junction itself; never descend into the target.
+        let result = if meta.is_dir() {
+            std::fs::remove_dir(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        if let Err(e) = result {
+            failures.push((path.to_path_buf(), e.to_string()));
+        }
+        return;
+    }
+
+    if meta.is_dir() {
+        let entries = match std::fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(e) => {
+                failures.push((path.to_path_buf(), e.to_string()));
+                return;
+            }
+        };
+        for entry in entries.filter_map(Result::ok) {
+            remove_tree_no_follow(&entry.path(), failures);
+        }
+        if let Err(e) = std::fs::remove_dir(path) {
+            failures.push((path.to_path_buf(), e.to_string()));
+        }
+        return;
+    }
+
+    if let Err(e) = std::fs::remove_file(path) {
+        failures.push((path.to_path_buf(), e.to_string()));
     }
 }
 
@@ -671,5 +918,125 @@ mod tests {
         }
         assert!(legacy.join("db.sqlite").is_file());
         assert!(!preferred.exists());
+    }
+
+    fn data_remove_temp(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir()
+            .join("swarm-data-remove-tests")
+            .join(format!(
+                "{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn write_marker(profile_dir: &Path, agent: &str) {
+        std::fs::create_dir_all(profile_dir).unwrap();
+        let marker = format!(
+            "{{\n  \"version\": 1,\n  \"agent\": \"{agent}\",\n  \"provider\": \"claude\"\n}}\n"
+        );
+        std::fs::write(profile_dir.join(MARKER_FILE), marker).unwrap();
+    }
+
+    #[test]
+    fn prepare_data_removal_requires_db_or_profiles() {
+        let root = data_remove_temp("empty");
+        std::fs::create_dir_all(&root).unwrap();
+        let err = prepare_data_removal(&root).unwrap_err();
+        assert!(matches!(err, ProfileError::NotSwarmData { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn prepare_data_removal_accepts_database_only() {
+        let root = data_remove_temp("db-only");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(DATA_DB_FILE), b"sqlite").unwrap();
+        let plan = prepare_data_removal(&root).unwrap();
+        assert_eq!(plan.profile_count, 0);
+        assert!(plan.has_database);
+    }
+
+    #[test]
+    fn prepare_data_removal_counts_profile_markers() {
+        let root = data_remove_temp("profiles");
+        write_marker(&root.join("profiles").join("claude-1"), "claude-1");
+        write_marker(&root.join("profiles").join("codex-1"), "codex-1");
+        // Folder without a marker is ignored.
+        std::fs::create_dir_all(root.join("profiles").join("junk")).unwrap();
+        let plan = prepare_data_removal(&root).unwrap();
+        assert_eq!(plan.profile_count, 2);
+        assert!(!plan.has_database);
+    }
+
+    #[test]
+    fn remove_data_folder_deletes_contents() {
+        let root = data_remove_temp("wipe");
+        std::fs::write(root.join(DATA_DB_FILE), b"sqlite").unwrap();
+        write_marker(&root.join("profiles").join("claude-1"), "claude-1");
+        std::fs::write(root.join("wizard.json"), b"{}").unwrap();
+
+        let plan = remove_data_folder(&root).unwrap();
+        assert_eq!(plan.profile_count, 1);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn remove_data_folder_refuses_drive_root() {
+        #[cfg(windows)]
+        let root = PathBuf::from(r"C:\");
+        #[cfg(not(windows))]
+        let root = PathBuf::from("/");
+        let err = prepare_data_removal(&root).unwrap_err();
+        assert!(
+            matches!(err, ProfileError::ForbiddenDataPath { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn remove_data_folder_refuses_home_directory() {
+        let home = dirs::home_dir().expect("home");
+        let err = prepare_data_removal(&home).unwrap_err();
+        assert!(
+            matches!(err, ProfileError::ForbiddenDataPath { reason, .. } if reason.contains("home")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn remove_data_folder_does_not_follow_symlink_child() {
+        let root = data_remove_temp("symlink");
+        std::fs::write(root.join(DATA_DB_FILE), b"sqlite").unwrap();
+        let outside = data_remove_temp("symlink-target");
+        let keep = outside.join("keep.txt");
+        std::fs::write(&keep, b"safe").unwrap();
+        let link = root.join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        {
+            // Directory symlink; may require privilege — skip if the OS refuses.
+            if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
+                let _ = std::fs::remove_dir_all(&root);
+                let _ = std::fs::remove_dir_all(&outside);
+                return;
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (root, outside, keep, link);
+            return;
+        }
+
+        remove_data_folder(&root).unwrap();
+        assert!(!root.exists());
+        assert!(keep.is_file(), "delete must not follow the symlink target");
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

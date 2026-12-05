@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
 semver.workspace = true
+sha2.workspace = true
 swarm-core.workspace = true
 swarm-git.workspace = true
 swarm-locks.workspace = true
