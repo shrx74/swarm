@@ -96,7 +96,9 @@ mod tests {
         remove(&root, false, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Will delete:"), "{text}");
-        assert!(text.contains(root.to_string_lossy().as_ref()), "{text}");
+        // CI temp dirs may be 8.3 short paths (RUNNER~1) while the output is the long form.
+        let leaf = root.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(text.contains(&leaf), "{text}");
         assert!(text.contains("agent profiles: 1"), "{text}");
         assert!(text.contains("Nothing deleted"), "{text}");
         assert!(root.join(DATA_DB_FILE).is_file());
