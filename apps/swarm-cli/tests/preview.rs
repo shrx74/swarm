@@ -107,6 +107,16 @@ fn bind_low_port() -> TcpListener {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("no free loopback port at all")
 }
 
+/// Wait (up to 10 s) until `port` can be bound on loopback again.
+async fn wait_until_port_free(port: u16) {
+    for _ in 0..500 {
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test]
 async fn refuses_a_task_without_a_worktree() {
     let mut fixture = Fixture::new("missing");
@@ -173,6 +183,9 @@ async fn serves_a_custom_project_and_cleans_up_when_cancelled() {
     );
     assert!(!generated.exists());
     drop(occupied);
+    // On Linux a process another test is spawning right now can briefly hold a copy of the
+    // listener (fork before exec closes it), so the port is not free the instant we drop it.
+    wait_until_port_free(port).await;
 
     let inspect = async {
         // A connect alone is not proof the server is up: on Linux a connect to a free
@@ -288,6 +301,7 @@ async fn removes_a_leftover_preview_file_and_continues() {
     let occupied = bind_low_port();
     let port = occupied.local_addr().unwrap().port();
     drop(occupied);
+    wait_until_port_free(port).await;
     let opts = preview::PreviewOptions {
         rojo: fake_rojo(),
         project: DEFAULT_PROJECT_FILE.into(),
