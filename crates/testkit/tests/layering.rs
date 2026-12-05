@@ -31,6 +31,9 @@ const LAYERS: &[(&str, Option<u8>)] = &[
 const GUI_CRATES: &[&str] = &["egui", "eframe"];
 const GUI_ALLOWED: &str = "swarm-ui";
 
+/// Same-layer edges allowed so dist can ship `swarm` + `swarm-cli` from one package (M7.8).
+const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[("swarm", "swarm-cli")];
+
 fn layer_of(name: &str) -> Option<Option<u8>> {
     LAYERS.iter().find(|(n, _)| *n == name).map(|(_, l)| *l)
 }
@@ -106,10 +109,18 @@ fn violations() -> Vec<String> {
                         m.name
                     )),
                     (Some(Some(_)), None) => {} // testkit may use any layer
-                    (Some(Some(dl)), Some(ml)) if dl >= ml => errors.push(format!(
-                        "{} (L{ml}) depends on {dep} (L{dl}); only lower layers allowed",
-                        m.name
-                    )),
+                    (Some(Some(dl)), Some(ml)) if dl >= ml => {
+                        if SAME_LAYER_ALLOWED
+                            .iter()
+                            .any(|(from, to)| *from == m.name && *to == dep)
+                        {
+                            continue;
+                        }
+                        errors.push(format!(
+                            "{} (L{ml}) depends on {dep} (L{dl}); only lower layers allowed",
+                            m.name
+                        ));
+                    }
                     _ => {}
                 }
             }

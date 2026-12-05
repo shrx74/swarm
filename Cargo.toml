@@ -63,6 +63,7 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 insta = "1"
 semver = "1"
+sha2 = "0.10"
 
 # The profile that 'dist' will build with
 [profile.dist]

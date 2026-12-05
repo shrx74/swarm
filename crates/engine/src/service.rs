@@ -201,6 +201,18 @@ pub enum Command {
         /// URL to open.
         url: String,
     },
+    /// Download the Windows MSI for a known update, verify SHA-256, launch msiexec, then ask the
+    /// app to close. On non-Windows the engine opens the release page instead.
+    InstallUpdate {
+        /// Version string from [`Event::UpdateAvailable`].
+        version: String,
+        /// Release page URL.
+        url: String,
+        /// Windows MSI asset URL, when present.
+        msi_url: Option<String>,
+        /// Matching `.sha256` asset URL.
+        sha256_url: Option<String>,
+    },
     /// Stop the background thread.
     Shutdown,
 }
@@ -457,7 +469,13 @@ pub enum Event {
         version: String,
         /// Release page URL.
         url: String,
+        /// Windows MSI asset URL, when the release publishes one.
+        msi_url: Option<String>,
+        /// Matching `.sha256` asset URL.
+        sha256_url: Option<String>,
     },
+    /// The MSI installer was launched; the UI should close so files can be replaced.
+    UpdateInstallStarted,
     /// Something failed (open, query, submit, …). The thread keeps running.
     Error(String),
 }
@@ -523,7 +541,9 @@ impl EngineService {
 
 /// Clear message when the app cannot open an interactive login window.
 pub fn login_cli_missing_message(agent_id: &str) -> String {
-    format!("swarm-cli was not found next to the app; run: swarm-cli agent login {agent_id}")
+    format!(
+        "swarm-cli was not found next to the app; reinstall with the Swarm installer (one MSI that includes swarm.exe and swarm-cli.exe), or run: swarm-cli agent login {agent_id}"
+    )
 }
 
 /// Resolve `swarm-cli` beside the running executable, or `None` when missing / not Windows.
@@ -941,6 +961,24 @@ fn engine_thread(
                     Event::Error(format!("could not open URL: {error}")),
                 ),
             },
+            Ok(Command::InstallUpdate {
+                version,
+                url,
+                msi_url,
+                sha256_url,
+            }) => {
+                handle_install_update(
+                    &runtime,
+                    &event_tx,
+                    &waker,
+                    update::AvailableUpdate {
+                        version,
+                        url,
+                        msi_url,
+                        sha256_url,
+                    },
+                );
+            }
             Ok(Command::LoadDiff { task }) => match store.as_ref() {
                 Some(store) => load_diff(
                     store,
@@ -2717,10 +2755,41 @@ fn start_update_check(
                 .send(Event::UpdateAvailable {
                     version: update.version,
                     url: update.url,
+                    msi_url: update.msi_url,
+                    sha256_url: update.sha256_url,
                 })
                 .is_ok()
         {
             (waker.as_ref())();
+        }
+    });
+}
+
+fn handle_install_update(
+    runtime: &tokio::runtime::Runtime,
+    event_tx: &Sender<Event>,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+    update: update::AvailableUpdate,
+) {
+    let event_tx = event_tx.clone();
+    let waker = Arc::clone(waker);
+    let repository = env!("CARGO_PKG_REPOSITORY").to_owned();
+    runtime.spawn(async move {
+        if !cfg!(windows) {
+            match open_url::open_url(&update.url).await {
+                Ok(()) => {}
+                Err(e) => emit(&event_tx, &waker, Event::Error(e.to_string())),
+            }
+            return;
+        }
+        let temp_root = std::env::temp_dir();
+        match update::install_windows_update(&update, &repository, &temp_root).await {
+            Ok(_launched) => emit(&event_tx, &waker, Event::UpdateInstallStarted),
+            Err(e) => emit(
+                &event_tx,
+                &waker,
+                Event::Error(format!("update failed: {e}")),
+            ),
         }
     });
 }

@@ -162,6 +162,9 @@ M6.6. Provider and tool flags below are unverified until checked with `--help` a
 - [x] M7.6 Upgrade safety: store migrations run on start with a backup of the database first;
   test upgrading from the previous release
 - [ ] M7.7 (optional) Code signing so Windows SmartScreen stops warning
+- [x] M7.8 One installer (app + CLI in one folder) and in-app update: one Windows MSI named
+  Swarm installs `swarm.exe` + `swarm-cli.exe` + `profiles\` per-user; **Update now** / 
+  `swarm-cli update` download, SHA-256-verify, and launch the MSI
 
 ## M8 — Stronger verification
 - [x] M8.1 `luau-lsp analyze` as a profile check, with `rojo sourcemap` generated first (scratch

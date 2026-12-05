@@ -4,12 +4,14 @@ Project Swarm turns several AI coding CLI subscriptions into one local team. You
 
 This guide covers using Swarm on Windows with a Rojo game repository and any mix of Claude Code, Codex CLI, Cursor Agent, and Antigravity CLI (`agy`).
 
-## Install from a release zip
+## Install (Windows)
 
-1. Download the Windows zip (`swarm-<version>[-<sha>]-windows-x86_64.zip`) and unpack it somewhere permanent (not under `%TEMP%`).
-2. Keep the folder layout as unpacked: `swarm.exe`, `swarm-cli.exe`, `profiles\`, `docs\user-guide.md`, and `README.md` stay together.
-3. Run `swarm.exe` for the desktop app, or `swarm-cli.exe --help` for the headless CLI. Data defaults to `%LOCALAPPDATA%\Swarm` (override with `SWARM_HOME` or `--data-dir`).
+1. Download the **Swarm** Windows installer (`Swarm-…msi` / `swarm-…-pc-windows-msvc.msi`) from the [GitHub Releases](https://github.com/shrx74/swarm/releases) page.
+2. Run the MSI (per-user, no admin). It installs `swarm.exe`, `swarm-cli.exe`, and `profiles\` into the same folder under `%LOCALAPPDATA%\Programs\Swarm`, adds `swarm-cli` to your user `PATH`, and creates a Start Menu shortcut named **Swarm**.
+3. Open **Swarm** from the Start Menu. Data defaults to `%LOCALAPPDATA%\Swarm` (override with `SWARM_HOME` or `--data-dir`).
 4. You still need the provider CLIs (Claude Code, Codex, Cursor Agent, and/or `agy`) installed and on `PATH`, plus `git`. For Roblox projects, install the tools listed in the Roblox profile (`selene`, `stylua`, `rojo`).
+
+One MSI ships both the app and the CLI — do not install a separate swarm-cli package. Zip / PowerShell / shell installers also place both binaries in one folder.
 
 To build a zip yourself from a checkout, run `.\scripts\package.ps1` (or `./scripts/package.sh` on Linux/macOS).
 
@@ -79,7 +81,7 @@ Optional flags on `agent add`: `--name <NAME>`, `--cap <1-16>` (parallel runs on
 
 ### Log in from the desktop app
 
-In the **Agents** panel, each logged-out agent has a **Log in** button (logged-in agents show **Log in again**). On Windows the app opens a new console window running `swarm-cli agent login <id>` with the same data folder as the app; when that window closes, Swarm re-checks login status and updates the panel. The button stays disabled while the window is open. Keep `swarm-cli` next to the Swarm executable so the app can find it; if it is missing (or you are not on Windows), the panel shows a clear message to run `swarm-cli agent login <id>` yourself.
+In the **Agents** panel, each logged-out agent has a **Log in** button (logged-in agents show **Log in again**). On Windows the app opens a new console window running `swarm-cli agent login <id>` with the same data folder as the app; when that window closes, Swarm re-checks login status and updates the panel. The button stays disabled while the window is open. The Swarm installer keeps `swarm-cli` next to `swarm.exe`; if it is missing, reinstall with the Swarm MSI (or run `swarm-cli agent login <id>` yourself).
 
 ### Log in from the CLI
 
@@ -368,15 +370,15 @@ Swarm keeps its SQLite database and agent profile folders (provider logins) in `
 
 ### Windows MSI
 
-1. Uninstall **swarm** from Apps & features, or run `msiexec /x path\to\swarm.msi` with a UI (not quiet).
+1. Uninstall **Swarm** from Apps & features, or run `msiexec /x path\to\Swarm.msi` with a UI (not quiet).
 2. A dialog appears with an **unchecked** checkbox: *Also delete Swarm's data and agent logins (%LOCALAPPDATA%\Swarm)*. Leave it unchecked to keep data; check it only if you want to erase logins on this PC.
 3. Quiet uninstall never deletes data unless you pass the public property `PURGEDATA=1`:
 
 ```powershell
-msiexec /x path\to\swarm.msi /qn PURGEDATA=1
+msiexec /x path\to\Swarm.msi /qn PURGEDATA=1
 ```
 
-The swarm-cli MSI does not show a second prompt (both apps share one data folder). The MSI only ever targets `%LOCALAPPDATA%\Swarm` — never the legacy `Project Swarm` folder. If deletion fails, uninstall still completes.
+The MSI only ever targets `%LOCALAPPDATA%\Swarm` — never the legacy `Project Swarm` folder. Upgrading with a newer Swarm MSI keeps your data. If deletion fails, uninstall still completes.
 
 ### Zip / PowerShell / shell installs
 
@@ -392,5 +394,7 @@ Without `--yes`, the command prints the data folder path and the number of agent
 ## Updates
 
 - The desktop app checks GitHub Releases for this repository and shows a "new version available" banner when a newer stable release exists.
-- Update checks are best-effort: failures are silent in the UI.
-- Self-update is intentionally off for now (`install-updater = false`): download and install releases manually.
+- On Windows, click **Update now** in the banner: Swarm downloads the release MSI and its `.sha256`, verifies the hash, launches the installer, and asks you to close the app so files can be replaced. Any failure (missing asset, hash mismatch, download error) is shown in the app and nothing is installed.
+- From a terminal: `swarm-cli update` does the same download / verify / install flow; `swarm-cli update --check` only reports whether a newer release exists.
+- On non-Windows, use **Open release page** (or open the URL `swarm-cli update` prints) and install manually.
+- Update checks are best-effort: a failed check is silent in the UI; a failed install is not.

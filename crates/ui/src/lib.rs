@@ -139,7 +139,9 @@ struct SwarmApp {
     task_input: String,
     last_error: Option<String>,
     startup_notices: Vec<String>,
-    update_offer: Option<(String, String)>,
+    update_offer: Option<UpdateOffer>,
+    /// Close the window after the MSI installer was launched.
+    close_for_update: bool,
     focus_task_input: bool,
     selected_task: Option<TaskId>,
     event_kind_filter: Option<String>,
@@ -169,6 +171,7 @@ impl SwarmApp {
             last_error: None,
             startup_notices,
             update_offer: None,
+            close_for_update: false,
             focus_task_input: true,
             selected_task: None,
             event_kind_filter: None,
@@ -291,8 +294,21 @@ impl SwarmApp {
                 Event::Profiles(profiles) => {
                     self.wizard.apply_profiles(profiles);
                 }
-                Event::UpdateAvailable { version, url } => {
-                    self.update_offer = Some((version, url));
+                Event::UpdateAvailable {
+                    version,
+                    url,
+                    msi_url,
+                    sha256_url,
+                } => {
+                    self.update_offer = Some(UpdateOffer {
+                        version,
+                        url,
+                        msi_url,
+                        sha256_url,
+                    });
+                }
+                Event::UpdateInstallStarted => {
+                    self.close_for_update = true;
                 }
                 Event::Error(message) => {
                     self.last_error = Some(message);
@@ -477,17 +493,27 @@ impl SwarmApp {
     }
 
     fn show_update_banner(&mut self, ui: &mut egui::Ui) {
-        let Some((version, url)) = self.update_offer.clone() else {
+        let Some(offer) = self.update_offer.clone() else {
             return;
         };
         egui::Panel::top("update_banner").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.colored_label(
                     egui::Color32::from_rgb(90, 170, 220),
-                    format!("New version available: {version}"),
+                    format!("New version available: {}", offer.version),
                 );
+                if cfg!(windows) && ui.button("Update now").clicked() {
+                    self.send_command(Command::InstallUpdate {
+                        version: offer.version.clone(),
+                        url: offer.url.clone(),
+                        msi_url: offer.msi_url.clone(),
+                        sha256_url: offer.sha256_url.clone(),
+                    });
+                }
                 if ui.button("Open release page").clicked() {
-                    self.send_command(Command::OpenUrl { url: url.clone() });
+                    self.send_command(Command::OpenUrl {
+                        url: offer.url.clone(),
+                    });
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Dismiss").clicked() {
@@ -499,13 +525,28 @@ impl SwarmApp {
     }
 }
 
+/// Pending update shown in the banner (from [`Event::UpdateAvailable`]).
+#[derive(Debug, Clone)]
+struct UpdateOffer {
+    version: String,
+    url: String,
+    msi_url: Option<String>,
+    sha256_url: Option<String>,
+}
+
 impl eframe::App for SwarmApp {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        if self.close_for_update {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        if self.close_for_update {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.refresh_open_dashboard_tab();
 
         self.show_error_banner(ui);
