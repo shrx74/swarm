@@ -1055,6 +1055,7 @@ mod tests {
                 tier: None,
                 bug: true,
                 rest: "fix crash",
+                best_of: None,
             }
         );
         assert_eq!(

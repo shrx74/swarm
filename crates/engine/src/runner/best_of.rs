@@ -65,7 +65,7 @@ impl Runner {
                         if let Some(checks) = &candidate.checks {
                             passing.push((candidate, checks));
                         } else if let Some(run) = store.task_run(id)? {
-                            self.verify_candidate(run);
+                            self.verify_candidate(run, overrides_of(&task.prompt).bug);
                             verifying = true;
                         } else {
                             self.fail_candidate(
@@ -156,8 +156,18 @@ impl Runner {
         Ok(())
     }
 
-    fn verify_candidate(&mut self, run: TaskRun) {
+    fn verify_candidate(&mut self, run: TaskRun, bug_mode: bool) {
         self.active.insert(run.task);
+        // Candidates run the profile's verify pipeline for a simple task, minus review: the
+        // orchestrator compares the passing candidates afterwards instead.
+        let task_type = task_type_of(&[]);
+        let verify_steps: Vec<VerifyStep> = self
+            .cfg
+            .profile
+            .verify_steps_for(&task_type)
+            .into_iter()
+            .filter(|step| *step != VerifyStep::Review)
+            .collect();
         let job = VerifyJob {
             cfg: self.cfg.clone(),
             orchestrator_checkouts: Arc::clone(&self.orchestrator_checkouts),
@@ -166,6 +176,10 @@ impl Runner {
             reviewer: None,
             acceptance: Vec::new(),
             safety: None,
+            verify_configured: self.cfg.profile.has_verify_config(),
+            verify_steps,
+            task_type,
+            bug_mode,
             cancel: self.cancel.clone(),
         };
         self.verifications.spawn(async move {

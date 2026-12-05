@@ -1149,7 +1149,7 @@ impl Runner {
                     prompt_agent.provider.as_ref(),
                     &self.cfg.profile,
                 )
-                    .map_err(|err| StoreError::InvalidValue(err.to_string()))?;
+                .map_err(|err| StoreError::InvalidValue(err.to_string()))?;
                 if spec.is_none() {
                     ready.owns.push("**".into());
                 } else {
