@@ -65,11 +65,23 @@
                 <Directory Id='LocalProgramsFolder' Name='Programs'>
                     <Directory Id='APPLICATIONFOLDER' Name='Swarm'>
                         <!--
+                          Per-user rule (ICE38/ICE64): components under LocalAppData use an
+                          HKCU registry value as KeyPath, never a file, and every created
+                          folder has a RemoveFolder so uninstall leaves nothing behind.
+                        -->
+                        <!--
                           Flat layout: swarm.exe and swarm-cli.exe live in APPLICATIONFOLDER
                           with profiles\ beside them. setup::profile_search_dirs looks in
                           <exe dir>\profiles — a bin\ subfolder would break that.
                         -->
-                        <Component Id='Path' Guid='D4A8F2C1-6E3B-4A9D-B7C5-8F1E0A2D3B46' KeyPath='yes'>
+                        <Component Id='Path' Guid='D4A8F2C1-6E3B-4A9D-B7C5-8F1E0A2D3B46'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Project Swarm\swarm\components'
+                                Name='path'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes'/>
                             <Environment
                                 Id='PATH'
                                 Name='PATH'
@@ -79,21 +91,36 @@
                                 Action='set'
                                 System='no'/>
                         </Component>
-                        <Component Id='binary0' Guid='*'>
+                        <Component Id='binary0' Guid='6F1C2A9E-3B47-4D8A-9E25-7A0B1C3D5E71'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Project Swarm\swarm\components'
+                                Name='binary0'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes'/>
                             <File
                                 Id='exe0'
                                 Name='swarm.exe'
                                 DiskId='1'
-                                Source='$(var.CargoTargetBinDir)\swarm.exe'
-                                KeyPath='yes'/>
+                                Source='$(var.CargoTargetBinDir)\swarm.exe'/>
                         </Component>
-                        <Component Id='binary1' Guid='*'>
+                        <Component Id='binary1' Guid='2B8D4E6F-91A3-4C57-8D0E-3F5A7B9C1D24'>
+                            <RegistryValue
+                                Root='HKCU'
+                                Key='Software\Project Swarm\swarm\components'
+                                Name='binary1'
+                                Type='integer'
+                                Value='1'
+                                KeyPath='yes'/>
                             <File
                                 Id='exe1'
                                 Name='swarm-cli.exe'
                                 DiskId='1'
-                                Source='$(var.CargoTargetBinDir)\swarm-cli.exe'
-                                KeyPath='yes'/>
+                                Source='$(var.CargoTargetBinDir)\swarm-cli.exe'/>
+                            <RemoveFolder Id='RemoveApplicationFolder' On='uninstall'/>
+                            <!-- Removed only if empty (other apps may use it). -->
+                            <RemoveFolder Id='RemoveLocalProgramsFolder' Directory='LocalProgramsFolder' On='uninstall'/>
                         </Component>
                         <Directory Id='ProfilesDir' Name='profiles'>
                             <Component Id='profileRoblox' Guid='C1D2E3F4-A5B6-4789-8C0D-1E2F3A4B5C6D'>
