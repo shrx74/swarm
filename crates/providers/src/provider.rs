@@ -175,3 +175,15 @@ pub trait Provider: Send + Sync {
         }
     }
 }
+
+/// The schema as sent to a CLI's JSON-schema flag: a copy without the top-level `$schema`
+/// keyword. schemars emits `"$schema": ".../draft/2020-12/schema"`, which Claude Code 2.1.336
+/// rejects ("not a valid JSON Schema: no schema with key or ref"), failing every plan, review
+/// and best-of selection. The keyword only names the dialect; dropping it changes nothing else.
+pub fn cli_schema(schema: &serde_json::Value) -> serde_json::Value {
+    let mut schema = schema.clone();
+    if let Some(object) = schema.as_object_mut() {
+        object.remove("$schema");
+    }
+    schema
+}

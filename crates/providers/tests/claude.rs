@@ -404,6 +404,30 @@ fn resume_and_schema_and_model_arguments() {
     );
 }
 
+/// Regression: Claude Code 2.1.336 rejects the `$schema` draft-2020-12 keyword schemars emits
+/// ("not a valid JSON Schema"), so every plan failed with exit 1 and no result.
+#[test]
+fn plan_schema_is_sent_without_the_dollar_schema_keyword() {
+    let provider = ClaudeProvider::default();
+    let mut req = request();
+    let schema = swarm_core::plan_json_schema();
+    assert!(
+        schema.get("$schema").is_some(),
+        "schemars still emits $schema"
+    );
+    req.output_schema = Some(schema);
+    let args: Vec<String> = provider
+        .run(&req)
+        .args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let at = args.iter().position(|a| a == "--json-schema").unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&args[at + 1]).unwrap();
+    assert!(sent.get("$schema").is_none(), "{sent}");
+    assert!(sent.get("properties").is_some(), "{sent}");
+}
+
 #[test]
 fn login_status_reads_logged_in_field() {
     let p = ClaudeProvider::default();
