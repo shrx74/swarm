@@ -130,7 +130,7 @@ impl Provider for ClaudeProvider {
         }
         if let Some(schema) = &request.output_schema {
             args.push("--json-schema".into());
-            args.push(schema.to_string().into());
+            args.push(crate::provider::cli_schema(schema).to_string().into());
         }
         Invocation::new(
             args,

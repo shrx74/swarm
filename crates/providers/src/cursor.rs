@@ -127,7 +127,7 @@ impl Provider for CursorProvider {
         let mut prompt = request.prompt.clone();
         if let Some(schema) = &request.output_schema {
             prompt.push_str(SCHEMA_INSTRUCTION);
-            prompt.push_str(&schema.to_string());
+            prompt.push_str(&crate::provider::cli_schema(schema).to_string());
         }
         Invocation::new(args, StdinSource::Bytes(prompt.into_bytes()))
     }

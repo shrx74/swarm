@@ -155,7 +155,7 @@ impl Provider for AntigravityProvider {
             files.push(RunFile {
                 placeholder: SCHEMA_PLACEHOLDER.into(),
                 extension: "json".into(),
-                contents: schema.to_string(),
+                contents: crate::provider::cli_schema(schema).to_string(),
             });
         }
         Invocation {
