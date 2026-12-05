@@ -3729,7 +3729,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "swarm"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-cli"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-core"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "schemars",
  "serde",
@@ -3773,7 +3773,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-engine"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "dunce",
  "globset",
@@ -3798,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-git"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "dunce",
  "swarm-core",
@@ -3810,7 +3810,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-locks"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "globset",
  "thiserror 2.0.21",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-platform"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "dirs",
  "dunce",
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-providers"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3848,7 +3848,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-store"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -3859,7 +3859,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-studio"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3871,7 +3871,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-testkit"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "dunce",
  "serde_json",
@@ -3885,7 +3885,7 @@ dependencies = [
 
 [[package]]
 name = "swarm-ui"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "eframe",
  "egui",
