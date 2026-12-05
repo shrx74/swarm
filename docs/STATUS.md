@@ -168,8 +168,10 @@ provider, Rojo or Studio run.
     wizard in the app (M7.4); release workflow with `dist` on version tags: MSI, PowerShell and
     shell installers (M7.1); data folder is now `%LOCALAPPDATA%\Swarm` — an existing
     `Project Swarm` folder is **renamed** on first start (never copied or deleted; if the rename
-    fails Swarm keeps using the old folder and says so), Start Menu shortcut (M7.2); update
-    check against GitHub Releases, app only, no self-update (M7.5).
+    fails Swarm keeps using the old folder and says so), Start Menu shortcut (M7.2); uninstall
+    keeps data by default — MSI checkbox / `PURGEDATA=1`, and `swarm-cli data remove --yes` for
+    non-MSI installs (M7.2b); update check against GitHub Releases, app only, no self-update
+    (M7.5).
   - **M6.7** log in from the app; stale preview file detected and removed.
   - **M8** `rojo sourcemap` prepare step for `luau-lsp analyze`, Lune spec runner, Jest Lua
     runner, Roblox check docs (M8.1–M8.3, M8.6).

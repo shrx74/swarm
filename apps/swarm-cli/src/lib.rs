@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent;
+pub mod data;
 pub mod doctor;
 pub mod keys;
 pub mod login;

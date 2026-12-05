@@ -362,6 +362,33 @@ Connect the Rojo plugin in a separate Studio place to the printed `localhost` po
   - Project checks that fail only after the merge-queue rebase are not automatically retried (the task ends `failed`).
   - Task previews are CLI-only (`swarm-cli task preview`); an app button is not wired yet.
 
+## Uninstalling
+
+Swarm keeps its SQLite database and agent profile folders (provider logins) in `%LOCALAPPDATA%\Swarm` by default. Uninstalling the app **does not** delete that folder unless you opt in — your agent logins are kept by default.
+
+### Windows MSI
+
+1. Uninstall **swarm** from Apps & features, or run `msiexec /x path\to\swarm.msi` with a UI (not quiet).
+2. A dialog appears with an **unchecked** checkbox: *Also delete Swarm's data and agent logins (%LOCALAPPDATA%\Swarm)*. Leave it unchecked to keep data; check it only if you want to erase logins on this PC.
+3. Quiet uninstall never deletes data unless you pass the public property `PURGEDATA=1`:
+
+```powershell
+msiexec /x path\to\swarm.msi /qn PURGEDATA=1
+```
+
+The swarm-cli MSI does not show a second prompt (both apps share one data folder). The MSI only ever targets `%LOCALAPPDATA%\Swarm` — never the legacy `Project Swarm` folder. If deletion fails, uninstall still completes.
+
+### Zip / PowerShell / shell installs
+
+There is no MSI dialog. After removing the program files, delete data only when you mean to:
+
+```powershell
+swarm-cli data remove
+swarm-cli data remove --yes
+```
+
+Without `--yes`, the command prints the data folder path and the number of agent profiles and deletes nothing. With `--yes`, it deletes that folder. It refuses paths that are not a Swarm data folder (no `swarm.db` and no agent profiles), refuses the drive root and your user home, and never follows junctions or symlinks. Use `--data-dir` or `SWARM_HOME` if your data lives somewhere other than the default.
+
 ## Updates
 
 - The desktop app checks GitHub Releases for this repository and shows a "new version available" banner when a newer stable release exists.

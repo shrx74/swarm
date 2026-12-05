@@ -14,7 +14,7 @@ use crossterm::event::{self, Event};
 use swarm_cli::keys::{ABORT_HINT, KeyAction, map_key};
 use swarm_cli::login::{self, LoginInput};
 use swarm_cli::{
-    Cli, agent, doctor, preview, recover, run as run_inbox, studio, task, usage, watch,
+    Cli, agent, data, doctor, preview, recover, run as run_inbox, studio, task, usage, watch,
 };
 use swarm_core::{AgentId, ProviderKind};
 use swarm_engine::doctor::run_doctor;
@@ -49,6 +49,9 @@ enum Command {
     /// Manage agents (one provider CLI account each).
     #[command(subcommand)]
     Agent(AgentCommand),
+    /// Manage Swarm's data folder (profiles and database).
+    #[command(subcommand)]
+    Data(DataCommand),
     /// Per-agent token windows and remaining / budget summary.
     Usage {
         /// Show attempts, worker pass rates and tokens grouped by effort tier.
@@ -94,6 +97,18 @@ enum Command {
         /// Minutes one orchestrator question (triage or plan) may take.
         #[arg(long, default_value_t = 10)]
         orchestrator_timeout_mins: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DataCommand {
+    /// Delete the data folder and agent profile logins.
+    ///
+    /// Prints the path and profile count first. Without `--yes`, deletes nothing.
+    Remove {
+        /// Actually delete (required).
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -297,17 +312,18 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> anyhow::Result<ExitCode> {
-    let open_cli = || -> anyhow::Result<Cli> {
-        let app = match args.data_dir {
+    let resolve_app = || -> anyhow::Result<AppDirs> {
+        match &args.data_dir {
             Some(dir) => {
-                let dir = std::path::absolute(&dir)
+                let dir = std::path::absolute(dir)
                     .with_context(|| format!("invalid data folder {dir:?}"))?;
-                AppDirs::new(dir, &std::env::temp_dir())?
+                Ok(AppDirs::new(dir, &std::env::temp_dir())?)
             }
-            None => AppDirs::from_env()?,
-        };
-        Cli::open(app, swarm_cli::real_providers())
+            None => Ok(AppDirs::from_env()?),
+        }
     };
+    let open_cli =
+        || -> anyhow::Result<Cli> { Cli::open(resolve_app()?, swarm_cli::real_providers()) };
     let mut out = std::io::stdout();
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
@@ -315,6 +331,16 @@ fn run(args: Args) -> anyhow::Result<ExitCode> {
             .build()
     };
     match args.command {
+        Command::Data(DataCommand::Remove { yes }) => {
+            // Do not open/create the database — only inspect and optionally delete.
+            let root = match &args.data_dir {
+                Some(dir) => std::path::absolute(dir)
+                    .with_context(|| format!("invalid data folder {dir:?}"))?,
+                None => resolve_app()?.root().to_path_buf(),
+            };
+            data::remove(&root, yes, &mut out)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Doctor { repo, json } => {
             let report = runtime()?
                 .block_on(async { run_doctor(repo.as_deref(), cancel_on_ctrl_c()).await });

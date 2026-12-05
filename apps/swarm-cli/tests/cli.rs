@@ -371,3 +371,50 @@ async fn a_data_folder_in_temp_is_refused() {
     assert!(lines.iter().any(|l| l.text.contains("temp")), "{lines:?}");
     assert!(!dir.exists());
 }
+
+#[tokio::test]
+async fn data_remove_previews_without_yes_and_deletes_with_yes() {
+    let data = DataDir::new("data-remove");
+    let out = swarm(&data, &["agent", "add", "claude", "claude-1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let out = swarm(&data, &["agent", "add", "codex", "codex-1"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(data.0.join("swarm.db").is_file());
+    assert!(data.0.join("profiles").join("claude-1").is_dir());
+
+    let out = swarm(&data, &["data", "remove"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("Will delete:"), "{}", out.stdout);
+    let leaf = data.0.file_name().expect("data dir leaf").to_string_lossy();
+    assert!(
+        out.stdout.contains(leaf.as_ref()),
+        "stdout should include {:?}: {}",
+        leaf,
+        out.stdout
+    );
+    assert!(out.stdout.contains("agent profiles: 2"), "{}", out.stdout);
+    assert!(out.stdout.contains("Nothing deleted"), "{}", out.stdout);
+    assert!(data.0.join("swarm.db").is_file());
+    assert!(data.0.join("profiles").join("claude-1").is_dir());
+
+    let out = swarm(&data, &["data", "remove", "--yes"]).await;
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(out.stdout.contains("Deleted data folder"), "{}", out.stdout);
+    assert!(!data.0.exists());
+}
+
+#[tokio::test]
+async fn data_remove_refuses_a_folder_without_swarm_markers() {
+    let data = DataDir::new("data-refuse");
+    std::fs::create_dir_all(&data.0).unwrap();
+    std::fs::write(data.0.join("notes.txt"), b"not swarm").unwrap();
+    let out = swarm(&data, &["data", "remove", "--yes"]).await;
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("does not look like a Swarm data folder"),
+        "{}",
+        out.stderr
+    );
+    assert!(data.0.join("notes.txt").is_file());
+}

@@ -211,9 +211,8 @@ M6.6. Provider and tool flags below are unverified until checked with `--help` a
   pass verify compete; orchestrator or user picks; losers discarded
 - [x] M12.3 Routing by results: prefer the agent with the best check pass rate for that task type
 - [ ] M12.4 Follow-ups found in rounds 15–17 (added 2026-12-04):
-  `recent_task_usage` fills `tier` from the run's effort tier (still `None`); the MSI never
-  deletes data or profiles on uninstall (M7.2 asked for "ask first" — decide whether to add a
-  prompt); M7.5 has no self-update (dist's updater is off); timing flakes under load:
+  `recent_task_usage` fills `tier` from the run's effort tier (still `None`); M7.5 has no
+  self-update (dist's updater is off); timing flakes under load:
   `orchestrator_worktree_*` runner tests, `checks::cancels_a_running_check_and_keeps_its_output`
   and `preview::serves_a_custom_project_and_cleans_up_when_cancelled` (fixed start-up timeouts on
   slow CI runners)
