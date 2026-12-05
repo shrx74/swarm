@@ -3,7 +3,6 @@ name = "swarm-core"
 description = "Ids, domain types and error types for Project Swarm."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 publish.workspace = true
 
 [lints]

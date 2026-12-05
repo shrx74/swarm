@@ -3,7 +3,6 @@ name = "swarm"
 description = "Project Swarm desktop app (egui)."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 publish.workspace = true
 authors.workspace = true
 repository.workspace = true
